@@ -509,8 +509,8 @@ def _parse_citation(record):
 def batch_get_pmid_eutils(pmids: Iterable[str], email: str, api_key: Optional[str] = None) -> Dict:
     """Fetch citation and funding metadata for `pmids` in one pair of requests."""
     Entrez.email = email
-    if api_key:
-        Entrez.api_key = api_key
+    # Reset on every call so a key set by an earlier call can't carry over.
+    Entrez.api_key = api_key or None
 
     ct_fd = {}
     try:
