@@ -227,3 +227,39 @@ SAMPLE_RECOMMENDED_AUGMENTED_FIELDS = [
     "citation",
     "topicCategory"
 ]
+
+INFERENCE_REQUIRED_FIELDS = [
+    "observationType",
+    "includedInDataCatalog",
+    "measurementQualifier",
+    "measuredProperty",
+    "observationAbout",
+    "value",
+    "url",
+    "date",
+]
+
+INFERENCE_RECOMMENDED_FIELDS = [
+    "semanticMapping",
+    "analyticalMethod",
+    "infectiousAgent",
+    "species",
+    "healthCondition",
+    "measurementTechnique",
+    "measurementDenominator",
+    "observationDate",
+    "variableMeasured",
+    "unitCode",
+    "unitText",
+    "identifier",
+    "name",
+    "subjectOf",
+]
+
+INFERENCE_REQUIRED_AUGMENTED_FIELDS = []
+INFERENCE_RECOMMENDED_AUGMENTED_FIELDS = [
+    "species",
+    "infectiousAgent",
+    "healthCondition",
+    "measurementTechnique"
+]
