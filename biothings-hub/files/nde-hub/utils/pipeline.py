@@ -698,9 +698,10 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
 def finalize(doc):
     """Apply the per-document finishing touches. Returns None for oversized documents."""
     add_date(doc)
+    # Before scoring, so a placeholder that gets dropped earns no completeness credit.
+    drop_placeholder_terms(doc)
     add_metadata_score(doc)
     clean_description(doc)
-    drop_placeholder_terms(doc)
 
     # final validation and size check
     check_schema(doc)
