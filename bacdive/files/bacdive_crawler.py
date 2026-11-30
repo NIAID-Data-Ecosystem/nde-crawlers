@@ -225,9 +225,10 @@ def parse_dsm(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "Germany",
-        "administrativeType": "Country",
+        "administrativeType": "country",
+        "locationType": "item location",
     }
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
     if sample_state := get_sample_state(dsm_number):
         insert_value(output, "sampleState", sample_state)
         for state in _as_list(output["sampleState"]):
@@ -286,9 +287,10 @@ def parse_kctc(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "South Korea",
-        "administrativeType": "Country",
+        "administrativeType": "country",
+        "locationType": "item location",
     }
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
 
     insert_value(output, "sampleState", data.get("Price"))
 
@@ -324,9 +326,10 @@ def parse_jcm(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "Japan",
-        "administrativeType": "Country",
+        "administrativeType": "country",
+        "locationType": "item location",
     }
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
 
     if sample_storage := parse_temperature(data.get("Temperature")):
         insert_value(output, "sampleStorageTemperature", sample_storage)
@@ -346,8 +349,10 @@ def parse_jcm(ccn, output):
     if "culture on request" in data.get("Domestic", "").lower() or "culture on request" in data.get("Overseas", "").lower():
         insert_value(output, "creativeWorkStatus", "Bespoke")
 
-    if spatial_coverage := data.get("Source"):
-        insert_value(output, "spatialCoverage", {"@type": "AdministrativeArea", "name": spatial_coverage})
+    # JCM's "Source" is the isolation source ("Soil", "Feces of a pig [13187]"), not a place:
+    # a sample type, as BacDive's own isolation "sample type" is. Drop JCM's reference number.
+    if source := re.sub(r"\s*\[\d+\]\s*$", "", data.get("Source") or "").strip():
+        insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": source})
 
 def parse_ccug(ccn, output):
     ccug_number = _extract_collection_number(ccn, "CCUG")
@@ -371,9 +376,10 @@ def parse_ccug(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "Sweden",
-        "administrativeType": "Country",
+        "administrativeType": "country",
+        "locationType": "item location",
     }
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
 
     insert_value(output, "sampleState", "freeze-dried (lyophilized) biomass in sealed glass ampoules")
 
@@ -387,7 +393,11 @@ def parse_ccug(ccn, output):
     insert_value(output, "sampleAvailability", True)
     insert_value(output, "creativeWorkStatus", "Available")
     if spatial_coverage := data.get("Sample Origin"):
-        insert_value(output, "spatialCoverage", {"@type": "AdministrativeArea", "name": spatial_coverage})
+        insert_value(
+            output,
+            "spatialCoverage",
+            {"@type": "AdministrativeArea", "name": spatial_coverage, "locationType": "collection"},
+        )
 
 
 def parse_atcc(ccn, output):
@@ -412,9 +422,10 @@ def parse_atcc(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "Worldwide",
+        "locationType": "item location",
     }
 
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
     if sample_state := data.get("Product Format"):
         insert_value(output, "sampleState", sample_state)
 
@@ -434,7 +445,11 @@ def parse_atcc(ccn, output):
     insert_value(output, "creativeWorkStatus", "Available")
 
     if spatial_coverage := data.get("Geographical isolation"):
-        insert_value(output, "spatialCoverage", {"@type": "AdministrativeArea", "name": spatial_coverage})
+        insert_value(
+            output,
+            "spatialCoverage",
+            {"@type": "AdministrativeArea", "name": spatial_coverage, "locationType": "collection"},
+        )
 
 def parse_ucccb(ccn, output):
     data = get_ucccb_data(ccn)
@@ -453,9 +468,10 @@ def parse_ucccb(ccn, output):
     item_location = {
         "@type": "AdministrativeArea",
         "name": "Portugal",
-        "administrativeType": "Country",
+        "administrativeType": "country",
+        "locationType": "item location",
     }
-    insert_value(output, "itemLocation", item_location)
+    insert_value(output, "spatialCoverage", item_location)
 
     if sample_storage := parse_temperature(
         data.get("Optimal Temperature(s)"),
@@ -469,7 +485,16 @@ def parse_ucccb(ccn, output):
     insert_value(output, "sampleAvailability", True)
     insert_value(output, "creativeWorkStatus", "Available")
     if spatial_coverage := data.get("Country"):
-        insert_value(output, "spatialCoverage", {"@type": "AdministrativeArea", "name": spatial_coverage})
+        insert_value(
+            output,
+            "spatialCoverage",
+            {
+                "@type": "AdministrativeArea",
+                "name": spatial_coverage,
+                "administrativeType": "country",
+                "locationType": "collection",
+            },
+        )
     if date := data.get("Date of isolation"):
         insert_value(output, "dateCollected", _to_iso_date(date))
 
@@ -581,7 +606,10 @@ def parse():
             if st := iso.get("sample type"):
                 insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": st})
 
-            loc = {"@type": "AdministrativeArea"}
+            # Where the strain was isolated. The NDE schema (2026-11-18) dropped
+            # locationOfOrigin and itemLocation: both are spatialCoverage places now,
+            # told apart by locationType (the collections' own places above are "item location").
+            loc = {"@type": "AdministrativeArea", "locationType": "collection"}
             if country := iso.get("country"):
                 loc["name"] = country
                 loc["administrativeType"] = "country"
@@ -598,11 +626,20 @@ def parse():
                     pass
             if len(geo) > 1:
                 loc["geo"] = geo
-            if len(loc) > 1:
-                insert_value(output, "locationOfOrigin", loc)
+            if len(loc) > 2:  # more than its @type and locationType
+                insert_value(output, "spatialCoverage", loc)
 
             if continent := iso.get("continent"):
-                insert_value(output, "spatialCoverage", {"@type": "AdministrativeArea", "name": continent})
+                insert_value(
+                    output,
+                    "spatialCoverage",
+                    {
+                        "@type": "AdministrativeArea",
+                        "name": continent,
+                        "administrativeType": "continent",
+                        "locationType": "collection",
+                    },
+                )
             if host := iso.get("host species"):
                 insert_value(output, "species", {"@type": "DefinedTerm", "name": host})
             if d := _to_iso_date(iso.get("isolation date")):

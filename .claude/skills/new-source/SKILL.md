@@ -114,7 +114,7 @@ Read [references/id_decision.md](references/id_decision.md) for the full decisio
 For each row in the mapping file (skipping rows where the `Mapping` column is empty or marked "Ignore"):
 
 - The first column is a dotted source-field path (e.g. `General.description`, `Isolation, sampling and environmental information.isolation.country`). Walk the raw record by splitting on `.`; treat any segment ending in `[i]` as a list index (or coerce union-typed fields with a small `_as_list` helper, as bacdive does).
-- The `Mapping` column is the target schema.org field. Dotted targets (e.g. `locationOfOrigin.name`) mean build a sub-object and pass it as the value.
+- The `Mapping` column is the target schema.org field. Dotted targets (e.g. `spatialCoverage.name`) mean build a sub-object and pass it as the value.
 - The `Notes` column may contain rules like "convert to URL", "Format as an NCBI Taxon DefinedTerm Object", or "set X = 'country'". Apply them. If a note conflicts with the heuristics file, the heuristics file wins.
 - Always insert via `insert_value(output, target, value)` — never `output[target] = ...` directly, except for the boilerplate dict literal at the top. This is what gives correct list-merging behavior for repeated fields.
 - **Description:** join to a single string and call `insert_value(output, "description", desc, extend=True)`. Never let `description` become a list. If the source has multiple description-like fields, concatenate with `extend=True` in the order they appear.

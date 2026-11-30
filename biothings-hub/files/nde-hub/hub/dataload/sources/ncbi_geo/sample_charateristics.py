@@ -41,13 +41,20 @@ NDE_OBJECT_TYPES = {
     "developmentalStage": "DefinedTerm",
     "healthCondition": "DefinedTerm",
     "infectiousAgent": "DefinedTerm",
-    "locationOfOrigin": "AdministrativeArea",
     "measurementTechnique": "DefinedTerm",
     "sampleQuantity": "QuantitativeValue",
     "sampleType": "DefinedTerm",
+    "spatialCoverage": "AdministrativeArea",
     "species": "DefinedTerm",
     "temporalCoverage": "TemporalInterval",
     "variableMeasured": "DefinedTerm",
+}
+
+# Fixed properties added to an object field. GEO's only location characteristic,
+# geographic_location, is where the sample was collected; the NDE schema (2026-11-18)
+# records that as spatialCoverage with locationType "collection" (it dropped locationOfOrigin).
+NDE_OBJECT_EXTRAS = {
+    "spatialCoverage": {"locationType": "collection"},
 }
 
 # Units for the quantity-valued subproperties in mapping_dict.json, used when the
@@ -451,7 +458,11 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
                         if d is None:
                             d = {"@type": "DefinedTerm", nde_mapping[k][1]: v}
                     else:
-                        d = {"@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"), nde_mapping[k][1]: v}
+                        d = {
+                            "@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"),
+                            nde_mapping[k][1]: v,
+                            **NDE_OBJECT_EXTRAS.get(k, {}),
+                        }
                     insert_value(output, k, d)
                 elif k in nde_mapping and nde_mapping[k][0] == "value":
                     if k == "date":
@@ -525,7 +536,11 @@ def parse_series_sample_characteristics(output, value, sample_mapping, nde_mappi
                         if d is None:
                             d = {"@type": "DefinedTerm", nde_mapping[k][1]: v}
                     else:
-                        d = {"@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"), nde_mapping[k][1]: v}
+                        d = {
+                            "@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"),
+                            nde_mapping[k][1]: v,
+                            **NDE_OBJECT_EXTRAS.get(k, {}),
+                        }
                     insert_value(output, k, d)
                 elif k in nde_mapping and nde_mapping[k][0] == "value":
                     insert_value(output, k, v)

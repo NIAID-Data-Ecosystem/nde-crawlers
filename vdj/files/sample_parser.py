@@ -320,8 +320,6 @@ def _build_sample_record(
     extra_variables_seen = set()
     developmental_stages = []
     developmental_seen = set()
-    locations_of_origin = []
-    locations_seen = set()
     spatial_coverages = []
     spatial_seen = set()
     associated_genotypes = []
@@ -551,41 +549,16 @@ def _build_sample_record(
         }
         _add_unique_dict(developmental_stages, developmental_seen, entry)
 
-    def add_location_of_origin(value):
-        if value in (None, ""):
-            return
-
-        if isinstance(value, dict):
-            entry = {k: v for k, v in value.items() if v not in (None, "", [], {}, set())}
-            if not entry:
-                return
-            if not entry.get("name"):
-                for candidate_key in ("label", "value", "identifier"):
-                    candidate = entry.get(candidate_key)
-                    if isinstance(candidate, str) and candidate.strip():
-                        entry["name"] = candidate.strip()
-                        break
-            name_value = entry.get("name")
-            if isinstance(name_value, str):
-                entry["name"] = name_value.strip()
-            if not entry.get("name"):
-                return
-        else:
-            text = value.strip() if isinstance(value, str) else str(value).strip()
-            if not text:
-                return
-            entry = {"@type": "AdministrativeArea", "name": text}
-
-        key = json.dumps(entry, sort_keys=True, default=str)
-        if key in locations_seen:
-            return
-        locations_seen.add(key)
-        locations_of_origin.append(entry)
-
     def add_spatial_coverage(name=None):
+        # Where the sample was collected. The NDE schema (2026-11-18) records this as
+        # spatialCoverage with locationType "collection"; it dropped locationOfOrigin.
         if name in (None, ""):
             return
-        _add_unique_dict(spatial_coverages, spatial_seen, {"name": name})
+        _add_unique_dict(
+            spatial_coverages,
+            spatial_seen,
+            {"@type": "AdministrativeArea", "name": name, "locationType": "collection"},
+        )
 
     def add_associated_genotype(value):
         if value in (None, "", [], {}, set()):
@@ -676,7 +649,6 @@ def _build_sample_record(
                     if region in (None, ""):
                         continue
                     region_text = region.strip() if isinstance(region, str) else region
-                    add_location_of_origin(region_text)
                     add_spatial_coverage(region_text)
 
     def _sample_fingerprint(entry):
@@ -936,10 +908,6 @@ def _build_sample_record(
         normalized_stages = _normalize_quantitative_values(developmental_stages)
         sample_record["developmentalStage"] = (
             normalized_stages[0] if len(normalized_stages) == 1 else normalized_stages
-        )
-    if locations_of_origin:
-        sample_record["locationOfOrigin"] = (
-            locations_of_origin[0] if len(locations_of_origin) == 1 else locations_of_origin
         )
     if spatial_coverages:
         sample_record["spatialCoverage"] = spatial_coverages

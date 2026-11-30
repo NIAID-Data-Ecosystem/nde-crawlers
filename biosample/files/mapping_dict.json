@@ -111538,16 +111538,16 @@
     "locationOfOrigin": "value"
   },
   "elev": {
-    "locationOfOrigin.geo.altitude": "value"
+    "locationOfOrigin.geo.elevation": "value"
   },
   "altitude": {
-    "locationOfOrigin.geo.altitude": "value"
+    "locationOfOrigin.geo.elevation": "value"
   },
   "geographic_location_(elevation)": {
-    "locationOfOrigin.geo.altitude": "value"
+    "locationOfOrigin.geo.elevation": "value"
   },
   "geographic_location_(depth)": {
-    "locationOfOrigin.geo.altitude": "value"
+    "locationOfOrigin.geo.depth": "value"
   },
   "depth": {
     "locationOfOrigin.geo.depth": "value"

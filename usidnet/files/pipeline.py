@@ -567,14 +567,15 @@ class USIDNETItemProcessorPipeline:
                 sq["unitText"] = unit
             insert_value(output, "sampleQuantity", sq)
 
-        # ---- locationOfOrigin (AdministrativeArea)
+        # ---- spatialCoverage (AdministrativeArea): where the sample came from. The NDE
+        # schema (2026-11-18) replaced locationOfOrigin with locationType "collection".
         for field in _LOCATION_FIELDS:
             val = _normalize(item.get(field))
             if val and not _is_excluded(val):
                 insert_value(
                     output,
-                    "locationOfOrigin",
-                    {"@type": "AdministrativeArea", "name": val},
+                    "spatialCoverage",
+                    {"@type": "AdministrativeArea", "name": val, "locationType": "collection"},
                 )
 
         # ---- cellType (DefinedTerm) — accept "Cell Type" and "Cell Subtype"

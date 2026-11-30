@@ -87,7 +87,8 @@ Also enforce common schema objects even when `check_schema` does not yet check t
 - `includedInDataCatalog` → `DataCatalog` or `ResourceCatalog`
 - DOI or PMID publication stub → `ScholarlyArticle`
 - `usageInfo` object → `CreativeWork`
-- `locationOfOrigin` and geographic `spatialCoverage` objects → normally `AdministrativeArea`; nested `geo` → `GeoCoordinates`
+- Geographic `spatialCoverage` objects → normally `AdministrativeArea`; nested `geo` → `GeoCoordinates` (`latitude`, `longitude`, `elevation`)
+- Sample places go in `spatialCoverage` with a `locationType`: `collection` for where it was collected, `item location` for where it is held. The schema dropped `locationOfOrigin` and `itemLocation` on 2026-11-18, so flag any parser that still emits them.
 - `sampleType`, `environmentalSystem`, and ontology-backed phenotype objects → `DefinedTerm`
 - Numeric phenotype, quantity, or temperature objects → `QuantitativeValue`
 
