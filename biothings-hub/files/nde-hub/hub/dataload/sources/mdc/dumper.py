@@ -1,6 +1,6 @@
-"""Make Data Count data-citation releases for the make_data_count pipeline stage.
+"""Make Data Count data-citation releases for the mdc pipeline stage.
 
-The uploader loads each release into the `make_data_count` collection. The
+The uploader loads each release into the `mdc` collection. The
 source is never part of a build. Releases are BigQuery tables, read as in MDC's
 own downloader:
 https://github.com/digital-science/ds-make-data-count-pipeline-external/blob/main/examples/download_releases.py
@@ -17,7 +17,7 @@ import config
 biothings.config_for_app(config)
 from biothings.hub.dataload.dumper import BaseDumper
 from config import DATA_ARCHIVE_ROOT, MDC_GOOGLE_CREDENTIALS
-from utils.make_data_count import COLLECTION, MIN_RELEASE
+from utils.mdc import COLLECTION, MIN_RELEASE
 
 DATA_PROJECT = "ds-make-data-count"
 DATA_DATASET = "public"
@@ -38,8 +38,8 @@ def _bigquery_client():
     return bigquery.Client(project=DATA_PROJECT, credentials=credentials)
 
 
-class MakeDataCountDumper(BaseDumper):
-    SRC_NAME = "make_data_count"
+class MDCDumper(BaseDumper):
+    SRC_NAME = "mdc"
     SRC_ROOT_FOLDER = os.path.join(DATA_ARCHIVE_ROOT, SRC_NAME)
     SCHEDULE = "0 12 3 * *"  # 3rd of each month at 12:00; MDC publishes on the 2nd at 06:00 UTC
     ARCHIVE = False

@@ -1,6 +1,6 @@
 """Article→dataset citations from Make Data Count (MDC).
 
-Runs for Dataset records once the `make_data_count` source is uploaded. A
+Runs for Dataset records once the `mdc` source is uploaded. A
 record's `_id`, `identifier` and `doi`, and its URL for SRA accessions, are
 looked up in the source's collection:
 
@@ -32,8 +32,8 @@ from . import lookups
 from .cache import Cache
 from .common import as_list, dict_entries
 
-# Links uploaded by the `make_data_count` source, one document per link.
-COLLECTION = "make_data_count"
+# Links uploaded by the `mdc` source, one document per link.
+COLLECTION = "mdc"
 _LINK_FIELDS = ("dataset_key", "publication_doi", "citation_type", "repository", "release", "created")
 
 # 202610 was built from a stale Europe PMC accession input (MDC methods, §13).
@@ -107,7 +107,7 @@ CROSSREF = Cache("crossref_works")
 
 
 # ---------------------------------------------------------------------------
-# Release rows, read by the make_data_count uploader
+# Release rows, read by the mdc uploader
 # ---------------------------------------------------------------------------
 def kept_links(rows, counts):
     """(dataset_key, publication_doi, citation_type, repository) of the rows the stage uses."""
@@ -155,7 +155,7 @@ def version_base(key):
 
 
 def dataset_key(value):
-    """The lookup key of a dataset ID, as stored in the make_data_count collection."""
+    """The lookup key of a dataset ID, as stored in the mdc collection."""
     key = normalize_id(value)
     return version_base(key) if key else None
 
@@ -173,7 +173,7 @@ def record_keys(doc):
 
 
 def _links(keys):
-    """{dataset_key: [link]} from the make_data_count collection, a link being its uploaded document."""
+    """{dataset_key: [link]} from the mdc collection, a link being its uploaded document."""
     links = {}
     for link in lookups.find_in(COLLECTION, "dataset_key", keys, _LINK_FIELDS):
         links.setdefault(link["dataset_key"], []).append(link)

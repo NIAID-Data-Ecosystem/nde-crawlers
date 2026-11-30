@@ -7,7 +7,7 @@ through every applicable stage. A stage is applicable when
     `species`, `pmids`, ...), and
   * for the stages driven by a curated file (`measurementTechnique`,
     `topicCategory`, ...), that file exists for this source, and for the
-    stages driven by a lookup source (`make_data_count`), its collection
+    stages driven by a lookup source (`mdc`), its collection
     holds data.
 
 An inapplicable stage does not open its lookup tables, a database connection
@@ -45,7 +45,7 @@ The base class already decorates `load_data`. Override it (keeping
 settings on the uploader change the pipeline:
 
     post_process(self, doc)      applied after every stage but before
-                                 `make_data_count`, `lineage`,
+                                 `mdc`, `lineage`,
                                  `corrections` and `catalog_identifier`;
                                  return the document or None to drop it
     skip_stages = ("...",)       stage names this source should not run
@@ -361,7 +361,7 @@ def _has_additional_type(doc):
     return any(entry.get("additionalType") for field in ("isBasedOn", "hasPart") for entry in dict_entries(doc, field))
 
 
-def _needs_make_data_count(doc):
+def _needs_mdc(doc):
     return "Dataset" in as_list(doc.get("@type"))
 
 
@@ -436,12 +436,12 @@ def _run_disambiguating_description(docs, source):
     return add_disambiguating_description(docs, source)
 
 
-def _run_make_data_count(docs, source):
-    from .make_data_count import add_data_citations
+def _run_mdc(docs, source):
+    from .mdc import add_data_citations
 
     # Stage.applies only gates the batch. Only Datasets are looked up.
     doc_list = list(docs)
-    eligible = [doc for doc in doc_list if _needs_make_data_count(doc)]
+    eligible = [doc for doc in doc_list if _needs_mdc(doc)]
     if eligible:
         add_data_citations(eligible)
     return doc_list
@@ -519,8 +519,8 @@ def _disambiguating_description_file(source):
     return lookup_file(source)
 
 
-def _make_data_count_collection(source):
-    from .make_data_count import COLLECTION
+def _mdc_collection(source):
+    from .mdc import COLLECTION
 
     return COLLECTION
 
@@ -532,7 +532,7 @@ def _catalog_identifier_file(source):
 
 
 # The pipeline, in order. Citations run first because they add funding, species
-# and health conditions the later stages then standardize. make_data_count runs
+# and health conditions the later stages then standardize. mdc runs
 # after post_process, so records a source drops are never looked up. Corrections
 # run after the augmenting stages, once funding is final, because they match on
 # funding identifiers. Catalog identifiers come last, after an uploader's
@@ -596,11 +596,11 @@ STAGES = (
         tracked_fields=("disambiguatingDescription",),
     ),
     Stage(
-        "make_data_count",
-        _run_make_data_count,
-        _any_doc(_needs_make_data_count),
+        "mdc",
+        _run_mdc,
+        _any_doc(_needs_mdc),
         tracked_fields=("citation", "citedBy", "interactionStatistic"),
-        lookup_collection=_make_data_count_collection,
+        lookup_collection=_mdc_collection,
     ),
     Stage("lineage", _run_lineage, _always, tracked_fields=("_meta.lineage",)),
     Stage("corrections", _run_corrections, _always, tracked_fields=("sourceOrganization",)),
@@ -620,7 +620,7 @@ STAGE_NAMES = tuple(stage.name for stage in STAGES)
 def _post_process_stage(post_process):
     """Wrap an uploader's `post_process` method as a stage.
 
-    It runs after every augmentation but before `make_data_count`, `lineage`
+    It runs after every augmentation but before `mdc`, `lineage`
     and `corrections`, so a source can still add, correct or drop taxonomy and
     have the lineage reflect it, and dropped records skip the MDC lookups.
     """
@@ -665,7 +665,7 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
 
     if post_process is not None:
         finishing_index = next(
-            (i for i, stage in enumerate(stages) if stage.name in ("make_data_count", "lineage", "corrections")),
+            (i for i, stage in enumerate(stages) if stage.name in ("mdc", "lineage", "corrections")),
             len(stages),
         )
         stages.insert(finishing_index, _post_process_stage(post_process))

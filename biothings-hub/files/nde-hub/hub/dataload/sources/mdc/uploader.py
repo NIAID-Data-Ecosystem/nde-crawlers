@@ -1,4 +1,4 @@
-"""Make Data Count links for the make_data_count pipeline stage.
+"""Make Data Count links for the mdc pipeline stage.
 
 One document per kept link, `_id` "<dataset_key>|<publication_doi>|<citation_type>",
 indexed by `dataset_key`.
@@ -19,12 +19,12 @@ from biothings.hub.dataload.uploader import BaseSourceUploader
 from biothings.utils.mongo import get_src_db
 from biothings.utils.storage import BasicStorage
 from config import logger
-from utils.make_data_count import COLLECTION, kept_links
+from utils.mdc import COLLECTION, kept_links
 
 from .dumper import RELEASE_FILE
 
 
-class MakeDataCountUploader(BaseSourceUploader):
+class MDCUploader(BaseSourceUploader):
     name = COLLECTION
     storage_class = BasicStorage
     keep_archive = 1

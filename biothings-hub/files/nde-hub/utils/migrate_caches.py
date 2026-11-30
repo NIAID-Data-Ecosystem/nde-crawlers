@@ -35,10 +35,9 @@ OLD_FILES = {
     "funding_lookup": f"{STANDARDIZERS}/funding_lookup/funding_lookup.db",
     "lineage_lookup": f"{STANDARDIZERS}/lineage_lookup/lineage_lookup.db",
     "nctid_lookup": "/nvme/nde-hub/standardizers/nctid_lookup/nctid_lookup.db",
-    "mdc": f"{STANDARDIZERS}/make_data_count/mdc.db",
 }
 # Old tables that are not caches: the bulk dumps now uploaded to Mongo.
-NOT_CACHES = {"pmid_lookup": ("species_data", "disease_data"), "mdc": ("releases", "links_")}
+NOT_CACHES = {"pmid_lookup": ("species_data", "disease_data")}
 
 _SPREAD_SECONDS = 90 * 86400
 _EXTRACT_FAILURE_TTL_SECONDS = 3600
@@ -80,10 +79,6 @@ def _trial_design(key, entry):
     return "trial_designs", key, json.dumps(entry["design"]), _midnight(entry["fetched"])
 
 
-def _dated_miss(table):
-    return lambda key, checked: (table, key, None, _midnight(json.loads(checked)["checked"]))
-
-
 # (old file, old table, selected columns, rule). Misses come before the answers they merge with.
 MAPPING = [
     ("pmid_lookup", "eutils_cache", "pmid, data", _answer("pubmed_efetch")),
@@ -105,11 +100,6 @@ MAPPING = [
     ("lineage_lookup", "taxon_parent", "taxid, parent_taxid", _answer("taxon_parent", json.dumps)),
     ("nctid_lookup", "trial_designs", "nctid, design", _trial_design),
     ("nctid_lookup", "ncit_names", "iri, name", _answer("ncit_names")),
-    ("mdc", "pubmed_misses", "doi, checked", _dated_miss("doi_pubmed_ids")),
-    ("mdc", "pubmed_ids", "doi, ids", _answer("doi_pubmed_ids")),
-    ("mdc", "pubmed_descriptions", "pmid, description", _answer("pubmed_summaries")),
-    ("mdc", "crossref_misses", "doi, checked", _dated_miss("crossref_works")),
-    ("mdc", "crossref_descriptions", "doi, description", _answer("crossref_works")),
 ]
 
 _UPSERT = (

@@ -1,2 +1,2 @@
-from .dumper import MakeDataCountDumper  # noqa
-from .uploader import MakeDataCountUploader  # noqa
+from .dumper import MDCDumper  # noqa
+from .uploader import MDCUploader  # noqa
