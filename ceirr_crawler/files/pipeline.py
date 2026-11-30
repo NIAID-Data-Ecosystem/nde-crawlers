@@ -409,11 +409,12 @@ class CeirrItemProcessorPipeline:
 
         if institution:
             # Where the sample is held. The NDE schema (2026-11-18) dropped itemLocation for
-            # spatialCoverage with locationType "item location"; its identifier is for Wikidata IDs.
+            # spatialCoverage with locationType "item location". contributing_institution is a
+            # CEIRR lab code ("SJC101"), so it stays an identifier, not a place name.
             insert_value(
                 output,
                 "spatialCoverage",
-                {"@type": "AdministrativeArea", "name": institution, "locationType": "item location"},
+                {"@type": "AdministrativeArea", "identifier": institution, "locationType": "item location"},
             )
 
     def add_species(self, output, item):
