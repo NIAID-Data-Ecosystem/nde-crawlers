@@ -3,7 +3,7 @@
 A source re-upload replaces its collection with two renames, so between them
 the collection does not exist. `find_in` reads each chunk between two checks of
 the collection's UUID and reads it again when the collection was missing or
-replaced.
+replaced, or the connection dropped.
 """
 
 import time
@@ -11,7 +11,7 @@ from itertools import batched
 
 from biothings.utils.mongo import get_src_db
 from config import logger
-from pymongo.errors import OperationFailure
+from pymongo.errors import AutoReconnect, OperationFailure
 
 _CHUNK_SIZE = 5_000
 _ATTEMPTS = 5
@@ -47,17 +47,16 @@ def find_in(name, field, values, projection=None):
     found = []
     for chunk in batched(dict.fromkeys(values), _CHUNK_SIZE):
         for attempt in range(1, _ATTEMPTS + 1):
-            before = _uuid(db, name)
-            if before is not None:
-                try:
+            try:
+                before = _uuid(db, name)
+                if before is not None:
                     docs = list(collection.find({field: {"$in": list(chunk)}}, projection))
-                except OperationFailure as error:
-                    logger.warning("Reading %s failed (%s); retrying", name, error)
-                else:
                     if _uuid(db, name) == before:
                         found.extend(docs)
                         break
+            except (AutoReconnect, OperationFailure) as error:
+                logger.warning("Reading %s failed (%s); retrying", name, error)
             if attempt == _ATTEMPTS:
-                raise RuntimeError(f"Lookup collection {name} is missing or was replaced during every read")
+                raise RuntimeError(f"Lookup collection {name} was missing, replaced or unreachable during every read")
             time.sleep(_RETRY_SECONDS)
     return found

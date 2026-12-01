@@ -5,8 +5,10 @@ Run once, with the hub stopped, as the hub user:
     python -m utils.migrate_caches [--dry-run] [--force] [--from DIR] [--to PATH]
 
 The old files are opened read-only and left as they are. cache.db is built
-under a temporary name and renamed when complete. An existing cache.db stops
-the run unless --force is given.
+under a temporary name, with every cache table, and renamed when complete.
+An existing cache.db stops the run unless --force is given, which keeps it as
+cache.db.replaced-<time>. Nothing is written when the old files hold no rows,
+or while another process has cache.db open.
 
 Row rules:
   * A key keeps the position of its first row and the value of its last
@@ -102,6 +104,29 @@ MAPPING = [
     ("nctid_lookup", "ncit_names", "iri, name", _answer("ncit_names")),
 ]
 
+# Every Cache table. A reader that finds its table missing creates it, which takes the write lock.
+TABLES = (
+    "pubmed_efetch",
+    "doi_pmid",
+    "pubtator_species_terms",
+    "health_condition_terms",
+    "health_condition_rejects",
+    "extract_species",
+    "extract_disease",
+    "species_details",
+    "taxon_details",
+    "description_species_rejects",
+    "nih_grants",
+    "crossref_funders",
+    "taxon_lineage",
+    "taxon_parent",
+    "trial_designs",
+    "ncit_names",
+    "doi_pubmed_ids",
+    "pubmed_summaries",
+    "crossref_works",
+)
+
 _UPSERT = (
     "INSERT INTO {table} (key, value, updated) VALUES (?, ?, ?) "
     "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated = excluded.updated "
@@ -123,6 +148,29 @@ def _uncovered(old_files):
     )
 
 
+def _remove(path):
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.remove(path + suffix)
+
+
+def _in_use(target):
+    """Why `target` can't be replaced now, or None.
+
+    Closing the last connection to a WAL database deletes its -wal and -shm, so
+    they outlast closing ours only while another process has it open.
+    """
+    leftovers = [target + suffix for suffix in ("-wal", "-shm") if os.path.exists(target + suffix)]
+    if not os.path.exists(target):
+        return f"{' and '.join(leftovers)} exist without {target}; delete them." if leftovers else None
+    conn = sqlite3.connect(target)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    if os.path.exists(target + "-wal") or os.path.exists(target + "-shm"):
+        return f"{target} is open in another process. Stop the hub, or whatever has it open, and run again."
+    return None
+
+
 class _Writer:
     """Upserts converted rows into the new file, a batch at a time."""
 
@@ -134,7 +182,8 @@ class _Writer:
         self.conn.execute(
             "CREATE TABLE migrated_from (old TEXT, new TEXT, rows INTEGER, misses INTEGER, skipped INTEGER)"
         )
-        self.created = set()
+        for table in TABLES:
+            self.conn.execute(f"CREATE TABLE {table} (key TEXT PRIMARY KEY, value TEXT, updated REAL NOT NULL)")
         self.batch = []
 
     def add(self, table, key, value, updated):
@@ -144,14 +193,11 @@ class _Writer:
 
     def flush(self):
         for table in sorted({row[0] for row in self.batch}):
-            if table not in self.created:
-                self.conn.execute(f"CREATE TABLE {table} (key TEXT PRIMARY KEY, value TEXT, updated REAL NOT NULL)")
-                self.created.add(table)
             self.conn.executemany(_UPSERT.format(table=table), [row[1:] for row in self.batch if row[0] == table])
         self.batch.clear()
 
 
-def migrate(old_paths, target, dry_run=False):
+def migrate(old_paths, target, dry_run=False, force=False):
     started = time.time()
     old_files = {}
     for source, path in old_paths.items():
@@ -159,15 +205,15 @@ def migrate(old_paths, target, dry_run=False):
             old_files[source] = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         else:
             print(f"skipped {source}: {path} not found")
+    if not old_files:
+        sys.exit("None of the old cache files exist. Nothing was written.")
     if uncovered := _uncovered(old_files):
         sys.exit(f"Tables with no migration rule: {', '.join(uncovered)}. Nothing was written.")
 
     building = target + ".migrating"
     writer = None
     if not dry_run:
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            if os.path.exists(building + suffix):
-                os.remove(building + suffix)
+        _remove(building)
         writer = _Writer(building)
 
     converted = Counter()
@@ -216,18 +262,35 @@ def migrate(old_paths, target, dry_run=False):
     for conn in old_files.values():
         conn.close()
 
+    if not converted:
+        if writer:
+            writer.conn.close()
+            _remove(building)
+        sys.exit("The old cache files hold no rows to migrate. Nothing was written.")
     if not writer:
         print(f"dry run, nothing written: {time.time() - started:.0f}s")
         return
-    for table in sorted(writer.created):
+    for table in sorted(TABLES):
         hits, misses = writer.conn.execute(f"SELECT COUNT(value), COUNT(*) - COUNT(value) FROM {table}").fetchone()
         merged = converted[table] - hits - misses
         print(f"  {table}: {hits:,} answers, {misses:,} misses, {merged:,} rows merged into an earlier key")
     writer.conn.execute("PRAGMA journal_mode = WAL")
     writer.conn.close()
-    for suffix in ("-wal", "-shm"):
-        if os.path.exists(target + suffix):
-            os.remove(target + suffix)
+
+    # Checked again: the run takes minutes.
+    problem = _in_use(target)
+    if not problem and os.path.exists(target) and not force:
+        problem = (
+            f"{target} was created during the run, so something is running the new code. "
+            "Stop it and run again with --force."
+        )
+    if problem:
+        _remove(building)
+        sys.exit(f"{problem} Nothing was replaced.")
+    if os.path.exists(target):
+        backup = f"{target}.replaced-{time.strftime('%Y%m%d-%H%M%S')}"
+        os.replace(target, backup)
+        print(f"kept the existing {target} as {backup}")
     os.replace(building, target)
     print(f"wrote {target}: {os.path.getsize(target) / 2**30:.2f} GB in {time.time() - started:.0f}s")
 
@@ -235,7 +298,9 @@ def migrate(old_paths, target, dry_run=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true", help="read and convert everything, write nothing")
-    parser.add_argument("--force", action="store_true", help="replace an existing cache.db")
+    parser.add_argument(
+        "--force", action="store_true", help="replace an existing cache.db, keeping it as cache.db.replaced-<time>"
+    )
     parser.add_argument("--from", dest="from_dir", help="read the old files from this directory instead")
     parser.add_argument("--to", default=DB_PATH, help=f"the file to write (default {DB_PATH})")
     args = parser.parse_args(argv)
@@ -243,9 +308,15 @@ def main(argv=None):
     old_paths = OLD_FILES
     if args.from_dir:
         old_paths = {source: os.path.join(args.from_dir, os.path.basename(path)) for source, path in OLD_FILES.items()}
-    if os.path.exists(args.to) and not args.dry_run and not args.force:
-        sys.exit(f"{args.to} exists: it was migrated already or the new code has run. --force replaces it.")
-    migrate(old_paths, args.to, dry_run=args.dry_run)
+    if not args.dry_run:
+        if os.path.exists(args.to) and not args.force:
+            sys.exit(
+                f"{args.to} exists: it was migrated already, or the new code has run. "
+                f"--force migrates again and keeps it as {args.to}.replaced-<time>."
+            )
+        if problem := _in_use(args.to):
+            sys.exit(problem)
+    migrate(old_paths, args.to, dry_run=args.dry_run, force=args.force)
     return 0
 
 
