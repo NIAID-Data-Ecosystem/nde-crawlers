@@ -408,7 +408,14 @@ class CeirrItemProcessorPipeline:
             insert_value(output, "contributor", contributor)
 
         if institution:
-            insert_value(output, "itemLocation", {"@type": "Place", "identifier": institution})
+            # Where the sample is held. The NDE schema (2026-11-18) dropped itemLocation for
+            # spatialCoverage with locationType "item location". contributing_institution is a
+            # CEIRR lab code ("SJC101"), so it stays an identifier, not a place name.
+            insert_value(
+                output,
+                "spatialCoverage",
+                {"@type": "AdministrativeArea", "identifier": institution, "locationType": "item location"},
+            )
 
     def add_species(self, output, item):
         host = (
@@ -452,7 +459,11 @@ class CeirrItemProcessorPipeline:
             add_additional_property(output, "Influenza Type", influenza_type)
 
         if origin := clean_value(item.get("origin")):
-            insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "name": origin})
+            insert_value(
+                output,
+                "spatialCoverage",
+                {"@type": "AdministrativeArea", "name": origin, "locationType": "collection"},
+            )
 
         if year := year_only(item.get("year")):
             output["dateCollected"] = year

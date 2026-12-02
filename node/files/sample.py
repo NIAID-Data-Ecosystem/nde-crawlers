@@ -336,7 +336,12 @@ def parse_sample(sample):
     if sample_process := sample.get("protocol"):
         insert_value(output, "sampleProcess", sample_process)
 
+    # The collection place: geographic_location names it and the coordinate attributes
+    # fill its geo. The NDE schema (2026-11-18) records it as spatialCoverage with
+    # locationType "collection"; it dropped locationOfOrigin and itemLocation.
+    place = {"@type": "AdministrativeArea", "locationType": "collection"}
     geo = {"@type": "GeoCoordinates"}
+    transect = []  # the latitude_/longitude_start and _end points
     if attributes := sample.get("attributes"):
         for key, value in attributes.items():
             if not value:
@@ -372,16 +377,13 @@ def parse_sample(sample):
             elif key == "env_material":
                 insert_value(output, "environmentalSystem", parse_ontology_term(value))
             elif key == "geographic_location":
-                geo["name"] = value
-                # insert_value(output.setdefault("locationOfOrigin", {}).setdefault("geo", {}), "name", value)
+                place["name"] = value
             elif key == "latitude":
                 if latitude := parse_latitude(value):
                     geo["latitude"] = latitude
-                    # insert_value(output.setdefault("locationOfOrigin", {}).setdefault("geo", {}), "latitude", latitude)
             elif key == "longitude":
                 if longitude := parse_longitude(value):
                     geo["longitude"] = longitude
-                    # insert_value(output.setdefault("locationOfOrigin", {}).setdefault("geo", {}), "longitude", longitude)
             elif key == "sample_collection_date":
                 try:
                     value = dateutil.parser.parse(value).date().isoformat()
@@ -422,7 +424,6 @@ def parse_sample(sample):
                     insert_value(output, "sampleStorageTemperature", {"@type": "QuantitativeValue", "name": value})
             elif key == "elevation":
                 geo["elevation"] = value
-                # insert_value(output.setdefault("locationOfOrigin", {}).setdefault("geo", {}), "elevation", value)
             elif key == "weight":
                 insert_value(output, "associatedPhenotype", parse_weight(value))
             elif key == "host_weight":
@@ -444,13 +445,11 @@ def parse_sample(sample):
             elif key == "cultivar":
                 insert_value(output, "associatedGenotype", value)
             elif key == "lat_lon":
-                geo = {"@type": "GeoCoordinates"}
                 try:
                     lat, lon = parse_lat_lon(value)
                     if lat is not None and lon is not None:
                         geo["latitude"] = lat
                         geo["longitude"] = lon
-                        insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "geo": geo})
                     continue
                 except Exception as e:
                     logger.warning(f"Failed to parse latitude and longitude from value '{value}': {e}")
@@ -458,34 +457,38 @@ def parse_sample(sample):
             elif key == "latitude_start" or key == "longitude_start":
                 if key == "latitude_start":
                     try:
-                        geo = {"@type": "GeoCoordinates"}
+                        point = {"@type": "GeoCoordinates"}
                         latitude = float(value)
-                        geo["latitude"] = latitude
+                        point["latitude"] = latitude
                         if attributes.get("longitude_start"):
                             longitude = float(attributes.get("longitude_start"))
-                            geo["longitude"] = longitude
-                        insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "geo": geo})
+                            point["longitude"] = longitude
+                        transect.append(point)
                     except Exception as e:
                         logger.warning(f"Failed to parse latitude_start or longitude_start from value '{value}': {e}")
                         continue
             elif key == "latitude_end" or key == "longitude_end":
                 if key == "latitude_end":
                     try:
-                        geo = {"@type": "GeoCoordinates"}
+                        point = {"@type": "GeoCoordinates"}
                         latitude = float(value)
-                        geo["latitude"] = latitude
+                        point["latitude"] = latitude
                         if attributes.get("longitude_end"):
                             longitude = float(attributes.get("longitude_end"))
-                            geo["longitude"] = longitude
-                        insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "geo": geo})
+                            point["longitude"] = longitude
+                        transect.append(point)
                     except Exception as e:
                         logger.warning(f"Failed to parse latitude_end or longitude_end from value '{value}': {e}")
                         continue
             elif key == "altitude":
-                geo["altitude"] = value
-                # insert_value(output.setdefault("locationOfOrigin", {}).setdefault("geo", {}), "altitude", value)
+                # GeoCoordinates has elevation, not altitude; an explicit elevation attribute wins.
+                geo.setdefault("elevation", value)
             elif key == "sample_storage_location":
-                insert_value(output, "itemLocation", {"@type": "AdministrativeArea", "name": value})
+                insert_value(
+                    output,
+                    "spatialCoverage",
+                    {"@type": "AdministrativeArea", "name": value, "locationType": "item location"},
+                )
             elif key == "sample_volume_or_weight_for_dna_extraction":
                 insert_value(output, "sampleQuantity", parse_value_unit(value))
             elif key == "natural_host":
@@ -512,8 +515,11 @@ def parse_sample(sample):
             else:
                 insert_value(output, "additionalProperty", {"@type": "PropertyValue", "propertyID": key, "value": value})
 
-    if len(geo) > 1:  # (not just its @type)
-        insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "geo": geo})
+    points = ([geo] if len(geo) > 1 else []) + transect  # (geo is more than just its @type)
+    if points:
+        place["geo"] = points[0] if len(points) == 1 else points
+    if len(place) > 2:  # more than its @type and locationType
+        insert_value(output, "spatialCoverage", place)
 
     if cinf := sample.get("calc_info"):
         for key, value in cinf.items():

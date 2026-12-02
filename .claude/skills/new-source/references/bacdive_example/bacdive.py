@@ -189,7 +189,9 @@ def parse(records=None):
             if sample_type := isolation.get("sample type"):
                 insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": sample_type})
 
-            location = {"@type": "AdministrativeArea"}
+            # Where the strain was isolated: a spatialCoverage place with locationType "collection"
+            # (the schema's replacement for locationOfOrigin).
+            location = {"@type": "AdministrativeArea", "locationType": "collection"}
             if country := isolation.get("country"):
                 location["name"] = country
                 location["administrativeType"] = "country"
@@ -206,14 +208,19 @@ def parse(records=None):
                     logger.warning("Could not parse %s: %r", coordinate, raw_value)
             if len(geo) > 1:
                 location["geo"] = geo
-            if len(location) > 1:
-                insert_value(output, "locationOfOrigin", location)
+            if len(location) > 2:  # more than its @type and locationType
+                insert_value(output, "spatialCoverage", location)
 
             if continent := isolation.get("continent"):
                 insert_value(
                     output,
                     "spatialCoverage",
-                    {"@type": "AdministrativeArea", "name": continent},
+                    {
+                        "@type": "AdministrativeArea",
+                        "name": continent,
+                        "administrativeType": "continent",
+                        "locationType": "collection",
+                    },
                 )
             if host := isolation.get("host species"):
                 insert_value(output, "species", {"@type": "DefinedTerm", "name": host})

@@ -45,13 +45,13 @@ Name and taxonomic classification.type strain	yes
 Name and taxonomic classification.variant	Isotype of BacDive ID 77		
 Isolation, sampling and environmental information.isolation.@ref	5523		
 Isolation, sampling and environmental information.isolation.sample type	koala faeces	sampleType	
-Isolation, sampling and environmental information.isolation.country	Australia	locationOfOrigin.name	set locationOfOrigin.administrativeType = 'country'
-Isolation, sampling and environmental information.isolation.origin.country	AUS	locationOfOrigin.identifier	
-Isolation, sampling and environmental information.isolation.continent	Australia and Oceania	spatialCoverage.name	
+Isolation, sampling and environmental information.isolation.country	Australia	spatialCoverage.name	set spatialCoverage.administrativeType = 'country' and spatialCoverage.locationType = 'collection'
+Isolation, sampling and environmental information.isolation.origin.country	AUS	spatialCoverage.identifier	
+Isolation, sampling and environmental information.isolation.continent	Australia and Oceania	spatialCoverage.name	a separate place: set administrativeType = 'continent' and locationType = 'collection'
 Isolation, sampling and environmental information.isolation.geographic location	DSMZ		
 Isolation, sampling and environmental information.isolation.host species	Sphagnum	species.name	
-Isolation, sampling and environmental information.isolation.latitude	65.0167	locationOfOrigin.geo.latitude	
-Isolation, sampling and environmental information.isolation.longitude	35.7333	locationOfOrigin.geo.longitude	
+Isolation, sampling and environmental information.isolation.latitude	65.0167	spatialCoverage.geo.latitude	
+Isolation, sampling and environmental information.isolation.longitude	35.7333	spatialCoverage.geo.longitude	
 Isolation, sampling and environmental information.isolation.isolation date	1976	dateProcessed	
 Isolation, sampling and environmental information.isolation.sampling date	1982	dateCollected	
 Isolation, sampling and environmental information.isolation.enrichment culture	w+Sarc (water agar + nutrient bacteria cells)		

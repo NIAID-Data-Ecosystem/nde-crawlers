@@ -112,6 +112,39 @@ def typed_object(target, obj):
     return obj
 
 
+# The NDE schema (2026-11-18) dropped Sample locationOfOrigin and itemLocation: both are
+# now spatialCoverage places told apart by locationType. mapping_dict.json still targets
+# the old names, which keep the two roles apart while parsing.
+LOCATION_TYPES = {"locationOfOrigin": "collection", "itemLocation": "item location"}
+
+
+def fold_locations(output):
+    """Move the parsed locationOfOrigin / itemLocation places into spatialCoverage.
+
+    One collection place often arrives as separate attributes (geo_loc_name, lat_lon,
+    elev), each parsed into its own place; those are merged into one when they agree.
+    """
+    for field, location_type in LOCATION_TYPES.items():
+        places = output.pop(field, None)
+        places = places if isinstance(places, list) else [places] if places else []
+        for place in merge_places(places):
+            insert_value(output, "spatialCoverage", {**place, "locationType": location_type})
+
+
+def merge_places(places):
+    """Merge places into one unless two of them give a field (or a geo field) different values."""
+    merged, geo = {}, {}
+    for place in places:
+        for key, value in place.items():
+            target, field_value = (geo, value.items()) if key == "geo" else (merged, [(key, value)])
+            for field, item in field_value:
+                if target.setdefault(field, item) != item:
+                    return places
+    if geo:
+        merged["geo"] = geo
+    return [merged] if merged else []
+
+
 class EsummaryTooLargeError(Exception):
     """esummary returned the 10MB JSON-size error; retrying won't help — split the range."""
 
@@ -313,7 +346,7 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
                             except ValueError:
                                 logger.warning(f"Failed to convert latitude/longitude '{value}' to float for key '{k}'")
                                 continue
-                        if child2 in ["latitude", "longitude", "altitude", "depth"]:
+                        if child2 in ["latitude", "longitude", "elevation", "depth"]:
                             insert_value(geo, child2, value)
                         else:
                             insert_value(output, parent, typed_object(parent, {child1: {child2: value}}))
@@ -354,6 +387,8 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
 
     if len(geo) > 1:
         insert_value(output, "locationOfOrigin", {"@type": "AdministrativeArea", "geo": geo})
+
+    fold_locations(output)
 
 
 def build_record(uid, sample, id_list, sample_mapping, nde_mapping):

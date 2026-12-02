@@ -24,10 +24,18 @@ from scores import (
     DATASET_RECOMMENDED_FIELDS,
     DATASET_REQUIRED_AUGMENTED_FIELDS,
     DATASET_REQUIRED_FIELDS,
+    INFERENCE_RECOMMENDED_AUGMENTED_FIELDS,
+    INFERENCE_RECOMMENDED_FIELDS,
+    INFERENCE_REQUIRED_AUGMENTED_FIELDS,
+    INFERENCE_REQUIRED_FIELDS,
     RESOURCE_CATALOG_RECOMMENDED,
     RESOURCE_CATALOG_RECOMMENDED_AUGMENTED,
     RESOURCE_CATALOG_REQUIRED,
     RESOURCE_CATALOG_REQUIRED_AUGMENTED,
+    SAMPLE_RECOMMENDED_AUGMENTED_FIELDS,
+    SAMPLE_RECOMMENDED_FIELDS,
+    SAMPLE_REQUIRED_AUGMENTED_FIELDS,
+    SAMPLE_REQUIRED_FIELDS,
 )
 
 from .common import as_list
@@ -55,6 +63,8 @@ PLACEHOLDER_TERMS = frozenset(
         "not known",
         "not specified",
         "not applicable",
+        "not collected",
+        "restricted access",
         "no data",
         "missing",
         "unknown",
@@ -62,6 +72,9 @@ PLACEHOLDER_TERMS = frozenset(
         "disease",
     }
 )
+
+# What a place named by a placeholder can still tell us; such a place loses only its name.
+_PLACE_DETAILS = ("geo", "identifier", "alternateName")
 
 _BREAK_TAGS = re.compile(r"(<br\s*/?>|</p>)", re.IGNORECASE)
 
@@ -83,6 +96,18 @@ _SCORE_FIELDS = {
         RESOURCE_CATALOG_RECOMMENDED,
         RESOURCE_CATALOG_REQUIRED_AUGMENTED,
         RESOURCE_CATALOG_RECOMMENDED_AUGMENTED,
+    ),
+    "Sample": (
+        SAMPLE_REQUIRED_FIELDS,
+        SAMPLE_RECOMMENDED_FIELDS,
+        SAMPLE_REQUIRED_AUGMENTED_FIELDS,
+        SAMPLE_RECOMMENDED_AUGMENTED_FIELDS,
+    ),
+    "Inference": (
+        INFERENCE_REQUIRED_FIELDS,
+        INFERENCE_RECOMMENDED_FIELDS,
+        INFERENCE_REQUIRED_AUGMENTED_FIELDS,
+        INFERENCE_RECOMMENDED_AUGMENTED_FIELDS,
     ),
 }
 _DEFAULT_SCORE_FIELDS = (
@@ -122,20 +147,22 @@ def _strip_html(description) -> str:
 
 
 def drop_placeholder_terms(doc: Dict) -> Dict:
-    """Strip placeholder entries from species / infectiousAgent / healthCondition / measurementTechnique."""
-    for field in ("species", "infectiousAgent", "healthCondition", "measurementTechnique"):
+    """Strip placeholder entries ("unknown", "not applicable") from the term fields and spatialCoverage."""
+    for field in ("species", "infectiousAgent", "healthCondition", "measurementTechnique", "spatialCoverage"):
         if field not in doc:
             continue
         value = doc[field]
-        if isinstance(value, dict):
-            if _is_placeholder_term(value.get("name")):
-                doc.pop(field, None)
+        kept = []
+        for entry in as_list(value):
+            if _is_placeholder_term(_entry_name(entry)):
+                if field != "spatialCoverage" or not any(entry.get(key) for key in _PLACE_DETAILS):
+                    continue
+                entry.pop("name")
+            kept.append(entry)
+        if not kept:
+            doc.pop(field, None)
         elif isinstance(value, list):
-            kept = [entry for entry in value if not _is_placeholder_term(_entry_name(entry))]
-            if kept:
-                doc[field] = kept
-            else:
-                doc.pop(field, None)
+            doc[field] = kept
     return doc
 
 

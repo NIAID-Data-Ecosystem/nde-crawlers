@@ -1301,9 +1301,12 @@ class NDESourceUploader(BaseSourceUploader):
                             "longitude": {"type": "float"},
                         }
                     },
+                    # copy_to: free-text search finds records by place name, as it did
+                    # for Sample locationOfOrigin / itemLocation names.
                     "name": {
                         "type": "text",
                         "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
+                        "copy_to": ["all"],
                     },
                     "identifier": {
                         "type": "text",
@@ -2162,6 +2165,8 @@ class NDESourceSampleUploader(BaseSourceUploader):
                 }
             },
             "sex": {"type": "keyword", "copy_to": ["all"]},
+            # Sample locations moved here from locationOfOrigin / itemLocation (schema
+            # 2026-11-18); locationType tells collection places from item locations.
             "spatialCoverage": {
                 "properties": {
                     "@type": {
@@ -2176,13 +2181,18 @@ class NDESourceSampleUploader(BaseSourceUploader):
                                 "type": "text",
                                 "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
                             },
+                            "depth": {"type": "text"},
+                            "elevation": {"type": "text"},
                             "latitude": {"type": "float"},
                             "longitude": {"type": "float"},
                         }
                     },
+                    # copy_to: free-text search finds records by place name, as it did
+                    # for Sample locationOfOrigin / itemLocation names.
                     "name": {
                         "type": "text",
                         "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
+                        "copy_to": ["all"],
                     },
                     "identifier": {
                         "type": "text",

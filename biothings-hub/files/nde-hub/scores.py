@@ -26,10 +26,20 @@ COMPUTATIONAL_TOOL_RECOMMENDED = [
     "interactionStatistic",
     "license",
     "identifier",
-    "url"
+    "url",
+    "creditText",
+    "infectiousAgent",
+    "healthCondition",
+    "species"
 ]
 COMPUTATIONAL_TOOL_REQUIRED_AUGMENTED = ['funding']
-COMPUTATIONAL_TOOL_RECOMMENDED_AUGMENTED = ["citation", "topicCategory"]
+COMPUTATIONAL_TOOL_RECOMMENDED_AUGMENTED = [
+    "species",
+    "infectiousAgent",
+    "healthCondition",
+    "citation",
+    "topicCategory"
+]
 RESOURCE_CATALOG_REQUIRED = [
     "date",
     "funding",
@@ -67,7 +77,10 @@ RESOURCE_CATALOG_RECOMMENDED = [
     "collectionSize",
     "hasAPI",
     "hasDownload",
-    "collectionType"
+    "collectionType",
+    "creditText",
+    "creativeWorkStatus",
+    "publishingPrinciples"
 ]
 RESOURCE_CATALOG_REQUIRED_AUGMENTED = ["funding", "measurementTechnique"]
 RESOURCE_CATALOG_RECOMMENDED_AUGMENTED = [
@@ -110,6 +123,8 @@ DATASET_RECOMMENDED_FIELDS = [
     "identifier",
     "usageInfo",
     "interactionStatistic",
+    "sample",
+    "creditText",
 ]
 DATASET_REQUIRED_AUGMENTED_FIELDS = ["funding", "measurementTechnique"]
 DATASET_RECOMMENDED_AUGMENTED_FIELDS = [
@@ -130,6 +145,7 @@ DATA_COLLECTION_RECOMMENDED = [
     "citation",
     "conditionsOfAccess",
     "creator",
+    "creditText",
     "dateCreated",
     "datePublished",
     "exampleOfWork",
@@ -141,6 +157,7 @@ DATA_COLLECTION_RECOMMENDED = [
     "license",
     "measurementTechnique",
     "sameAs",
+    "sample",
     "spatialCoverage",
     "species",
     "temporalCoverage",
@@ -156,4 +173,93 @@ DATA_COLLECTION_RECOMMENDED_AUGMENTED = [
     "healthCondition",
     "citation",
     "topicCategory"
+]
+
+SAMPLE_REQUIRED_FIELDS = [
+    "name",
+    "url",
+    "identifier",
+    "includedInDataCatalog",
+    "author",
+    "date",
+]
+
+SAMPLE_RECOMMENDED_FIELDS = [
+    "description",
+    "sameAs",
+    "conditionsOfAccess",
+    "usageInfo",
+    "license",
+    "cellType",
+    "infectiousAgent",
+    "species",
+    "healthCondition",
+    "funding",
+    "creditText",
+    "anatomicalStructure",
+    "sex",
+    "developmentalStage",
+    "sampleAvailability",
+    "sampleProcess",
+    "sampleType",
+    "collectionMethod",
+    "instrument",
+    "collector",
+    "contributor",
+    "citation",
+    "dateModified",
+    "dateCollected",
+    "dateProcessed",
+    "interactionStatistic",
+    "keywords",
+    "sdPublisher",
+    "sourceOrganization",
+    "spatialCoverage",
+    "topicCategory",
+    "creativeWorkStatus",
+]
+
+SAMPLE_REQUIRED_AUGMENTED_FIELDS = []
+SAMPLE_RECOMMENDED_AUGMENTED_FIELDS = [
+    "species",
+    "infectiousAgent",
+    "healthCondition",
+    "citation",
+    "topicCategory"
+]
+
+INFERENCE_REQUIRED_FIELDS = [
+    "observationType",
+    "includedInDataCatalog",
+    "measurementQualifier",
+    "measuredProperty",
+    "observationAbout",
+    "value",
+    "url",
+    "date",
+]
+
+INFERENCE_RECOMMENDED_FIELDS = [
+    "semanticMapping",
+    "analyticalMethod",
+    "infectiousAgent",
+    "species",
+    "healthCondition",
+    "measurementTechnique",
+    "measurementDenominator",
+    "observationDate",
+    "variableMeasured",
+    "unitCode",
+    "unitText",
+    "identifier",
+    "name",
+    "subjectOf",
+]
+
+INFERENCE_REQUIRED_AUGMENTED_FIELDS = []
+INFERENCE_RECOMMENDED_AUGMENTED_FIELDS = [
+    "species",
+    "infectiousAgent",
+    "healthCondition",
+    "measurementTechnique"
 ]

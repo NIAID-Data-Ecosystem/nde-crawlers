@@ -15,12 +15,12 @@
     "identifier": ["value"],
     "infectiousAgent": ["object", "name"],
     "keywords": ["value"],
-    "locationOfOrigin": ["object", "name"],
     "measurementTechnique": ["object", "name"],
     "sameAs": ["value"],
     "sampleProcess": ["value"],
     "sampleQuantity": ["object", "value"],
     "sampleType": ["object", "name"],
+    "spatialCoverage": ["object", "name"],
     "species": ["object", "name"],
     "temporalCoverage": ["object", "duration"],
     "variableMeasured": ["object", "name"]

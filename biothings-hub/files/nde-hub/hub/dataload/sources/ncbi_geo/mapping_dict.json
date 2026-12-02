@@ -202936,7 +202936,7 @@
     "value"
   ],
   "geographic_location": [
-    "locationOfOrigin",
+    "spatialCoverage",
     "value"
   ],
   "protocol": [

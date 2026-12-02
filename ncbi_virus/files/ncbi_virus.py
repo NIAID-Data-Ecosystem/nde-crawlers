@@ -475,12 +475,23 @@ def _cached_taxonomy_hint(term: dict[str, Any]) -> Optional[dict[str, Any]]:
     return _taxonomy_hint(term.get("identifier"), term.get("name"))
 
 
+def _type_place(place: dict[str, Any]) -> dict[str, Any]:
+    """Mark a place as where isolates were collected.
+
+    The NDE schema (2026-11-18) records that as a spatialCoverage AdministrativeArea with
+    locationType "collection"; it dropped Sample locationOfOrigin.
+    """
+    place["@type"] = "AdministrativeArea"
+    place.setdefault("locationType", "collection")
+    return place
+
+
 def _place(name: Any, alternate_name: Any = None) -> Optional[dict[str, Any]]:
     clean_name = _clean_string(name)
     alt = _clean_string(alternate_name)
     if not clean_name and not alt:
         return None
-    place: dict[str, Any] = {"@type": "Place"}
+    place: dict[str, Any] = _type_place({})
     if clean_name:
         place["name"] = clean_name
     if alt:
@@ -915,7 +926,7 @@ def _sample_from_report(report: dict[str, Any]) -> Optional[dict[str, Any]]:
 
     places = _sample_location(report)
     if places:
-        sample["locationOfOrigin"] = places
+        sample["spatialCoverage"] = places
 
     host_names = (report.get("host") or {}).get("infraspecific_names") or {}
     sex = _clean_string(host_names.get("sex"))
@@ -1046,7 +1057,6 @@ class TaxonAccumulator:
     DICT_FIELDS = (
         "hosts",
         "spatial_coverage",
-        "sample_locations",
         "authors",
     )
     LIST_FIELDS = (
@@ -1079,7 +1089,6 @@ class TaxonAccumulator:
         self.completeness: Counter[str] = Counter()
         self.hosts: dict[str, dict[str, Any]] = {}
         self.spatial_coverage: dict[str, dict[str, Any]] = {}
-        self.sample_locations: dict[str, dict[str, Any]] = {}
         self.sample_sources: Counter[str] = Counter()
         self.mol_types: Counter[str] = Counter()
         self.purposes: Counter[str] = Counter()
@@ -1137,6 +1146,17 @@ class TaxonAccumulator:
         for host in accumulator.hosts.values():
             if isinstance(host, dict):
                 host.setdefault("@type", "DefinedTerm")
+        # Rows stored before the 2026-11-18 schema hold untyped "Place"s, and their
+        # example samples carry them as locationOfOrigin.
+        for place in accumulator.spatial_coverage.values():
+            if isinstance(place, dict):
+                _type_place(place)
+        for example in accumulator.sample_examples:
+            if isinstance(example, dict) and "locationOfOrigin" in example:
+                example["spatialCoverage"] = example.pop("locationOfOrigin")
+            for place in _as_list(example.get("spatialCoverage") if isinstance(example, dict) else None):
+                if isinstance(place, dict):
+                    _type_place(place)
         return accumulator
 
     def add(self, report: dict[str, Any]) -> None:
@@ -1200,7 +1220,6 @@ class TaxonAccumulator:
         for place in _sample_location(report):
             key = "|".join(str(place.get(k, "")) for k in ("name", "alternateName"))
             _add_limited_dict(self.spatial_coverage, key, place)
-            _add_limited_dict(self.sample_locations, key, place)
 
         host = report.get("host") or {}
         host_names = host.get("infraspecific_names") or {}
@@ -1296,9 +1315,6 @@ class TaxonAccumulator:
 
         if aggregate:
             sample["aggregateElement"] = aggregate
-
-        if self.sample_locations:
-            sample["locationOfOrigin"] = list(self.sample_locations.values())
 
         if self.earliest_collection or self.latest_collection:
             sample["temporalCoverage"] = {
