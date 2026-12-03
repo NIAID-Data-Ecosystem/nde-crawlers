@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import date
 
 import requests
@@ -9,6 +10,30 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
 PDB_API = "https://data.rcsb.org/rest/v1/core/entry"
+STRUCTURE_URL = "https://www.rcsb.org/structure/{}"
+PDB_CATALOG = {"@type": "DataCatalog", "name": "Protein Data Bank (PDB)", "url": "https://www.rcsb.org/"}
+
+# The databases of related entries we link to: their catalog and record page.
+RELATED_DATABASES = {
+    "PDB": (PDB_CATALOG, STRUCTURE_URL),
+    "EMDB": (
+        {"@type": "DataCatalog", "name": "Electron Microscopy Data Bank (EMDB)", "url": "https://www.ebi.ac.uk/emdb/"},
+        "https://www.ebi.ac.uk/emdb/{}",
+    ),
+    "BMRB": (
+        {"@type": "DataCatalog", "name": "Biological Magnetic Resonance Data Bank (BMRB)", "url": "https://bmrb.io/"},
+        "https://bmrb.io/data_library/summary/index.php?bmrbId={}",
+    ),
+}
+# External references that are related entries, not the same entry, by their database.
+RELATED_REFERENCE_TYPES = {"EM DATA RESOURCE": "EMDB", "BMRB": "BMRB"}
+
+# NIAID's Structural Genomics Centers for Infectious Diseases.
+NIAID_SG_CENTERS = {"SSGCID", "CSGID", "CSBID"}
+NIAID = "National Institute of Allergy and Infectious Diseases"
+
+ORCID = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
+PDB_ID = re.compile(r"[0-9][A-Z0-9]{3}")
 
 
 # Define a function to print a message before retrying
@@ -204,11 +229,15 @@ def getPDBmetadata(id, organisms):
         md["name"] = raw_data["struct"]["title"]
         md["description"] = raw_data["struct"]["title"]
         md["_id"] = f"{raw_data['rcsb_id']}"
+        pdb_database = next((db for db in raw_data.get("database_2", []) if db.get("database_id") == "PDB"), {})
         md["identifier"] = raw_data["rcsb_id"]
-        md["doi"] = f"10.2210/{md['_id']}/pdb"
-        md["author"] = [{"@type": "Person", "name": author["name"]} for author in raw_data["audit_author"]]
-        if citations := raw_data.get("citation"):
-            md["citation"] = [getCitation(citation) for citation in citations]
+        # The extended PDB ID, as in pdb_00007r4i.
+        if (extended_id := pdb_database.get("pdbx_database_accession")) and extended_id != md["identifier"]:
+            md["identifier"] = [md["identifier"], extended_id]
+        md["doi"] = pdb_database.get("pdbx_DOI") or f"10.2210/pdb{raw_data['rcsb_id'].lower()}/pdb"
+        md["author"] = getAuthors(raw_data)
+        if citations := getCitations(raw_data.get("citation") or []):
+            md["citation"] = citations
 
         if raw_data.get("exptl"):
             mt_dict = {
@@ -262,9 +291,9 @@ def getPDBmetadata(id, organisms):
                 },
                 "infrared spectroscopy": {
                     "@type": "DefinedTerm",
-                    "name": "Infrared Spectroscopy",
-                    "url": "http://purl.uniprot.org/core/Fiber_Diffraction",
-                    "inDefinedTermSet": "UNIPROT",
+                    "name": "infrared absorption spectroscopy",
+                    "url": "http://purl.obolibrary.org/obo/CHMO_0000630",
+                    "inDefinedTermSet": "CHMO",
                 },
                 "fiber diffraction": {
                     "@type": "DefinedTerm",
@@ -296,7 +325,7 @@ def getPDBmetadata(id, organisms):
                     "@type": "DefinedTerm",
                     "name": "In Silico Modeling",
                     "url": "http://purl.obolibrary.org/obo/NCIT_C189092",
-                    "inDefinedTermSet": "CHMO",
+                    "inDefinedTermSet": "NCIT",
                 },
             }
             for technique in raw_data["exptl"]:
@@ -308,17 +337,20 @@ def getPDBmetadata(id, organisms):
                         # Otherwise, just append the single entry
                         md.setdefault("measurementTechnique", []).append(mt_dict[technique["method"].lower()])
 
-        if "pdbx_audit_support" in raw_data.keys():
-            funding_list = []
-            for funder in raw_data["pdbx_audit_support"]:
-                funding = getFunding(funder)
-                if funding is not None:
-                    funding_list.append(funding)
-            if funding_list:
-                md["funding"] = funding_list
+        funding_list = []
+        for funder in raw_data.get("pdbx_audit_support", []):
+            funding = getFunding(funder)
+            if funding is not None:
+                funding_list.append(funding)
+        if sg_funding := getStructuralGenomicsFunding(raw_data, funding_list):
+            funding_list.append(sg_funding)
+        if funding_list:
+            md["funding"] = funding_list
 
-        md["datePublished"] = raw_data["rcsb_accession_info"]["deposit_date"][0:10]
-        md["dateModified"] = raw_data["rcsb_accession_info"]["revision_date"][0:10]
+        accession_info = raw_data["rcsb_accession_info"]
+        md["dateCreated"] = accession_info["deposit_date"][0:10]
+        md["datePublished"] = (accession_info.get("initial_release_date") or accession_info["deposit_date"])[0:10]
+        md["dateModified"] = accession_info["revision_date"][0:10]
         md["distribution"] = [
             {
                 "@type": "DataDownload",
@@ -348,8 +380,22 @@ def getPDBmetadata(id, organisms):
             "name": "The Protein Data Bank",
             "versionDate": today,
         }
-        if "rcsb_external_references" in raw_data.keys():
-            md["sameAs"] = [link["link"] for link in raw_data["rcsb_external_references"]]
+        # EMDB maps and BMRB entries are related entries, not the same entry, so
+        # they go to isRelatedTo; the other external references stay sameAs.
+        if same_as := [
+            ref["link"]
+            for ref in raw_data.get("rcsb_external_references", [])
+            if ref.get("link") and ref.get("type") not in RELATED_REFERENCE_TYPES
+        ]:
+            md["sameAs"] = same_as
+        if initial_models := getInitialModels(raw_data):
+            md["isBasedOn"] = initial_models
+        # An initial model is usually also listed as a related entry.
+        based_on = {model["identifier"] for model in initial_models}
+        if related := [entry for entry in getRelatedEntries(raw_data) if entry["identifier"] not in based_on]:
+            md["isRelatedTo"] = related
+        if groups := getDepositGroups(raw_data):
+            md["isPartOf"] = groups
         return md
     else:
         # logger.info(f"ID {id} returned an error from the API")
@@ -370,12 +416,130 @@ def getCitation(citation):
     if "journal_volume" in citation.keys():
         cite["volumeNumber"] = citation["journal_volume"]
     if "year" in citation.keys():
-        cite["datePublished"] = citation["year"]
-    if "pdbx_database_id_doi" in citation.keys():
-        cite["doi"] = citation["pdbx_database_id_doi"]
-    if "pdbx_database_id_pub_med" in citation.keys():
-        cite["pmid"] = citation["pdbx_database_id_pub_med"]
+        cite["datePublished"] = str(citation["year"])
+    if (doi := str(citation.get("pdbx_database_id_DOI") or "").strip()).startswith("10."):
+        cite["doi"] = doi
+    # The API gives the PMID as a number.
+    if (pmid := str(citation.get("pdbx_database_id_PubMed") or "").strip()).isdigit() and int(pmid) > 0:
+        cite["pmid"] = pmid
     return cite
+
+
+def getCitations(citations):
+    """The entry's citations, without "To Be Published" placeholders that have no DOI or PMID."""
+    cites = []
+    for citation in citations:
+        cite = getCitation(citation)
+        placeholder = str(citation.get("journal_abbrev") or "").strip().rstrip(".").casefold() == "to be published"
+        if placeholder and not (cite.get("doi") or cite.get("pmid")):
+            continue
+        cites.append(cite)
+    return cites
+
+
+def getAuthors(raw_data):
+    """The entry's authors, with ORCIDs. A structural genomics center listed as an author is an Organization."""
+    centers = {
+        str(project.get(key) or "").strip().casefold()
+        for project in raw_data.get("pdbx_SG_project", [])
+        for key in ("full_name_of_center", "initial_of_center")
+    } - {""}
+    authors = []
+    for audit_author in raw_data.get("audit_author", []):
+        if not (name := str(audit_author.get("name") or "").strip()):
+            continue
+        # As in "Seattle Structural Genomics Center for Infectious Disease (SSGCID)".
+        match = re.fullmatch(r"(.*?)\s*\(([^()]*)\)", name)
+        if name.casefold() in centers or (match and {match[1].casefold(), match[2].casefold()} & centers):
+            authors.append({"@type": "Organization", "name": name})
+            continue
+        author = {"@type": "Person", "name": name}
+        if ORCID.fullmatch(orcid := str(audit_author.get("identifier_ORCID") or "").strip()):
+            author["identifier"] = orcid
+            author["url"] = f"https://orcid.org/{orcid}"
+        authors.append(author)
+    return authors
+
+
+def getStructuralGenomicsFunding(raw_data, funding_list):
+    """NIAID funding for an entry from a NIAID structural genomics center, when no funder named is NIAID.
+
+    Many of these entries list no funding of their own.
+    """
+    niaid_center = any(
+        project.get("initial_of_center") in NIAID_SG_CENTERS
+        or str(project.get("project_name") or "").startswith("NIAID")
+        for project in raw_data.get("pdbx_SG_project", [])
+    )
+    if not niaid_center:
+        return None
+    if any("allergy and infectious" in grant["funder"]["name"].casefold() for grant in funding_list):
+        return None
+    return {"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": NIAID}}
+
+
+def _related_entry(database, accession):
+    catalog, url = RELATED_DATABASES[database]
+    # A CreativeWork reference, as other sources link records in another repository.
+    return {
+        "@type": "CreativeWork",
+        "identifier": accession,
+        "url": url.format(accession),
+        "includedInDataCatalog": dict(catalog),
+    }
+
+
+def getRelatedEntries(raw_data):
+    """Related PDB, EMDB and BMRB entries, from the related-entry list and the external references."""
+    own_id = raw_data["rcsb_id"].upper()
+    related = {}
+    for entry in raw_data.get("pdbx_database_related", []):
+        database, accession = entry.get("db_name"), str(entry.get("db_id") or "").strip()
+        if database == "PDB":
+            accession = accession.upper()
+            if not PDB_ID.fullmatch(accession) or accession == own_id:
+                continue
+        if database not in RELATED_DATABASES or not accession:
+            continue
+        item = related.setdefault((database, accession), _related_entry(database, accession))
+        if (content_type := entry.get("content_type")) and content_type != "unspecified":
+            item["relationship"] = content_type
+    for reference in raw_data.get("rcsb_external_references", []):
+        database = RELATED_REFERENCE_TYPES.get(reference.get("type"))
+        if database and (accession := str(reference.get("id") or "").strip()):
+            related.setdefault((database, accession), _related_entry(database, accession))
+    return list(related.values())
+
+
+def getInitialModels(raw_data):
+    """The PDB entries the structure was refined from."""
+    own_id = raw_data["rcsb_id"].upper()
+    accessions = [
+        str(model.get("accession_code") or "").strip().upper()
+        for model in raw_data.get("pdbx_initial_refinement_model", [])
+        if model.get("source_name") == "PDB"
+    ]
+    return [
+        _related_entry("PDB", accession)
+        for accession in dict.fromkeys(accessions)
+        if PDB_ID.fullmatch(accession) and accession != own_id
+    ]
+
+
+def getDepositGroups(raw_data):
+    """The group depositions, such as a fragment screen, the entry belongs to."""
+    groups = []
+    for group in raw_data.get("pdbx_deposit_group", []):
+        if group_id := str(group.get("group_id") or "").strip():
+            item = {
+                "@type": "CreativeWork",
+                "identifier": group_id,
+                "url": f"https://www.rcsb.org/groups/summary/entry/{group_id}",
+            }
+            if title := str(group.get("group_title") or "").strip():
+                item["name"] = title
+            groups.append(item)
+    return groups
 
 
 def getFunding(funding):
@@ -388,7 +552,6 @@ def getFunding(funding):
             cleaned_name = cleaned_name.replace("National Institutes of Health/", "")
 
         # Remove "NIH/" from within parentheses but keep the parentheses and acronym
-        import re
         cleaned_name = re.sub(r'\(NIH/([^)]*)\)', r'(\1)', cleaned_name)
 
         funder = {"@type": "Organization", "name": cleaned_name.strip()}
