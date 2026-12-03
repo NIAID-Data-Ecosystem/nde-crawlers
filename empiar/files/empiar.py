@@ -131,10 +131,10 @@ EXPERIMENT_MAPPINGS = {
             "url": "http://purl.obolibrary.org/obo/CHMO_0000068",
         }
     ],
-    "FIB SEM": [
+    "FIB-SEM": [
         {
             "@type": "DefinedTerm",
-            "alternateName": "FIB SEM",
+            "alternateName": "FIB-SEM",
             "identifier": "FBbi_00050000",
             "inDefinedTermSet": "EFO",
             "name": "focussed ion beam scanning electron microscopy (FIB-SEM)",
@@ -197,8 +197,27 @@ EXPERIMENT_MAPPINGS = {
     ],
     "ssET": [
         {"@type": "DefinedTerm", "alternateName": "ssET", "name": "serial section electron tomography"},
+        {
+            "@type": "DefinedTerm",
+            "identifier": "D055032",
+            "inDefinedTermSet": "MESH",
+            "name": "Electron Microscope Tomography",
+            "url": "http://id.nlm.nih.gov/mesh/D055032",
+        },
     ],
 }
+# "Exception" is EMPIAR's type for an entry with no EMDB entry behind it. Every
+# such entry so far holds electron microscopy images (micrographs, tilt series,
+# particles), so it gets the same generic term as an EMDB-linked entry.
+EXPERIMENT_MAPPINGS["Exception"] = EXPERIMENT_MAPPINGS["EMDB"]
+# Experiment types that are not a technique, so not a keyword either.
+NON_TECHNIQUE_TYPES = {"Exception"}
+
+# EMPIAR's FAQ: "All data in EMPIAR is freely and publicly available to the
+# global community under the CC0 license."
+LICENSE = "https://creativecommons.org/publicdomain/zero/1.0/"
+PI_ROLE = "Principal investigator"
+CORRESPONDING_ROLE = "Corresponding author"
 
 ALLOWED_OUTPUT_PATHS = {
     ("@context",),
@@ -210,6 +229,7 @@ ALLOWED_OUTPUT_PATHS = {
     ("author", "givenName"),
     ("author", "identifier"),
     ("author", "name"),
+    ("author", "role"),
     ("author", "url"),
     ("citation", "author", "name"),
     ("citation", "datePublished"),
@@ -246,11 +266,19 @@ ALLOWED_OUTPUT_PATHS = {
     ("isBasedOn",),
     ("isBasisFor", "identifier"),
     ("isBasisFor", "includedInDataCatalog"),
+    ("isBasisFor", "name"),
+    ("isBasisFor", "url"),
     ("isPartOf", "identifier"),
     ("isPartOf", "includedInDataCatalog"),
+    ("isPartOf", "name"),
+    ("isPartOf", "url"),
     ("isRelatedTo", "identifier"),
     ("isRelatedTo", "includedInDataCatalog"),
+    ("isRelatedTo", "name"),
+    ("isRelatedTo", "relationship"),
+    ("isRelatedTo", "url"),
     ("keywords",),
+    ("license",),
     ("measurementTechnique",),
     ("measurementTechnique", "alternateName"),
     ("measurementTechnique", "identifier"),
@@ -571,6 +599,36 @@ def _person_from_author(raw_author, role=None):
     return person if person.keys() - {"@type"} else None
 
 
+def _merge_people(people):
+    """One entry per person, in first-seen order.
+
+    The PI, the corresponding author and the entry's authors are usually the same
+    people. Two entries match on ORCID, or on full name unless their ORCIDs
+    differ. A merged entry keeps the first entry's values, gains the missing
+    ones from the others and lists every role.
+    """
+    merged = []
+    for person in people:
+        orcid = person.get("identifier")
+        name = " ".join(person.get("name", "").split()).casefold()
+        for existing in merged:
+            existing_orcid = existing.get("identifier")
+            if (orcid and orcid == existing_orcid) or (
+                name
+                and name == " ".join(existing.get("name", "").split()).casefold()
+                and not (orcid and existing_orcid)
+            ):
+                roles = _unique(_as_list(existing.get("role")) + _as_list(person.get("role")))
+                for key, value in person.items():
+                    existing.setdefault(key, value)
+                if roles:
+                    existing["role"] = roles[0] if len(roles) == 1 else roles
+                break
+        else:
+            merged.append(dict(person))
+    return merged
+
+
 def _citation_from_record(raw_citation):
     if not isinstance(raw_citation, dict):
         return None
@@ -578,7 +636,9 @@ def _citation_from_record(raw_citation):
     citation = {"@type": "ScholarlyArticle"}
     if title := _clean_text(raw_citation.get("title")):
         citation["name"] = title
-    if doi := _clean_text(raw_citation.get("doi")):
+    # Some citation DOIs come as "doi:10.7554/eLife.00461".
+    doi = re.sub(r"^(doi:|https?://(dx\.)?doi\.org/)", "", _clean_text(raw_citation.get("doi")) or "", flags=re.I)
+    if doi := _clean_text(doi):
         citation["doi"] = doi
         citation["identifier"] = doi
         citation["url"] = f"https://doi.org/{doi}"
@@ -765,6 +825,7 @@ def parse(ids: Iterable[str] | None = None):
             "url": url,
             "includedInDataCatalog": {**CATALOG, "archivedAt": url},
             "conditionsOfAccess": "Open",
+            "license": LICENSE,
             "topicCategory": TOPIC_CATEGORY,
         }
 
@@ -774,7 +835,8 @@ def parse(ids: Iterable[str] | None = None):
         if description := _description(record):
             output["description"] = description
 
-        distribution = {"@type": "DataDownload"}
+        # The entry's public FTP folder, which holds every image set.
+        distribution = {"@type": "DataDownload", "contentUrl": download_url}
         if dataset_size := _clean_text(record.get("dataset_size")):
             distribution["contentSize"] = dataset_size
         if encoding_formats := _encoding_formats(record):
@@ -810,7 +872,7 @@ def parse(ids: Iterable[str] | None = None):
 
         keywords = []
         for key in ("experiment_type", "scale"):
-            if value := _clean_text(record.get(key)):
+            if (value := _clean_text(record.get(key))) and value not in NON_TECHNIQUE_TYPES:
                 keywords.append(value)
         for image_set in _as_list(record.get("imagesets")):
             if isinstance(image_set, dict) and (category := _clean_text(image_set.get("category"))):
@@ -823,11 +885,11 @@ def parse(ids: Iterable[str] | None = None):
 
         authors = []
         for pi in _as_list(record.get("principal_investigator")):
-            person = _person_from_author(pi)
+            person = _person_from_author(pi, role=PI_ROLE)
             if person:
                 authors.append(person)
         for corresponding_author in _as_list(record.get("corresponding_author")):
-            person = _person_from_author(corresponding_author)
+            person = _person_from_author(corresponding_author, role=CORRESPONDING_ROLE)
             if person:
                 authors.append(person)
         for author in _as_list(record.get("authors")):
@@ -835,7 +897,7 @@ def parse(ids: Iterable[str] | None = None):
             if person:
                 authors.append(person)
         if authors:
-            output["author"] = _unique(authors)
+            output["author"] = _merge_people(authors)
 
         citations = []
         languages = []
@@ -906,6 +968,8 @@ def parse(ids: Iterable[str] | None = None):
                 "Image Data Resource",
                 "https://idr.openmicroscopy.org",
                 "related IDR entry",
+                # IDR has no page per study name; its search opens the study.
+                url_template="https://idr.openmicroscopy.org/search/?query=Name:{accession}",
             )
             if item:
                 related.append(item)
