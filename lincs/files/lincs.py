@@ -1,5 +1,6 @@
 import datetime
 import logging
+import re
 
 import requests
 
@@ -59,6 +60,9 @@ class LINCS:
             url = f'https://lincsportal.ccs.miami.edu/datasets/view/{document["datasetid"]}'
             document["url"] = url
             document["includedInDataCatalog"]["archivedAt"] = url
+            # LDP data packages download without login.
+            document["conditionsOfAccess"] = "Open"
+            document["isAccessibleForFree"] = True
 
             if "assayoverview" in document:
                 document["description"] = document.pop("assayoverview")
@@ -81,7 +85,20 @@ class LINCS:
                 document.pop("centerfullname")
 
             if "funding" in document:
-                document["funding"] = {"@type": "MonetaryGrant", "identifier": document.pop("funding")}
+                # One string may hold several grants: "NIH 1U54HG006097-01; NIH 1U54HL127365-01".
+                funding = document.pop("funding")
+                if isinstance(funding, str):
+                    funding = re.split(r"[;,]", funding)
+                grants = [{"@type": "MonetaryGrant", "identifier": grant.strip()} for grant in funding if grant.strip()]
+                if grants:
+                    document["funding"] = grants if len(grants) > 1 else grants[0]
+
+            if "publication" in document:
+                publication = document.pop("publication")
+                if isinstance(publication, list):
+                    publication = ",".join(str(pmid) for pmid in publication)
+                if publication:
+                    document["pmids"] = str(publication)
 
             if "datemodified" in document:
                 try:
@@ -182,9 +199,15 @@ class LINCS:
                 document.pop("tool")
                 document.pop("toollink")
             if "protocol" in document:
-                document.setdefault("isBasedOn", []).append(
-                    {"@type": "CreativeWork", "url": document.pop("protocol"), "name": "protocol"}
-                )
+                protocols = document.pop("protocol")
+                # Some values list several URLs separated by "; ".
+                if isinstance(protocols, str):
+                    protocols = protocols.split("; ")
+                for protocol in protocols:
+                    if protocol.strip():
+                        document.setdefault("isBasedOn", []).append(
+                            {"@type": "CreativeWork", "url": protocol.strip(), "name": "protocol"}
+                        )
 
             # Only change isRelatedTo: initially set it based on datasetgroup, then update later.
             if "datasetgroup" in document:

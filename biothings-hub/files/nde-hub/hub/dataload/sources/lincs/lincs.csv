@@ -25,3 +25,4 @@ toollink,isBasedOn
 tool,isBasedOn
 protocol,isBasedOn.url
 protein,keywords
+publication,citation
