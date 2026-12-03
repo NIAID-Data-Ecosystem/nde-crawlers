@@ -39,14 +39,17 @@ AGGREGATE_ATTR_MAP = {
     "dev_stage": "developmentalStage",
     "development_stage": "developmentalStage",
     "developmental_stage": "developmentalStage",
+    "developmental stage": "developmentalStage",
     "genotype": "associatedGenotype",
     "strain": "associatedGenotype",
     "phenotype": "associatedPhenotype",
-    "tissue": "sampleType",
-    "tissue_type": "sampleType",
+    "tissue": "anatomicalStructure",
+    "tissue_type": "anatomicalStructure",
+    "organism part": "anatomicalStructure",
+    "body site": "anatomicalStructure",
+    "body_site": "anatomicalStructure",
     "source_name": "sampleType",
     "sample_type": "sampleType",
-    "isolate": "sampleType",
 }
 
 # Maps SRA sample attribute tags to dataset-level field names
@@ -55,6 +58,81 @@ DATASET_ATTR_MAP = {
     "host_disease": "healthCondition",
     "disease_state": "healthCondition",
 }
+
+# Sample attribute tags naming the organism a sample was taken from
+HOST_TAGS = ("host", "host_scientific_name")
+
+# The SRA_Accessions.tab columns cached for each study, in the order query_sra reads them
+STUDY_COLUMNS = [
+    "Accession",
+    "Type",
+    "Status",
+    "Updated",
+    "Published",
+    "Experiment",
+    "Sample",
+    "BioProject",
+    "ReplacedBy",
+]
+RUN_SELECTOR_URL = "https://www.ncbi.nlm.nih.gov/Traces/study/?acc={}"
+DBGAP_STUDY_URL = "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={}"
+# Like isBasedOn, distribution lists at most this many runs
+MAX_RUN_FILES = 100
+MONTHS = {
+    month: i
+    for i, month in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)
+}
+
+
+def clean_attribute(value):
+    """A sample attribute value, stripped, or None when it is a placeholder such as "missing"."""
+    value = str(value or "").strip()
+    if not value or value.casefold() in INVALID_SAMPLE_VALUES or value.casefold().startswith("missing:"):
+        return None
+    return value
+
+
+def collection_dates(value):
+    """The dates in an INSDC collection_date as ISO strings (YYYY, YYYY-MM or YYYY-MM-DD).
+
+    Takes "2018-05", "2020-02-14T10:00Z", "13-Jun-2020", "Jun-2020" and ranges of
+    these ("2016-01-30/2018-12-01"). Returns [] for anything else, or a date in the future.
+    """
+    dates = []
+    for part in str(value).split("/"):
+        part = part.strip()
+        if match := re.fullmatch(r"(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?(?:T[\d:.]+Z?)?", part):
+            year, month, day = match.groups()
+        elif match := re.fullmatch(r"(?:(\d{1,2})-)?([A-Za-z]{3})-(\d{4})", part):
+            day, month, year = match.groups()
+            if not (month := MONTHS.get(month.casefold())):
+                return []
+        else:
+            return []
+        try:
+            datetime.date(int(year), int(month or 1), int(day or 1))
+        except ValueError:
+            return []
+        date = "-".join(f"{int(n):02d}" if i else n for i, n in enumerate((year, month, day)) if n)
+        if int(year) < 1800 or date > datetime.date.today().isoformat()[: len(date)]:
+            return []
+        dates.append(date)
+    return dates
+
+
+def file_size(size):
+    """A byte count as text, as in "559.99 MB"."""
+    try:
+        size = float(size)
+    except (TypeError, ValueError):
+        return None
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1000:
+            break
+        size /= 1000
+    else:
+        unit = "TB"
+    return f"{int(size)} bytes" if unit == "bytes" else f"{size:.2f} {unit}"
 
 
 class NCBI_SRA(NDEDatabase):
@@ -67,6 +145,8 @@ class NCBI_SRA(NDEDatabase):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # accession -> (Visibility, Received) from this run's SRA_Accessions.tab, for every live study
+        self.study_access = {}
         self.ncbi_api_key = os.environ.get("NCBI_API_KEY")
         if not self.ncbi_api_key:
             try:
@@ -203,10 +283,27 @@ class NCBI_SRA(NDEDatabase):
                 pkg, "./STUDY/DESCRIPTOR/STUDY_ABSTRACT"
             )
 
+            # The study's PubMed links
+            pmids = [
+                xref.findtext("ID", "").strip()
+                for xref in pkg.findall("./STUDY/STUDY_LINKS/STUDY_LINK/XREF_LINK")
+                if xref.findtext("DB", "").strip().casefold() == "pubmed"
+            ]
+            if pmids := [pmid for pmid in pmids if pmid.isdigit()]:
+                d["study_pubmed_ids"] = pmids
+
             for run_el in pkg.findall("./RUN_SET/RUN"):
                 d2 = dict(d)
                 d2["run"] = run_el.attrib.get("accession", "")
                 d2["published"] = run_el.attrib.get("published", "")
+                # The run's normalized SRA file, free to download; dbGaP runs list none
+                for sra_file in run_el.findall("./SRAFiles/SRAFile"):
+                    url = sra_file.attrib.get("url", "")
+                    if sra_file.attrib.get("semantic_name") == "SRA Normalized" and url.startswith("https://"):
+                        d2["sra_file_url"] = url
+                        d2["sra_file_size"] = sra_file.attrib.get("size", "")
+                        d2["sra_file_date"] = sra_file.attrib.get("date", "")
+                        break
                 results.append(d2)
 
         return results
@@ -328,33 +425,30 @@ class NCBI_SRA(NDEDatabase):
             logger.error(f"Error for {study_acc}: {e}")
             return (study_acc, json.dumps(None))
 
+    def read_live_studies(self, path="SRA_Accessions.tab"):
+        """The live STUDY rows of SRA_Accessions.tab.
+
+        The file lists every SRA object (36 GB), so it is read in chunks and only the
+        study rows are kept. Each study's Visibility and Received go to `study_access`
+        rather than the cache, so that parse() has them for cached studies too.
+        """
+        studies = pd.concat(
+            chunk[(chunk["Status"] == "live") & (chunk["Type"] == "STUDY")]
+            for chunk in pd.read_csv(
+                path, sep="\t", usecols=STUDY_COLUMNS + ["Received", "Visibility"], chunksize=1_000_000
+            )
+        )
+        self.study_access = dict(zip(studies["Accession"], zip(studies["Visibility"], studies["Received"])))
+        return studies
+
     def load_cache(self):
         fileloc = "https://ftp.ncbi.nlm.nih.gov/sra/reports/Metadata/SRA_Accessions.tab"
         self._download_file(fileloc, "SRA_Accessions.tab")
 
         logger.info("Retrieving Studies from SRA_Accessions.tab")
 
-        df = pd.read_csv(
-            r"SRA_Accessions.tab",
-            sep="\t",
-            usecols=[
-                "Accession",
-                "Type",
-                "Status",
-                "Updated",
-                "Published",
-                "Experiment",
-                "Sample",
-                "BioProject",
-                "ReplacedBy",
-            ],
-        )
-
-        only_live = df[df["Status"] == "live"]
-        filtered = only_live[only_live["Type"] == "STUDY"]
-        accession_list = filtered[
-            ["Accession", "Type", "Status", "Updated", "Published", "Experiment", "Sample", "BioProject", "ReplacedBy"]
-        ].values.tolist()
+        filtered = self.read_live_studies()
+        accession_list = filtered[STUDY_COLUMNS].values.tolist()
 
         # Used for testing small chunks of data
         if self.DATA_LIMIT:
@@ -429,9 +523,22 @@ class NCBI_SRA(NDEDatabase):
                 )
             if replaced_by := ftp_info.get("ftp_replacedBy"):
                 output["sameAs"] = replaced_by
+            if accession:
+                output["identifier"] = [accession]
+
+            # SRA data is public or dbGaP controlled-access
+            visibility, received = self.study_access.get(accession, (None, None))
+            if isinstance(visibility, str) and visibility.strip() not in ("", "-"):
+                if visibility.strip() == "public":
+                    output["conditionsOfAccess"] = "Open"
+                    output["isAccessibleForFree"] = True
+                else:
+                    output["conditionsOfAccess"] = "Restricted"
+            if isinstance(received, str) and re.match(r"\d{4}-\d{2}-\d{2}", received):
+                output["dateCreated"] = received[:10]
 
             is_based_on = []
-            distribution_list = []
+            run_files = []
             species_list = []
             seen_species = set()
             measurement_technique_list = []
@@ -446,9 +553,14 @@ class NCBI_SRA(NDEDatabase):
                 "associatedGenotype": set(),
                 "associatedPhenotype": set(),
                 "sampleType": set(),
+                "anatomicalStructure": set(),
                 "instrument": set(),
             }
             health_condition_set = set()
+            countries = {}
+            dates_collected = []
+            pmids = set()
+            dbgap_studies = {}
 
             for run_metadata in study_metadata:
                 if study_title := run_metadata.get("study_title"):
@@ -456,37 +568,50 @@ class NCBI_SRA(NDEDatabase):
                 if study_abstract := run_metadata.get("study_abstract"):
                     output["description"] = study_abstract
 
-                author_dict = {"@type": "Person"}
+                # The submitting organization; Organization/Name is never a person
+                author_dict = {"@type": "Organization"}
                 if organisation := run_metadata.get("organisation"):
                     author_dict["name"] = organisation
                 if organisation_contact_email := run_metadata.get("organisation_contact_email"):
                     author_dict["email"] = organisation_contact_email
-                if bool(author_dict) and author_dict not in author_list:
+                if author_dict.get("name") and author_dict not in author_list:
                     author_list.append(author_dict)
 
-                # distribution
-                distribution_dict = {"@type": "DataDownload"}
-                if gcp_url := run_metadata.get("GCP_url"):
-                    distribution_dict["contentUrl"] = gcp_url
-                if run_metadata.get("GCP_free_egress"):
-                    output["isAccessibleForFree"] = True
-                if bool(distribution_dict) and distribution_dict not in distribution_list:
-                    distribution_list.append(distribution_dict)
+                # distribution: each run's normalized SRA file
+                if (file_url := run_metadata.get("sra_file_url")) and len(run_files) < MAX_RUN_FILES:
+                    run_file = {
+                        "@type": "DataDownload",
+                        "name": run_metadata.get("run") or file_url,
+                        "contentUrl": file_url,
+                    }
+                    if size := file_size(run_metadata.get("sra_file_size")):
+                        run_file["contentSize"] = size
+                    if re.match(r"\d{4}-\d{2}-\d{2}", file_date := run_metadata.get("sra_file_date") or ""):
+                        run_file["dateModified"] = file_date[:10]
+                    if run_file not in run_files:
+                        run_files.append(run_file)
 
-                distribution_dict = {"@type": "DataDownload"}
-                if aws_url := run_metadata.get("AWS_url"):
-                    distribution_dict["contentUrl"] = aws_url
-                if run_metadata.get("AWS_free_egress"):
-                    output["isAccessibleForFree"] = True
-                if bool(distribution_dict) and distribution_dict not in distribution_list:
-                    distribution_list.append(distribution_dict)
-
-                # species
-                if taxon_name := run_metadata.get("taxon_name"):
-                    if taxon_name not in seen_species:
+                # species: the sample's organism, and the host it came from
+                taxon_names = [run_metadata.get("taxon_name")]
+                taxon_names += [clean_attribute(run_metadata.get(tag)) for tag in HOST_TAGS]
+                for taxon_name in taxon_names:
+                    if taxon_name and taxon_name not in seen_species:
                         species_dict = {"@type": "DefinedTerm", "name": taxon_name}
                         seen_species.add(taxon_name)
                         species_list.append(species_dict)
+
+                # where and when the samples were collected
+                if geo_loc_name := clean_attribute(run_metadata.get("geo_loc_name")):
+                    # INSDC geo_loc_name is "country[:region, locality]", the country from a fixed list
+                    if country := geo_loc_name.split(":")[0].strip():
+                        countries.setdefault(country.casefold(), country)
+                if collection_date := clean_attribute(run_metadata.get("collection_date")):
+                    dates_collected.extend(collection_dates(collection_date))
+
+                pmids.update(run_metadata.get("study_pubmed_ids") or [])
+                # dbGaP studies (controlled access) put their accession on every sample
+                if match := re.match(r"phs\d+", clean_attribute(run_metadata.get("gap_accession")) or ""):
+                    dbgap_studies.setdefault(match.group(0), None)
 
                 # measurement techniques
                 if measurement_technique := run_metadata.get("library_strategy"):
@@ -640,8 +765,39 @@ class NCBI_SRA(NDEDatabase):
                 output["author"] = author_list
             if len(species_list):
                 output["species"] = species_list
-            if len(distribution_list):
-                output["distribution"] = distribution_list
+            if accession:
+                # The Run Selector lists and links every run of the study, including dbGaP ones
+                run_selector = {
+                    "@type": "DataDownload",
+                    "name": "SRA Run Selector",
+                    "description": "Table of the study's runs, with their metadata and download links",
+                    "contentUrl": RUN_SELECTOR_URL.format(accession),
+                }
+                if date_modified := output.get("dateModified"):
+                    run_selector["dateModified"] = date_modified
+                output["distribution"] = [run_selector] + run_files
+            if countries:
+                output["spatialCoverage"] = [
+                    {"@type": "AdministrativeArea", "name": country, "locationType": "collection"}
+                    for country in sorted(countries.values())
+                ]
+            if dates_collected:
+                output["temporalCoverage"] = {
+                    "@type": "TemporalInterval",
+                    "startDate": min(dates_collected),
+                    "endDate": max(dates_collected),
+                }
+            if pmids:
+                output["pmids"] = ",".join(sorted(pmids, key=int))
+            if dbgap_studies:
+                output["usageInfo"] = [
+                    {
+                        "@type": "CreativeWork",
+                        "name": f"dbGaP study {study}",
+                        "url": DBGAP_STUDY_URL.format(study),
+                    }
+                    for study in dbgap_studies
+                ]
             if len(measurement_technique_list):
                 output["measurementTechnique"] = measurement_technique_list
             if health_condition_set:
@@ -680,6 +836,10 @@ class NCBI_SRA(NDEDatabase):
                     aggregate_element["sampleType"] = [
                         {"@type": "DefinedTerm", "name": v} for v in sorted(aggregate_data["sampleType"])
                     ]
+                if aggregate_data["anatomicalStructure"]:
+                    aggregate_element["anatomicalStructure"] = [
+                        {"@type": "DefinedTerm", "name": v} for v in sorted(aggregate_data["anatomicalStructure"])
+                    ]
                 if aggregate_data["instrument"]:
                     aggregate_element["instrument"] = [
                         {"@type": "DefinedTerm", "name": v} for v in sorted(aggregate_data["instrument"])
@@ -706,40 +866,12 @@ class NCBI_SRA(NDEDatabase):
 
         logger.info("Retrieving Studies from SRA_Accessions.tab")
 
-        df = pd.read_csv(
-            r"SRA_Accessions.tab",
-            sep="\t",
-            usecols=[
-                "Accession",
-                "Type",
-                "Status",
-                "Updated",
-                "Published",
-                "Experiment",
-                "Sample",
-                "BioProject",
-                "ReplacedBy",
-            ],
-        )
-        only_live = df[df["Status"] == "live"]
-        filtered = only_live[only_live["Type"] == "STUDY"]
+        filtered = self.read_live_studies()
 
         if RETRIEVE_METHOD == True:
             last_record = self.retrieve_last_record()
             logger.info(f"Last Record: {last_record}")
-            accession_list = filtered[
-                [
-                    "Accession",
-                    "Type",
-                    "Status",
-                    "Updated",
-                    "Published",
-                    "Experiment",
-                    "Sample",
-                    "BioProject",
-                    "ReplacedBy",
-                ]
-            ].values.tolist()
+            accession_list = filtered[STUDY_COLUMNS].values.tolist()
             # ignore studies before last_record
             for i, study in enumerate(accession_list):
                 if study[0] == last_record:
@@ -748,19 +880,7 @@ class NCBI_SRA(NDEDatabase):
                     break
         else:
             new_studies = filtered[filtered["Updated"] > last_updated]
-            accession_list = new_studies[
-                [
-                    "Accession",
-                    "Type",
-                    "Status",
-                    "Updated",
-                    "Published",
-                    "Experiment",
-                    "Sample",
-                    "BioProject",
-                    "ReplacedBy",
-                ]
-            ].values.tolist()
+            accession_list = new_studies[STUDY_COLUMNS].values.tolist()
             logger.info("Total Studies Found: {}".format(len(accession_list)))
 
         if self.DATA_LIMIT:
