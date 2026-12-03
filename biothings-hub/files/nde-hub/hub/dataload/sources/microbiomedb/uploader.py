@@ -12,7 +12,7 @@ class Microbiomedb_Uploader(NDESourceUploader):
                 "name": "MicrobiomeDB",
                 "identifier": "MicrobiomeDB",
                 "schema": get_source_data(name),
-                "url": "https://beta.microbiomedb.org/mbio.beta/app/",
+                "url": "https://microbiomedb.org/mbio/app",
             }
         }
     }

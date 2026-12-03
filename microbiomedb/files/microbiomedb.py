@@ -10,6 +10,58 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nde-logger")
 
+CATALOG_URL = "https://microbiomedb.org/mbio/app"
+RECORD_URL = "https://microbiomedb.org/mbio/app/record/dataset/{}"
+CATALOGS = {
+    "ClinEpiDB": {"@type": "DataCatalog", "name": "ClinEpiDB", "url": "https://clinepidb.org/ce/app"},
+    "MicrobiomeDB": {"@type": "DataCatalog", "name": "MicrobiomeDB", "url": CATALOG_URL},
+}
+
+# VEuPathDB access levels, mapped as the ClinEpiDB crawler maps them.
+CONDITIONS_OF_ACCESS = {
+    "public": "Open",
+    "protected": "Restricted",
+    "controlled": "Restricted",
+    "prerelease": "Restricted",
+}
+
+# The host a study category names. Rodent, Insect and Veterinary each cover several species.
+HOST_SPECIES = {"Human": "Homo sapiens"}
+
+
+def _obi_term(name, number):
+    return {
+        "@type": "DefinedTerm",
+        "name": name,
+        "identifier": number,
+        "url": f"http://purl.obolibrary.org/obo/OBI_{number}",
+        "inDefinedTermSet": "OBI",
+    }
+
+
+AMPLICON_16S = _obi_term("16s ribosomal gene sequencing assay", "0002763")
+METAGENOME = _obi_term("whole metagenome sequencing assay", "0002623")
+METATRANSCRIPTOME = _obi_term("metatranscriptome profiling assay", "0002760")
+
+DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+")
+
+
+def map_sequencing(card_points):
+    """The sequencing a study's key facts state, as in "1091 stool samples; V4 region of 16S rRNA gene."
+
+    Every study states it with the same phrases: "16S rRNA gene" for amplicon
+    sequencing, "'shotgun' metagenomic sequencing" otherwise, and "... of RNA"
+    for metatranscriptomics.
+    """
+    techniques = {}
+    for point in card_points:
+        if re.search(r"\b16S rRNA\b", point, re.IGNORECASE):
+            techniques.setdefault(AMPLICON_16S["name"], AMPLICON_16S)
+        if re.search(r"\bshotgun\W*metagenomic", point, re.IGNORECASE):
+            term = METATRANSCRIPTOME if re.search(r"\bof RNA\b", point) else METAGENOME
+            techniques.setdefault(term["name"], term)
+    return [dict(term) for term in techniques.values()]
+
 
 def parse():
     # mapping https://docs.google.com/spreadsheets/d/1uz1puYgLiiud2zuncXv43S1BkQvDNAeyl8pRiXgT14Y/edit?usp=sharing
@@ -48,8 +100,9 @@ def parse():
             if len(record_id) > 1:
                 logger.warning("More than one record id found. Using first record id.")
             record_id = record_id[0].get("value")
-            output["url"] = f"https://microbiomedb.org/mbio/app/record/dataset/{record_id}"
+            output["url"] = RECORD_URL.format(record_id)
             output["includedInDataCatalog"]["archivedAt"] = output["url"]
+            output["identifier"] = record_id
 
         if record_name := record.get("displayName"):
             output["name"] = record_name
@@ -59,6 +112,8 @@ def parse():
         if keywords := record["attributes"].get("study_categories"):
             keywords = json.loads(keywords)
             k = keywords + k
+            if hosts := [HOST_SPECIES[category] for category in keywords if category in HOST_SPECIES]:
+                output["species"] = [{"@type": "DefinedTerm", "name": host} for host in dict.fromkeys(hosts)]
 
         # type should only be a string
         if keyword := record["attributes"].get("type"):
@@ -81,29 +136,24 @@ def parse():
                 output_description.append(description)
             else:
                 output_description.extend(description)
+            card_points = [description] if isinstance(description, str) else description
+            if measurement_techniques := map_sequencing(card_points):
+                output["measurementTechnique"] = measurement_techniques
 
         # Join all descriptions into one string
         if output_description:
             output["description"] = "\n".join(output_description)
 
-        # set up contributor field
-        contributor = {"@type": "Person"}
-        if contributor_aff := record["attributes"].get("institution"):
-            contributor["affiliation"] = contributor_aff
-
-        if contributor_name := record["attributes"].get("name"):
-            contributor["name"] = contributor_name
-
-        if contributor_email := record["attributes"].get("email"):
-            contributor["email"] = contributor_email
-
-        if contributor:
-            output["contributor"] = contributor
+        # MicrobiomeDB's attribution line names the study's PI; "TODO" marks one not yet written.
+        attribution = (record["attributes"].get("short_attribution") or "").strip()
+        if attribution and attribution.upper() != "TODO":
+            output["creditText"] = attribution
 
         if coa := record["attributes"].get("study_access"):
-            if coa.casefold() == "public":
-                coa = "Open"
-            output["conditionsOfAccess"] = coa
+            if conditions_of_access := CONDITIONS_OF_ACCESS.get(coa.casefold()):
+                output["conditionsOfAccess"] = conditions_of_access
+            else:
+                logger.warning("Unknown study_access %r for %s, leaving conditionsOfAccess out", coa, record_id)
 
         if abstract := record["attributes"].get("summary"):
             output["abstract"] = abstract
@@ -113,6 +163,11 @@ def parse():
 
         if pmids := record["attributes"].get("pmids_download"):
             output["pmids"] = pmids
+        # The card headline gives the paper's DOI. Cite it only for a study with no
+        # PubMed IDs: PubMed already cites the same paper for the others.
+        elif doi := DOI.search(record["attributes"].get("card_headline") or ""):
+            doi = doi.group(0).rstrip(".,;)")
+            output["citation"] = [{"@type": "ScholarlyArticle", "doi": doi, "url": f"https://doi.org/{doi}"}]
 
         # if distribution_content_url := record['attributes'].get('bulk_url_download'):
         #     output['distribution'] = {'contentUrl': distribution_content_url}
@@ -138,7 +193,8 @@ def parse():
                 d = {"@type": "DataDownload"}
                 if date := distribution.get("release_date"):
                     date = datetime.datetime.strptime(date, "%Y-%b-%d").date().isoformat()
-                    d["datePublished"] = date
+                    # Each version is its own download, unchanged after its release.
+                    d["datePublished"] = d["dateModified"] = date
                 if identifier := distribution.get("dataset_id"):
                     d["identifier"] = identifier
                 if name := distribution.get("dataset_name"):
@@ -153,63 +209,54 @@ def parse():
                     d_list.append(d)
             if d_list:
                 output["distribution"] = d_list
+            # The first and the latest release of the study.
+            if release_dates := sorted(d["datePublished"] for d in d_list if d.get("datePublished")):
+                output["datePublished"] = release_dates[0]
+                output["dateModified"] = release_dates[-1]
 
-        # get both isPartOf and isRelatedTo
-        if ads := record["tables"].get("AssociatedDatasets"):
-            # isPartOf
-            ipo_list = []
-            added_ipo = set()
-            # isRelatedTo
-            irt_list = []
-            for ad in ads:
-                ipo = {"@type": "CreativeWork"}
-                if name := ad.get("project"):
-                    ipo["name"] = name
-                if alternate_name := ad.get("webapp_name"):
-                    ipo["alternateName"] = alternate_name
+        irt_list = []
+        # Associated studies, such as the other HMP phase I subsets. `project` is the
+        # site the associated study is on, not a project this study is part of.
+        for ad in record["tables"].get("AssociatedDatasets") or []:
+            irt = {"@type": "Dataset"}
+            if identifier := ad.get("associated_dataset_id"):
+                irt["identifier"] = identifier
+                irt["url"] = RECORD_URL.format(identifier)
+            elif url := ad.get("associated dataset"):
+                irt["url"] = url
+            if name := ad.get("display_name"):
+                irt["name"] = name
+            if project := ad.get("project"):
+                irt["includedInDataCatalog"] = dict(CATALOGS.get(project, {"@type": "DataCatalog", "name": project}))
 
-                ipo_key = (ipo.get("name"), ipo.get("alternateName"))
-                if ipo and ipo_key not in added_ipo:
-                    ipo_list.append(ipo)
-                    added_ipo.add(ipo_key)
+            citation = {"@type": "ScholarlyArticle"}
+            if cite_pmid := ad.get("pmid"):
+                citation["pmid"] = cite_pmid
+            if cite_url := ad.get("pubmed_link"):
+                citation["url"] = cite_url
+            if len(citation) > 1:
+                irt["citation"] = citation
 
-                irt = {"@type": "CreativeWork"}
-                if cite_url := ad.get("pubmed link"):
-                    irt["citation"] = {"@type": "CreativeWork", "url": cite_url}
+            if len(irt) > 1:
+                irt_list.append(irt)
 
-                if (cite_pmid := ad.get("pmid")) and cite_url:
-                    irt["citation"]["pmid"] = cite_pmid
-                elif cite_pmid := ad.get("pmid"):
-                    irt["citation"] = {"@type": "ScholarlyArticle", "pmid": cite_pmid}
+        # Links to related studies on other sites: "Study at ClinEpiDB" holds clinical data
+        # on the same participants. A link row's dataset_id is this study's own id; the
+        # linked study's id is in its URL.
+        for link in record["tables"].get("HyperLinks") or []:
+            if not (url := link.get("url") or link.get("hyper_link")):
+                continue
+            irt = {"@type": "Dataset", "url": url}
+            if match := re.search(r"/record/dataset/(DS_\w+)", url):
+                irt["identifier"] = match.group(1)
+            if name := link.get("text"):
+                irt["name"] = name
+            if "clinepidb.org" in url:
+                irt["includedInDataCatalog"] = dict(CATALOGS["ClinEpiDB"])
+            irt_list.append(irt)
 
-                if url := ad.get("associated dataset"):
-                    irt["url"] = url
-                if name := ad.get("display_name"):
-                    irt["name"] = name
-                if identifier := ad.get("associated_dataset_id"):
-                    irt["identifier"] = identifier
-                if irt:
-                    irt_list.append(irt)
-            if ipo_list:
-                output["isPartOf"] = ipo_list
-            if irt_list:
-                output["isRelatedTo"] = irt_list
-
-        # grabs urls
-        # Traditionally we've been using url as the url where the source contains the dataset.
-        # Should only be one url
-        if links := record["tables"].get("HyperLinks"):
-            link = links[0]
-            sd_publisher = {"@type": "DataCatalog"}
-            if url := link.get("url"):
-                sd_publisher["url"] = url
-            if dataset_id := link.get("dataset_id"):
-                sd_publisher["identifier"] = dataset_id
-            if sd_publisher:
-                sd_publisher["name"] = "ClinEpiDB"
-                output["sdPublisher"] = sd_publisher
-            if len(links) > 1:
-                logger.warning("More than one link found. Using first link.")
+        if irt_list:
+            output["isRelatedTo"] = irt_list
 
         yield output
 

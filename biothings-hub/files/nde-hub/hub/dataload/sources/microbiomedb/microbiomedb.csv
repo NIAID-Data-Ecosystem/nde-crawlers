@@ -1,20 +1,18 @@
 source_property,nde_property
 displayName, name
-study_categories, keywords
+study_categories,"keywords, species"
 type, keywords
 description, description
-institution, contributor.affiliation
-contact, contributor.name
 study_access, conditionsOfAccess
-email, contributor.email
-card_points, description
-card_headline, doi
+card_points,"description, measurementTechnique"
+card_headline, citation.doi
 summary,abstract
 dataset_id,identifier
 dataset_name, alternateName
-pmids_download, "citation, funding"
+short_attribution, creditText
+pmids_download,"citation, funding"
 contacts, author
-DownloadVersion, distribution
-Publications, "citation, funding"
-AssociatedDatasets, "isPartOf, isRelatedTo"
-HyperLinks, url
+DownloadVersion,"distribution, datePublished, dateModified"
+Publications,"citation, funding"
+AssociatedDatasets, isRelatedTo
+HyperLinks, isRelatedTo
