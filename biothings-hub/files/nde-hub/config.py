@@ -116,6 +116,13 @@ CRAWLER_OUTPUT_DATA_ROOT = "/data"
 # from BigQuery with. Set it in config_local.py; the dumper is disabled without it.
 MDC_GOOGLE_CREDENTIALS = None
 
+# Google Sheets the curated lookup files are refreshed from before each upload
+# (utils/drive_lookups.py): {stage name: spreadsheet id}, read with the service
+# account key file. Set both in config_local.py: the sheet IDs stay out of this
+# public repository. Left unset, every stage reads its local lookup files.
+GOOGLE_SERVICE_ACCOUNT_FILE = None
+LOOKUP_SPREADSHEETS = {}
+
 # Allow to override any default settings with a config_local.py file
 try:
     from config_local import *  # noqa

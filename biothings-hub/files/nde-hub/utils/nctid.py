@@ -3,7 +3,9 @@
 Runs for records that carry an `nctid`. The trial's design (study type,
 intervention model, allocation, masking) is looked up on clinicaltrials.gov and
 matched against the curated NCIT mapping CSV, which yields up to three NCIT
-terms per design.
+terms per design. The CSV is curated in the "NCT combo mappings" Google Sheet and
+refreshed from it before each upload when the hub is configured for it
+(`drive_lookups.py`).
 
 Designs are fetched a few hundred trials per request and cached
 (`cache.Cache`). A cached design is refetched once it is `_CACHE_DAYS` old,
