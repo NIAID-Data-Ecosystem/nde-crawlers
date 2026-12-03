@@ -64,17 +64,19 @@ def retrieve_project_metadata():
 def get_same_as(accession):
     """Get the url for a given accession"""
     if accession.startswith(("SRP", "ERP", "DRP", "SRR", "SRX")):
-        return f"https://www.ebi.ac.uk/ena/data/view/{accession}"
+        return f"https://www.ebi.ac.uk/ena/browser/view/{accession}"
     elif accession.startswith(("GSE", "GSM", "GDS")):
         return f"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={accession}"
     elif accession.startswith(("E-")):
         return f"https://www.ebi.ac.uk/arrayexpress/experiments/{accession}"
-    elif accession.startswith(("PRJ")):
-        return f"https://www.ncbi.nlm.nih.gov/bioproject/{accession}"
-    elif accession.startswith(("EGA")):
-        return f"https://ega-archive.org/studies/{accession}"
     elif accession.startswith(("PRJEB")):
         return f"https://www.ebi.ac.uk/ena/browser/view/{accession}"
+    elif accession.startswith(("PRJ")):
+        return f"https://www.ncbi.nlm.nih.gov/bioproject/{accession}"
+    elif accession.startswith(("EGAD")):
+        return f"https://ega-archive.org/datasets/{accession}"
+    elif accession.startswith(("EGA")):
+        return f"https://ega-archive.org/studies/{accession}"
     elif accession.startswith(("S-")):
         return f"https://www.ebi.ac.uk/biostudies/dsp/studies/{accession}"
     elif accession.startswith(("phs")):
@@ -123,11 +125,16 @@ def parse():
                         if institution := contributor.get("institution"):
                             author_dict["affiliation"] = {"@type": "Organization", "name": institution}
                         if name := contributor.get("contactName"):
-                            given_name = name.split(",")[0]
-                            family_name = name.split(",")[-1]
-                            author_dict["givenName"] = given_name
-                            author_dict["familyName"] = family_name
-                            author_dict["name"] = given_name + " " + family_name
+                            # "given,middle,family" when it has commas; a free-form name otherwise
+                            if "," in name:
+                                name_parts = [part.strip() for part in name.split(",")]
+                                if name_parts[0]:
+                                    author_dict["givenName"] = name_parts[0]
+                                if name_parts[-1]:
+                                    author_dict["familyName"] = name_parts[-1]
+                                author_dict["name"] = " ".join(part for part in name_parts if part)
+                            else:
+                                author_dict["name"] = name.strip()
                         if role := contributor.get("projectRole"):
                             author_dict["role"] = role
                         if laboratory := contributor.get("laboratory"):
@@ -174,18 +181,41 @@ def parse():
                             is_based_on.append({"@type": "ComputationalTool", "codeRepository": link})
                         output["isBasedOn"] = is_based_on
 
+                if project_shortname := project.get("projectShortname"):
+                    output["alternateName"] = project_shortname
+
                 if accessions := project.get("accessions"):
+                    identifiers = []
+                    same_as_list = []
                     for accession_dict in accessions:
                         if accession := accession_dict.get("accession"):
+                            identifiers.append(accession)
                             same_as = get_same_as(accession)
                             if same_as is not None:
-                                output["sameAs"] = same_as
+                                same_as_list.append(same_as)
+                    if len(identifiers):
+                        output["identifier"] = identifiers
+                    if len(same_as_list):
+                        output["sameAs"] = same_as_list
 
                 if accessible := project.get("accessible"):
                     output["isAccessibleForFree"] = accessible
+                # accessible is false for managed-access projects (DUOS approval)
+                if accessible is not None:
+                    output["conditionsOfAccess"] = "Open" if accessible else "Restricted"
 
+                usage_info = {"@type": "CreativeWork"}
+                if data_use_restriction := project.get("dataUseRestriction"):
+                    usage_info["name"] = data_use_restriction
+                if duos_id := project.get("duosId"):
+                    usage_info["url"] = f"https://duos.org/dataset/{duos_id}"
+                if len(usage_info) > 1:
+                    output["usageInfo"] = usage_info
+
+            aggregate_element = {"@type": "Sample"}
             if samples := metadata.get("samples"):
                 keywords = []
+                health_conditions = []
                 for sample in samples:
                     if eff_organs := sample.get("effectiveOrgan"):
                         for eff_organ in eff_organs:
@@ -200,26 +230,92 @@ def parse():
                             if organ_part is not None:
                                 keywords.append(organ_part)
                     if diseases := sample.get("disease"):
-                        health_conditions = []
                         for disease in diseases:
-                            if disease == "normal":
-                                health_conditions.append({"@type": "DefinedTerm", "name": "healthy"})
-                            elif disease is not None:
-                                health_conditions.append({"@type": "DefinedTerm", "name": disease})
-                        if len(health_conditions):
-                            output["healthCondition"] = health_conditions
+                            if disease is None:
+                                continue
+                            term = {"@type": "DefinedTerm", "name": "healthy" if disease == "normal" else disease}
+                            if term not in health_conditions:
+                                health_conditions.append(term)
+                if len(health_conditions):
+                    output["healthCondition"] = health_conditions
                 if len(keywords):
                     output["keywords"] = list(set(keywords))
+                    aggregate_element["anatomicalStructure"] = [
+                        {"@type": "DefinedTerm", "name": organ} for organ in dict.fromkeys(keywords)
+                    ]
 
+            donor_count = 0
             if donor_organisms := metadata.get("donorOrganisms"):
+                species_list = []
+                sexes = []
+                stages = []
                 for donor_organism in donor_organisms:
-                    if species := donor_organism.get("genusSpecies"):
-                        species_list = []
-                        for single_species in species:
-                            if species is not None:
-                                species_list.append({"@type": "DefinedTerm", "name": single_species})
-                        if len(species_list):
-                            output["species"] = species_list
+                    for single_species in donor_organism.get("genusSpecies") or []:
+                        term = {"@type": "DefinedTerm", "name": single_species}
+                        if single_species is not None and term not in species_list:
+                            species_list.append(term)
+                    for sex in donor_organism.get("biologicalSex") or []:
+                        if sex is not None and sex not in sexes:
+                            sexes.append(sex)
+                    for stage in donor_organism.get("developmentStage") or []:
+                        if stage is not None and stage not in stages:
+                            stages.append(stage)
+                    donor_count += donor_organism.get("donorCount") or 0
+                if len(species_list):
+                    output["species"] = species_list
+                if len(sexes):
+                    aggregate_element["sex"] = sexes
+                if len(stages):
+                    aggregate_element["developmentalStage"] = [
+                        {"@type": "DefinedTerm", "name": stage} for stage in stages
+                    ]
+
+            cell_types = []
+            for cell_suspension in metadata.get("cellSuspensions") or []:
+                for cell_type in cell_suspension.get("selectedCellType") or []:
+                    if cell_type is not None and cell_type not in cell_types:
+                        cell_types.append(cell_type)
+            if len(cell_types):
+                aggregate_element["cellType"] = [
+                    {"@type": "DefinedTerm", "name": cell_type} for cell_type in cell_types
+                ]
+
+            sample_collection = {"@type": "SampleCollection"}
+            if donor_count:
+                sample_collection["numberOfItems"] = {
+                    "@type": "QuantitativeValue",
+                    "value": donor_count,
+                    "unitText": "donor",
+                }
+            if len(aggregate_element) > 1:
+                sample_collection["aggregateElement"] = aggregate_element
+            if len(sample_collection) > 1:
+                output["sample"] = sample_collection
+
+            techniques = []
+            for protocol in metadata.get("protocols") or []:
+                for technique in protocol.get("libraryConstructionApproach") or []:
+                    if technique is not None and technique not in techniques:
+                        techniques.append(technique)
+            if len(techniques):
+                output["measurementTechnique"] = [
+                    {"@type": "DefinedTerm", "name": technique} for technique in techniques
+                ]
+
+            # one DataDownload per file format summary; contentSize is the format's total in bytes
+            distribution = []
+            for file_type_summary in metadata.get("fileTypeSummaries") or []:
+                data_download = {"@type": "DataDownload"}
+                if file_format := file_type_summary.get("format"):
+                    data_download["encodingFormat"] = file_format.lstrip(".")
+                if (total_size := file_type_summary.get("totalSize")) is not None:
+                    data_download["contentSize"] = total_size
+                if content_descriptions := [d for d in file_type_summary.get("contentDescription") or [] if d]:
+                    data_download["description"] = ", ".join(content_descriptions)
+                if len(data_download) > 1:
+                    distribution.append(data_download)
+            if len(distribution):
+                output["distribution"] = distribution
 
             if dates := metadata.get("dates"):
                 for date in dates:
@@ -232,9 +328,7 @@ def parse():
                             submission_date, "%Y-%m-%dT%H:%M:%S.%f%z"
                         ).strftime("%Y-%m-%d")
 
-            if output.get("species"):
-                output["species"].append({"@type": "DefinedTerm", "name": "homo sapiens"})
-            else:
+            if not output.get("species"):
                 output["species"] = {"@type": "DefinedTerm", "name": "homo sapiens"}
 
         yield output

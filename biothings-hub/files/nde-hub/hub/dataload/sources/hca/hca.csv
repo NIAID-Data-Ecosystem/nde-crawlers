@@ -2,21 +2,32 @@ source_property,nde_property
 entryId,"url, _id"
 projectTitle,name
 projectDescription,description
+projectShortname,alternateName
 institution,author.affiliation
 laboratory,author.affiliation
 contactName,author.name
 projectRole,author.role
 email,author.email
-publicationTitle,ncitation.ame
+publicationTitle,citation.name
 publicationUrl,citation.url
 doi,citation.doi
 supplementaryLinks,"mainEntityOfPage, isBasedOn.codeRepository"
-accession,sameAs
-accessible,isAccessibleForFree
-effectiveOrgan,keywords
-organ,keywords
-organPart,keywords
+accession,"identifier, sameAs"
+accessible,"isAccessibleForFree, conditionsOfAccess"
+dataUseRestriction,usageInfo.name
+duosId,usageInfo.url
+effectiveOrgan,"keywords, sample.aggregateElement.anatomicalStructure"
+organ,"keywords, sample.aggregateElement.anatomicalStructure"
+organPart,"keywords, sample.aggregateElement.anatomicalStructure"
 disease,healthCondition.name
 genusSpecies,species
+donorCount,sample.numberOfItems
+biologicalSex,sample.aggregateElement.sex
+developmentStage,sample.aggregateElement.developmentalStage
+selectedCellType,sample.aggregateElement.cellType
+libraryConstructionApproach,measurementTechnique
+format,distribution.encodingFormat
+totalSize,distribution.contentSize
+contentDescription,distribution.description
 lastModifiedDate,dateModified
 submissionDate,datePublished
