@@ -199,6 +199,157 @@ class HubmapSampleFlatteningTest(unittest.TestCase):
             self.assertEqual(linked, listed, dataset["identifier"])
 
 
+class HubmapAuditMappingTest(unittest.TestCase):
+    RAW = {
+        "uuid": "r1",
+        "hubmap_id": "HBM100.RRRR.100",
+        "title": "Slide-seq data from the kidney (right) of a 67-year-old white male",
+        "description": "19 Slide-seq arrays of the right kidney cortex",
+        "soft_assaytype": "Slide-seq",
+        "dataset_type": "Slide-seq",
+        "data_access_level": "protected",
+        "anatomy_0": ["body"],
+        "anatomy_3": ["renal column"],
+        "analyte_class": "Nucleic acid + protein",
+        "dbgap_study_url": "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id=phs002249",
+        "dbgap_sra_experiment_url": "https://www.ncbi.nlm.nih.gov/sra/SRX21024906",
+        "contributors": [
+            {"name": "Evan Macosko", "first_name": "Evan", "last_name": "Macosko", "orcid_id": "0000-0002-2794-5165"},
+            {"display_name": "Fei Chen ", "first_name": "Fei", "last_name": "Chen", "orcid": "0000-0003-2308-3649"},
+        ],
+        "contacts": [{"name": "Evan Macosko", "first_name": "Evan", "last_name": "Macosko"}],
+        "metadata": {
+            "library_construction_protocols_io_doi": "10.17504/protocols.io.bpgzmjx6",
+            "preparation_protocol_doi": "https://dx.doi.org/10.17504/protocols.io.bpgzmjx6",
+            "section_prep_protocols_io_doi": "https://www.protocols.io/view/section-prep-abc/v1",
+            "analysis_protocol_doi": "",
+        },
+        "immediate_descendants": [{"uuid": "p1", "entity_type": "Dataset", "hubmap_id": "HBM200.PPPP.200"}],
+    }
+    PROCESSED = {
+        "uuid": "p1",
+        "hubmap_id": "HBM200.PPPP.200",
+        "title": "Slide-seq [Salmon] data from the kidney (right) of a 67-year-old white male",
+        "data_types": ["salmon_rnaseq_slideseq"],
+        "soft_assaytype": "salmon_rnaseq_slideseq",
+        "dataset_info": "salmon_rnaseq_slideseq__r1__salmon-rnaseq",
+        "data_access_level": "public",
+        "immediate_ancestors": [{"uuid": "r1", "entity_type": "Dataset", "hubmap_id": "HBM100.RRRR.100"}],
+    }
+    SECTION = {
+        "uuid": "s9",
+        "hubmap_id": "HBM900.SSSS.900",
+        "group_name": "University of California San Diego TMC",
+        "last_modified_timestamp": 1663965044486,
+        "data_access_level": "public",
+        "donor": {
+            "mapped_metadata": {"sex": ["Male"], "medical_history": ["Hyperlipidimia"]},
+            "metadata": {
+                "organ_donor_data": [
+                    {
+                        "grouping_concept_preferred_term": "Medical History",
+                        "preferred_term": "Hyperlipidimia",
+                        "code": "55822004",
+                        "sab": "SNOMEDCT_US",
+                    },
+                    {
+                        "grouping_concept_preferred_term": "Mechanism of Injury",
+                        "preferred_term": "Cardiovascular",
+                        "code": "405617006",
+                        "sab": "SNOMEDCT_US ",
+                    },
+                    {"grouping_concept_preferred_term": "Race", "preferred_term": "White", "code": "413773004"},
+                ]
+            },
+        },
+        "ancestors": [{"uuid": "b9", "entity_type": "Sample"}],
+    }
+    BLOCK = {"uuid": "b9", "sample_category": "block", "metadata": {"procedure_date": "2019-07-01"}}
+
+    @classmethod
+    def setUpClass(cls):
+        raw = dict(cls.RAW, source_samples=[{"uuid": "s9", "hubmap_id": "HBM900.SSSS.900"}])
+        with mock.patch.multiple(
+            hubmap,
+            get_ids=lambda: [raw, cls.PROCESSED],
+            get_sample_ids=lambda: ["s9"],
+            _fetch_browse_json=lambda _entity_type, uuid, timeout=20: {"s9": cls.SECTION, "b9": cls.BLOCK}[uuid],
+        ):
+            docs = list(hubmap.parse())
+        cls.raw, cls.processed, cls.sample = docs
+
+    def test_title_is_the_name_and_the_labs_description_the_description(self):
+        self.assertEqual(self.raw["name"], self.RAW["title"])
+        self.assertEqual(self.raw["identifier"], "HBM100.RRRR.100")
+        self.assertEqual(self.raw["description"], "19 Slide-seq arrays of the right kidney cortex")
+        self.assertEqual(self.processed["description"], self.PROCESSED["title"])
+
+    def test_measurement_technique_uses_the_assay_type_code(self):
+        self.assertEqual(self.raw["measurementTechnique"], {"@type": "DefinedTerm", "name": "Slide-seq"})
+        # Legacy data_types win, and the pipeline run id is no longer a description.
+        self.assertEqual(
+            self.processed["measurementTechnique"], {"@type": "DefinedTerm", "name": "salmon_rnaseq_slideseq"}
+        )
+
+    def test_authors_are_deduplicated_and_keep_current_orcids(self):
+        self.assertEqual([a["name"] for a in self.raw["author"]], ["Evan Macosko", "Fei Chen"])
+        self.assertEqual(self.raw["author"][1]["identifier"], "0000-0003-2308-3649")
+        self.assertEqual(self.raw["author"][1]["url"], "https://orcid.org/0000-0003-2308-3649")
+
+    def test_protocols_and_parent_dataset_are_is_based_on(self):
+        self.assertEqual(
+            [(w["name"], w.get("doi"), w["url"]) for w in self.raw["isBasedOn"]],
+            [
+                (
+                    "Library construction protocol",
+                    "10.17504/protocols.io.bpgzmjx6",
+                    "https://doi.org/10.17504/protocols.io.bpgzmjx6",
+                ),
+                ("Section prep protocol", None, "https://www.protocols.io/view/section-prep-abc/v1"),
+            ],
+        )
+        self.assertEqual(
+            self.processed["isBasedOn"],
+            [
+                {
+                    "@type": "CreativeWork",
+                    "identifier": "HBM100.RRRR.100",
+                    "url": "https://portal.hubmapconsortium.org/browse/dataset/r1",
+                    "name": self.RAW["title"],
+                }
+            ],
+        )
+        self.assertEqual([w["identifier"] for w in self.raw["isBasisFor"]], ["HBM200.PPPP.200"])
+
+    def test_access_license_funding_analytes_and_keywords(self):
+        self.assertEqual(self.raw["conditionsOfAccess"], "Restricted")
+        self.assertEqual(self.processed["conditionsOfAccess"], "Open")
+        self.assertEqual(self.raw["license"], "https://creativecommons.org/licenses/by/4.0/")
+        self.assertEqual(self.raw["funding"][0]["funder"]["name"], "NIH Common Fund")
+        self.assertEqual([v["name"] for v in self.raw["variableMeasured"]], ["Nucleic acid", "Protein"])
+        self.assertEqual(self.raw["keywords"], ["body", "renal column"])
+        self.assertEqual(self.raw["usageInfo"]["name"], "dbGaP study phs002249")
+        self.assertEqual(self.raw["isRelatedTo"][0]["identifier"], "SRX21024906")
+
+    def test_sample_gets_lab_author_dates_access_species_and_coded_conditions(self):
+        self.assertEqual(
+            self.sample["author"], [{"@type": "Organization", "name": "University of California San Diego TMC"}]
+        )
+        self.assertEqual(self.sample["dateModified"], "2022-09-23")
+        self.assertEqual(self.sample["dateCollected"], "2019-07-01")
+        self.assertEqual(self.sample["conditionsOfAccess"], "Open")
+        self.assertEqual(self.sample["species"]["name"], "Homo sapiens")
+        self.assertEqual(
+            [(c["name"], c.get("identifier"), c.get("url")) for c in self.sample["healthCondition"]],
+            [
+                ("Hyperlipidimia", "55822004", "http://snomed.info/id/55822004"),
+                ("Cardiovascular", "405617006", "http://snomed.info/id/405617006"),
+            ],
+        )
+        # The Dataset it was assayed for is named by its title.
+        self.assertEqual(self.sample["isBasisFor"][0]["name"], self.RAW["title"])
+
+
 class HubmapSearchPagingTest(unittest.TestCase):
     def test_pages_past_the_first_response_with_search_after(self):
         pages = [["a", "b"], ["c", "d"], ["e"]]

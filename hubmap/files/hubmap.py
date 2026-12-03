@@ -10,6 +10,71 @@ logger = logging.getLogger("nde-logger")
 
 _BROWSE_CACHE = {}
 
+PORTAL = "https://portal.hubmapconsortium.org/browse"
+
+HOMO_SAPIENS = {
+    "@type": "DefinedTerm",
+    "identifier": "9606",
+    "inDefinedTermSet": "UniProt",
+    "url": "https://www.uniprot.org/taxonomy/9606",
+    "originalName": "homo sapiens",
+    "isCurated": True,
+    "curatedBy": {
+        "@type": "SoftwareApplication",
+        "name": "PubTator",
+        "url": "https://www.ncbi.nlm.nih.gov/research/pubtator/api.html",
+        "dateModified": "2023-10-05",
+    },
+    "name": "Homo sapiens",
+    "commonName": "Human",
+    "displayName": "Human | Homo sapiens",
+    "alternateName": [
+        "Human",
+        "Homo sapiens Linnaeus, 1758",
+        "human",
+        "Home sapiens",
+        "Homo sampiens",
+        "Homo sapeins",
+        "Homo sapian",
+        "Homo sapians",
+        "Homo sapien",
+        "Homo sapience",
+        "Homo sapiense",
+        "Homo sapients",
+        "Homo sapines",
+        "Homo spaiens",
+        "Homo spiens",
+        "Humo sapiens",
+    ],
+    "classification": "host",
+}
+
+# The portal's landing-page JSON-LD gives every dataset this license and funder.
+LICENSE = "https://creativecommons.org/licenses/by/4.0/"
+FUNDER = {"@type": "Organization", "name": "NIH Common Fund", "identifier": "https://ror.org/001d55x84"}
+
+# Protected datasets hold human sequence data, requested through dbGaP.
+CONDITIONS_OF_ACCESS = {"public": "Open", "protected": "Restricted"}
+
+PROTOCOLS_IO = {"@type": "DataCatalog", "name": "protocols.io", "url": "https://www.protocols.io/"}
+SRA = {
+    "@type": "DataCatalog",
+    "name": "NCBI Sequence Read Archive (NCBI SRA)",
+    "url": "https://www.ncbi.nlm.nih.gov/sra/",
+}
+
+DOI = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
+ORCID = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# Donor clinical data groups that NDE records as health conditions.
+CONDITION_GROUPS = {"medical history", "mechanism of injury"}
+
+
+def _date(timestamp):
+    """A HuBMAP millisecond timestamp as an ISO date."""
+    return datetime.datetime.fromtimestamp(timestamp / 1000, datetime.timezone.utc).strftime("%Y-%m-%d")
+
 
 def _ensure_list(value):
     if value in (None, ""):
@@ -242,6 +307,129 @@ def _anatomical_structures(metadata):
     return anatomical
 
 
+def _person(entry):
+    """A contributor or contact (legacy `name`/`orcid_id` or current `display_name`/`orcid` keys) as a Person."""
+    first, middle, last = (_first_text(entry.get(key)) for key in ("first_name", "middle_name_or_initial", "last_name"))
+    author = {"@type": "Person"}
+    if affiliation := _first_text(entry.get("affiliation")):
+        author["affiliation"] = {"@type": "Organization", "name": affiliation}
+    if first:
+        author["givenName"] = f"{first} {middle}" if middle else first
+    if last:
+        author["familyName"] = last
+    if name := _first_text(entry.get("name")) or _first_text(entry.get("display_name")) or " ".join(
+        part for part in (first, last) if part
+    ):
+        author["name"] = name
+    if orcid := ORCID.search(str(entry.get("orcid") or entry.get("orcid_id") or "")):
+        author["identifier"] = orcid.group()
+        author["url"] = f"https://orcid.org/{orcid.group()}"
+    return author if len(author) > 1 else None
+
+
+def _authors(metadata):
+    """The contributors, then any contact who isn't one of them (contacts are mostly contributors too)."""
+    authors = []
+    seen = set()
+    for entry in _ensure_list(metadata.get("contributors")) + _ensure_list(metadata.get("contacts")):
+        if not isinstance(entry, dict) or not (author := _person(entry)):
+            continue
+        keys = {key for key in (author.get("identifier"), str(author.get("name", "")).casefold()) if key}
+        if keys & seen:
+            continue
+        seen |= keys
+        authors.append(author)
+    return authors
+
+
+def _protocols(dataset_metadata):
+    """The protocol DOIs and links in a dataset's metadata (preparation_protocol_doi, *_protocols_io_doi, ...)."""
+    protocols = []
+    seen = set()
+    for key, values in dataset_metadata.items():
+        if not re.search(r"protocols?(_io)?_doi$", key):
+            continue
+        # "library_construction_protocols_io_doi" -> "Library construction protocol"
+        label = re.sub(r"_?protocols?(_io)?_doi$", "", key).replace("_", " ").strip()
+        name = f"{label[:1].upper()}{label[1:]} protocol" if label else "Protocol"
+        for value in _ensure_list(values):
+            value = str(value or "").strip()
+            if doi := DOI.search(value):
+                doi = doi.group().rstrip(".,;")
+                work = {"@type": "CreativeWork", "name": name, "doi": doi, "url": f"https://doi.org/{doi}"}
+            elif value.startswith("http"):
+                work = {"@type": "CreativeWork", "name": name, "url": value}
+            else:
+                continue
+            if (seen_key := work["url"].casefold()) in seen:
+                continue
+            seen.add(seen_key)
+            if "protocols.io" in work["url"]:
+                work["includedInDataCatalog"] = dict(PROTOCOLS_IO)
+            protocols.append(work)
+    return protocols
+
+
+def _dataset_links(entries, titles):
+    """The Datasets among `entries` (immediate ancestors or descendants) as CreativeWork links."""
+    links = []
+    for entry in _ensure_list(entries):
+        if not isinstance(entry, dict) or entry.get("entity_type") != "Dataset" or not entry.get("uuid"):
+            continue
+        uuid = entry["uuid"]
+        link = {
+            "@type": "CreativeWork",
+            "identifier": entry.get("hubmap_id") or uuid,
+            "url": f"{PORTAL}/dataset/{uuid}",
+        }
+        if name := titles.get(uuid) or entry.get("hubmap_id"):
+            link["name"] = name
+        if link not in links:
+            links.append(link)
+    return links
+
+
+def _donor_conditions(donor):
+    """The donor's medical history and mechanism of injury, with HuBMAP's SNOMED CT codes.
+
+    The coded clinical data (`metadata.organ_donor_data` / `living_donor_data`) carry
+    each term's code; `mapped_metadata` has the same terms as names only, and is used
+    when a donor has no coded data.
+    """
+    if not isinstance(donor, dict):
+        return []
+    donor_metadata = donor.get("metadata") if isinstance(donor.get("metadata"), dict) else {}
+    items = [
+        item
+        for key in ("organ_donor_data", "living_donor_data")
+        for item in _ensure_list(donor_metadata.get(key))
+        if isinstance(item, dict)
+        and str(item.get("grouping_concept_preferred_term") or "").strip().casefold() in CONDITION_GROUPS
+    ]
+    if not items:
+        mapped = donor.get("mapped_metadata") if isinstance(donor.get("mapped_metadata"), dict) else {}
+        names = _ensure_list(mapped.get("medical_history")) + _ensure_list(mapped.get("mechanism_of_injury"))
+        items = [{"preferred_term": name} for name in names]
+
+    conditions = []
+    seen = set()
+    for item in items:
+        name = _first_text(item.get("preferred_term")) or _first_text(item.get("data_value"))
+        if not name or str(name).casefold() in seen:
+            continue
+        seen.add(str(name).casefold())
+        term = {"@type": "DefinedTerm", "name": str(name)}
+        code = str(item.get("code") or "").strip()
+        vocabulary = str(item.get("sab") or "").strip()
+        if code and vocabulary:
+            term["identifier"] = code
+            term["inDefinedTermSet"] = vocabulary
+            if vocabulary == "SNOMEDCT_US" and code.isdigit():
+                term["url"] = f"http://snomed.info/id/{code}"
+        conditions.append(term)
+    return conditions
+
+
 def _index_source_samples(datasets):
     """Map each sample uuid to isBasisFor entries for the crawled Datasets that list it in `source_samples`."""
     datasets_by_sample = {}
@@ -253,7 +441,7 @@ def _index_source_samples(datasets):
             "identifier": metadata.get("hubmap_id") or uuid,
             "url": f"https://portal.hubmapconsortium.org/browse/dataset/{uuid}",
         }
-        if name := metadata.get("hubmap_id"):
+        if name := _first_text(metadata.get("title")) or metadata.get("hubmap_id"):
             entry["name"] = name
         for source in _ensure_list(metadata.get("source_samples")):
             if isinstance(source, dict) and source.get("uuid"):
@@ -366,10 +554,22 @@ def parse_samples(datasets_by_sample):
             output["name"] = name
 
         if created_timestamp := metadata.get("created_timestamp"):
-            output["dateCreated"] = datetime.datetime.utcfromtimestamp(created_timestamp / 1000).strftime("%Y-%m-%d")
+            output["dateCreated"] = _date(created_timestamp)
+
+        if last_modified_timestamp := metadata.get("last_modified_timestamp"):
+            output["dateModified"] = _date(last_modified_timestamp)
+
+        # The lab (TMC/RTI) that registered and prepared the sample.
+        if group_name := _first_text(metadata.get("group_name")):
+            output["author"] = [{"@type": "Organization", "name": group_name}]
+
+        # Every HuBMAP donor is human.
+        output["species"] = dict(HOMO_SAPIENS)
 
         if data_access_level := metadata.get("data_access_level"):
             output["isAccessibleForFree"] = data_access_level == "public"
+            if conditions_of_access := CONDITIONS_OF_ACCESS.get(data_access_level):
+                output["conditionsOfAccess"] = conditions_of_access
 
         sample_category = (
             metadata.get("mapped_sample_category")
@@ -409,24 +609,7 @@ def parse_samples(datasets_by_sample):
             if phenotypes:
                 output["associatedPhenotype"] = phenotypes
 
-            health_conditions = []
-            for condition in _ensure_list(donor_mapped.get("medical_history")):
-                condition_value = _first_text(condition)
-                if condition_value:
-                    health_conditions.append({"@type": "DefinedTerm", "name": str(condition_value)})
-
-            mechanism_of_injury = _first_text(donor_mapped.get("mechanism_of_injury"))
-            if mechanism_of_injury:
-                health_conditions.append(
-                    {
-                        "@type": "DefinedTerm",
-                        "name": str(mechanism_of_injury),
-                        "url": "http://purl.obolibrary.org/obo/MONDO_0021178",
-                        "inDefinedTermSet": "MONDO",
-                    }
-                )
-
-            if health_conditions:
+            if health_conditions := _donor_conditions(donor):
                 output["healthCondition"] = health_conditions
 
             variable_measured = []
@@ -494,6 +677,14 @@ def parse_samples(datasets_by_sample):
                 if isinstance(ancestor_metadata, dict):
                     upstream.append(ancestor_metadata)
 
+        # The procedure date, on the sample or the nearest upstream sample (organ metadata) that records it.
+        for level_metadata in [metadata] + upstream:
+            level_fields = level_metadata.get("metadata")
+            procedure_date = _first_text(level_fields.get("procedure_date")) if isinstance(level_fields, dict) else None
+            if procedure_date and DATE.match(str(procedure_date)):
+                output["dateCollected"] = str(procedure_date)[:10]
+                break
+
         seen_text = {text.rstrip(" .").casefold() for text in (sample_desc, notes) if text}
         for ancestor_metadata in upstream:
             ancestor_desc, ancestor_notes = _sample_text(ancestor_metadata)
@@ -538,48 +729,17 @@ def parse_samples(datasets_by_sample):
 
 
 def parse_datasets(datasets):
+    # Titles of every crawled Dataset, to name the datasets a record is derived from or the basis for.
+    titles = {
+        metadata["uuid"]: title
+        for metadata in datasets
+        if isinstance(metadata, dict) and metadata.get("uuid") and (title := _first_text(metadata.get("title")))
+    }
     count = 0
     for metadata in datasets:
         count += 1
         if count % 50 == 0:
             logger.info("Parsed %s out of %s datasets", count, len(datasets))
-
-        homo_sapiens = {
-            "@type": "DefinedTerm",
-            "identifier": "9606",
-            "inDefinedTermSet": "UniProt",
-            "url": "https://www.uniprot.org/taxonomy/9606",
-            "originalName": "homo sapiens",
-            "isCurated": True,
-            "curatedBy": {
-                "@type": "SoftwareApplication",
-                "name": "PubTator",
-                "url": "https://www.ncbi.nlm.nih.gov/research/pubtator/api.html",
-                "dateModified": "2023-10-05",
-            },
-            "name": "Homo sapiens",
-            "commonName": "Human",
-            "displayName": "Human | Homo sapiens",
-            "alternateName": [
-                "Human",
-                "Homo sapiens Linnaeus, 1758",
-                "human",
-                "Home sapiens",
-                "Homo sampiens",
-                "Homo sapeins",
-                "Homo sapian",
-                "Homo sapians",
-                "Homo sapien",
-                "Homo sapience",
-                "Homo sapiense",
-                "Homo sapients",
-                "Homo sapines",
-                "Homo spaiens",
-                "Homo spiens",
-                "Humo sapiens",
-            ],
-            "classification": "host",
-        }
 
         output = {
             "includedInDataCatalog": {
@@ -589,80 +749,43 @@ def parse_datasets(datasets):
                 "versionDate": datetime.date.today().isoformat(),
             },
             "@type": "Dataset",
-            "species": homo_sapiens,
+            "species": dict(HOMO_SAPIENS),
+            # Constants HuBMAP's own landing-page JSON-LD states for every dataset.
+            "license": LICENSE,
+            "funding": [{"@type": "MonetaryGrant", "funder": dict(FUNDER)}],
         }
 
         keywords = []
-        if anatomy_1 := metadata.get("anatomy_0"):
-            for term in anatomy_1:
-                keywords.append(term)
-        if anatomy_2 := metadata.get("anatomy_1"):
-            for term in anatomy_2:
-                keywords.append(term)
-        if anatomy_3 := metadata.get("anatomy_2"):
-            for term in anatomy_3:
-                keywords.append(term)
+        anatomy_levels = sorted(
+            (key for key in metadata if re.fullmatch(r"anatomy_\d+", key)), key=lambda key: int(key.split("_")[1])
+        )
+        for key in anatomy_levels:
+            keywords.extend(term for term in _ensure_list(metadata.get(key)) if term)
         if display_subtype := metadata.get("display_subtype"):
             keywords.append(display_subtype)
-        if len(keywords):
-            output["keywords"] = keywords
+        if keywords:
+            output["keywords"] = list(dict.fromkeys(keywords))
 
-        author_list = []
-        if contacts := metadata.get("contacts"):
-            for contact in contacts:
-                author = {"@type": "Person"}
-                if affiliation := contact.get("affiliation"):
-                    author["affiliation"] = {"@type": "Organization", "name": affiliation}
-                if first_name := contact.get("first_name"):
-                    author["givenName"] = first_name
-                if last_name := contact.get("last_name"):
-                    author["familyName"] = last_name
-                if middle_name := contact.get("middle_name_or_initial"):
-                    author["givenName"] += f" {middle_name}"
-                if name := contact.get("name"):
-                    author["name"] = name
-                if orcid_id := contact.get("orcid_id"):
-                    author["identifier"] = orcid_id
-                if bool(author):
-                    author_list.append(author)
-
-        if contributors := metadata.get("contributors"):
-            for contributor in contributors:
-                author = {"@type": "Person"}
-                if affiliation := contributor.get("affiliation"):
-                    author["affiliation"] = {"@type": "Organization", "name": affiliation}
-                if first_name := contributor.get("first_name"):
-                    author["givenName"] = first_name
-                if last_name := contributor.get("last_name"):
-                    author["familyName"] = last_name
-                if middle_name := contributor.get("middle_name_or_initial"):
-                    author["givenName"] += f" {middle_name}"
-                if name := contributor.get("name"):
-                    author["name"] = name
-                if orcid_id := contributor.get("orcid_id"):
-                    author["identifier"] = orcid_id
-                if bool(author):
-                    author_list.append(author)
-
-        if len(author_list):
+        if author_list := _authors(metadata):
             output["author"] = author_list
 
         if created_timestamp := metadata.get("created_timestamp"):
-            output["dateCreated"] = datetime.datetime.utcfromtimestamp(created_timestamp / 1000).strftime("%Y-%m-%d")
+            output["dateCreated"] = _date(created_timestamp)
 
         if data_access_level := metadata.get("data_access_level"):
-            if data_access_level == "public":
-                output["isAccessibleForFree"] = True
-            else:
-                output["isAccessibleForFree"] = False
+            output["isAccessibleForFree"] = data_access_level == "public"
+            if conditions_of_access := CONDITIONS_OF_ACCESS.get(data_access_level):
+                output["conditionsOfAccess"] = conditions_of_access
 
-        measurement_technique = {"@type": "DefinedTerm"}
-        if data_types := metadata.get("data_types"):
-            measurement_technique["name"] = data_types[0]
-        if dataset_info := metadata.get("dataset_info"):
-            measurement_technique["description"] = dataset_info
-        if "name" in measurement_technique:
-            output["measurementTechnique"] = measurement_technique
+        # The hub's measurementTechnique lookup is keyed by HuBMAP's assay type codes: the legacy
+        # data_types, which only older datasets have, or soft_assaytype, which replaced it.
+        technique = (
+            _first_text(metadata.get("data_types"))
+            or _first_text(metadata.get("soft_assaytype"))
+            or _first_text(metadata.get("dataset_type"))
+        )
+        if technique:
+            output["measurementTechnique"] = {"@type": "DefinedTerm", "name": str(technique)}
 
         if doi_url := metadata.get("doi_url"):
             output["doi"] = doi_url.removeprefix("https://doi.org/")
@@ -701,52 +824,63 @@ def parse_datasets(datasets):
         if hubmap_id := metadata.get("hubmap_id"):
             # Sample isBasisFor entries carry this identifier; the portal finds a Dataset's samples by it.
             output["identifier"] = hubmap_id
-            output["name"] = hubmap_id
+        # The title ("RNAseq data from the ovary (left) of a 30-year-old white female") is the name;
+        # the lab's own description, when it gave one, is the description.
+        if name := _first_text(metadata.get("title")) or hubmap_id:
+            output["name"] = name
+        if description := _first_text(metadata.get("description")) or _first_text(metadata.get("title")):
+            output["description"] = description
 
         # `version` is deliberately not emitted: check_schema rejects it on every
         # record, so the HuBMAP dataset version is dropped here.
 
         if last_modified_timestamp := metadata.get("last_modified_timestamp"):
-            output["dateModified"] = datetime.datetime.utcfromtimestamp(last_modified_timestamp / 1000).strftime(
-                "%Y-%m-%d"
-            )
+            output["dateModified"] = _date(last_modified_timestamp)
 
         if published_timestamp := metadata.get("published_timestamp"):
-            output["datePublished"] = datetime.datetime.utcfromtimestamp(published_timestamp / 1000).strftime(
-                "%Y-%m-%d"
-            )
+            output["datePublished"] = _date(published_timestamp)
 
-        if dataset_metadata := metadata.get("metadata"):
-            if origin := dataset_metadata.get("dag_provenance_list"):
-                output["isBasedOn"] = {"@type": "CreativeWork", "name": origin[0]["origin"]}
-            if nested_metadata := dataset_metadata.get("metadata"):
-                if protocols_io_doi := nested_metadata.get("protocols_io_doi"):
-                    if "isBasedOn" in output:
-                        output["isBasedOn"]["doi"] = protocols_io_doi
-                    else:
-                        output["isBasedOn"] = {"@type": "ScholarlyArticle", "doi": protocols_io_doi}
-                if section_prep_protocols_io_doi := nested_metadata.get("section_prep_protocols_io_doi"):
-                    if "isBasedOn" in output:
-                        output["isBasedOn"]["doi"] = section_prep_protocols_io_doi
-                    else:
-                        output["isBasedOn"] = {"@type": "ScholarlyArticle", "doi": section_prep_protocols_io_doi}
-                # if analyte_class := nested_metadata.get('analyte_class'):
-                #     output['variableMeasured'] = analyte_class
-                # if assay_category := nested_metadata.get('assay_category'):
-                #     output['measurementTechnique']['name'] = assay_category
-                # if antibodies_path := nested_metadata.get('antibodies_path'):
-                #     print(antibodies_path)
-                #     print(output['url'])
-                #     if 'distribution' in output:
-                #         print(output['distribution'])
+        dataset_metadata = metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else {}
+
+        # Preparation and other protocols, and the raw dataset a processed one was derived from.
+        is_based_on = _protocols(dataset_metadata) + _dataset_links(metadata.get("immediate_ancestors"), titles)
+        if is_based_on:
+            output["isBasedOn"] = is_based_on
+        if is_basis_for := _dataset_links(metadata.get("immediate_descendants"), titles):
+            output["isBasisFor"] = is_basis_for
+
+        # "RNA", "Protein", "Nucleic acid + protein"
+        analyte_class = _first_text(metadata.get("analyte_class")) or _first_text(dataset_metadata.get("analyte_class"))
+        if analyte_class:
+            analytes = [part.strip() for part in str(analyte_class).split(" + ") if part.strip()]
+            output["variableMeasured"] = [
+                {"@type": "DefinedTerm", "name": f"{analyte[:1].upper()}{analyte[1:]}"} for analyte in analytes
+            ]
+
+        # Protected (human sequence) data are requested through the dbGaP study, and deposited in SRA.
+        if dbgap_study_url := _first_text(metadata.get("dbgap_study_url")):
+            study = re.search(r"phs\d+", dbgap_study_url)
+            output["usageInfo"] = {
+                "@type": "CreativeWork",
+                "name": f"dbGaP study {study.group()}" if study else "dbGaP study",
+                "url": dbgap_study_url,
+            }
+        if sra_url := _first_text(metadata.get("dbgap_sra_experiment_url")):
+            accession = sra_url.rstrip("/").rsplit("/", 1)[-1]
+            output["isRelatedTo"] = [
+                {
+                    "@type": "CreativeWork",
+                    "name": f"SRA experiment {accession}",
+                    "identifier": accession,
+                    "url": sra_url,
+                    "includedInDataCatalog": dict(SRA),
+                }
+            ]
 
         # The Dataset lists its source samples directly (with a count) instead of leaving them to be
         # found through HuBMAP's Organ -> Block -> Section chain.
         if sample_collection := _build_sample_collection(metadata):
             output["sample"] = sample_collection
-
-        if title := metadata.get("title"):
-            output["description"] = title
 
         yield output
 
