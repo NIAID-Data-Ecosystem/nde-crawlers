@@ -16,6 +16,81 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nde-logger")
 
+# Inline markup Figshare keeps in titles: <b>…</b>, <i>Solanum tuberosum</i>, sp<sup>3</sup>.
+TITLE_MARKUP = re.compile(r"</?(?:a|b|br|div|em|font|i|p|small|span|strong|sub|sup|u)\b[^>]*>", re.IGNORECASE)
+BLOCK_MARKUP = re.compile(r"</?(?:br|div|p)\b", re.IGNORECASE)
+ORCID = re.compile(r"(\d{4})-?(\d{4})-?(\d{4})-?(\d{3}[\dX])", re.IGNORECASE)
+# Grant numbers typed into the sponsor field: NIH project numbers (5R01AI161973-02,
+# R01HL149883, AI095380) and NIH contract numbers (HHSN275201800001I, 75N93019C00051).
+GRANT_ID = re.compile(
+    r"\b(?:\d?(?:[A-Z][A-Z0-9]{2})?[A-Z]{2}\d{6}(?:-\d{2}[A-Z0-9]*)?|HHSN\d{8,}[A-Z]{0,2}|75N\d{5}[A-Z]\d{5})\b",
+    re.IGNORECASE,
+)
+# Sponsor entries saying there was no funding: placeholders ("None", "N/A") and
+# publisher boilerplate ("The author(s) reported there is no funding associated ...").
+NO_FUNDING = re.compile(
+    r"^(?:none|nil|null|n/?a|no|not applicable|no fund(?:ing|s)?|unfunded|not funded)$"
+    r"|^no fund(?:ing|s)\b"
+    r"|^this (?:paper|research|study|work|article) "
+    r"(?:was not funded|received no |did not receive any (?:specific )?(?:grant|funding))"
+    r"|^(?:the )?authors?(?:\(s\))? (?:reported|declare[sd]?|received)(?: that)?(?: there (?:is|was))? "
+    r"no (?:specific )?(?:fund|financial support|grant)",
+    re.IGNORECASE,
+)
+# Figshare writes "0" as the grant number of a sponsor entered without one.
+NO_GRANT_NUMBER = {"0", "na", "n/a", "", "none", "null"}
+NO_DATE = "1753-01-01"
+
+
+def clean_title(title):
+    """A title without the HTML markup Figshare keeps in it."""
+    title = TITLE_MARKUP.sub(lambda tag: " " if BLOCK_MARKUP.match(tag.group(0)) else "", title)
+    return " ".join(title.split())
+
+
+def creator_name(creator):
+    """A dc:creator ("Family, Given") without the "None" Figshare writes for a missing part.
+
+    An author recorded only by email address comes through as "None, None" or
+    "None, someone@example.org"; neither is a name, so both give None.
+    """
+    if not isinstance(creator, str):
+        return None
+    name = ", ".join(part.strip() for part in creator.split(",") if part.strip() not in ("", "None"))
+    if not name or "@" in name:
+        return None
+    return name
+
+
+def map_funding(sponsors, grantnumbers):
+    """Pair each sponsor with the grant number at the same position."""
+    fundings = []
+    for idx, sponsor in enumerate(sponsors):
+        sponsor = " ".join(sponsor.split()) if isinstance(sponsor, str) else ""
+        grant = grantnumbers[idx] if idx < len(grantnumbers) else None
+        grant = grant.strip() if isinstance(grant, str) else ""
+        if grant.lower() in NO_GRANT_NUMBER:
+            grant = ""
+        if sponsor.lower() in NO_GRANT_NUMBER or NO_FUNDING.search(sponsor.strip(" .!")):
+            sponsor = ""
+
+        funding = {"@type": "MonetaryGrant"}
+        if grant:
+            funding["identifier"] = grant
+        elif sponsor and (GRANT_ID.fullmatch(sponsor) or not re.search(r"[^\W\d_]", sponsor)):
+            # The sponsor is itself a grant number, as in "R01HL149883" or "2024/01868".
+            if re.search(r"\d", sponsor):
+                funding["identifier"] = sponsor
+            sponsor = ""
+        elif sponsor and (match := GRANT_ID.search(sponsor)):
+            # A funding statement that names a grant; the statement stays as the funder.
+            funding["identifier"] = match.group(0)
+        if sponsor and not GRANT_ID.fullmatch(sponsor):
+            funding["funder"] = {"@type": "Organization", "name": sponsor}
+        if len(funding) > 1:
+            fundings.append(funding)
+    return fundings
+
 
 class Figshare(NDEDatabase):
     SQL_DB = "figshare_filter.db"
@@ -93,13 +168,21 @@ class Figshare(NDEDatabase):
                 },
             }
             if title := metadata.get("title"):
-                output["name"] = title[0]
+                output["name"] = clean_title(title[0])
 
             if creators := metadata.get("creator"):
                 creator_list = []
-                for creator in creators:
-                    creator_list.append({"@type": "Person", "name": creator})
-                output["author"] = creator_list
+                for position, creator in enumerate(creators):
+                    if not (name := creator_name(creator)):
+                        continue
+                    author = {"@type": "Person", "name": name}
+                    # uketd_dc gives the first author's ORCID, unhyphenated, and only theirs.
+                    if position == 0 and (orcid := ORCID.search(str((metadata.get("authoridentifier") or [""])[0]))):
+                        author["identifier"] = "-".join(orcid.groups()).upper()
+                        author["url"] = f"https://orcid.org/{author['identifier']}"
+                    creator_list.append(author)
+                if creator_list:
+                    output["author"] = creator_list
 
             # TODO
             # checking if covid related article for outbreak api
@@ -115,10 +198,13 @@ class Figshare(NDEDatabase):
                 output["description"] = description[0]
             if description == None:
                 if abstract := metadata.get("abstract"):
-                    output["description"] = abstract
+                    output["description"] = abstract[0]
 
-            if date := metadata.get("date"):
-                output["dateModified"] = datetime.datetime.strptime(date[0], "%Y-%m-%dT%H:%M:%S%z").strftime("%Y-%m-%d")
+            # Figshare dates some records (Taylor & Francis items) 1753-01-01, its "no date".
+            # dc:date otherwise repeats the OAI datestamp, which still says when the record changed.
+            dates = [d for d in metadata.get("date") or [] if not str(d).startswith(NO_DATE)]
+            if date := (dates or [data.get("header", {}).get("datestamp")])[0]:
+                output["dateModified"] = datetime.datetime.strptime(date, "%Y-%m-%dT%H:%M:%S%z").strftime("%Y-%m-%d")
 
             # sdPublsher = publisher > instituion/department > figshare
             if publisher := metadata.get("publisher"):
@@ -165,6 +251,14 @@ class Figshare(NDEDatabase):
                 if reference := metadata.get("isReferencedBy"):
                     output["doi"] = reference[0]
 
+            # An embargoed item lists no download until its embargo ends.
+            embargo = str((metadata.get("embargodate") or [""])[0])[:10]
+            if embargo > datetime.date.today().isoformat():
+                output["conditionsOfAccess"] = "Embargoed"
+            elif "distribution" in output:
+                output["conditionsOfAccess"] = "Open"
+                output["isAccessibleForFree"] = True
+
             if language := metadata.get("language"):
                 output["inLanguage"] = {"name": language[0]}
             if relation := metadata.get("relation"):
@@ -175,69 +269,14 @@ class Figshare(NDEDatabase):
                 output["identifier"] = relation[0].split("/")[-1]
             if license := metadata.get("license"):
                 output["license"] = license[0]
-            if issued := metadata.get("issued"):
+            if (issued := metadata.get("issued")) and not str(issued[0]).startswith(NO_DATE):
                 output["datePublished"] = issued[0]
 
-            # Funding extraction:
-            # Figshare's uketd_dc sometimes places the actual grant identifier in the <sponsor> tag
-            # while <grantnumber> can be missing or a placeholder like "0". We attempt to:
-            #  1. Use grantnumber as identifier when it looks valid.
-            #  2. Detect NIH-style (or similar) grant identifiers inside sponsor when grantnumber is invalid.
-            #  3. Support multiple sponsors/grantnumbers, returning a list if >1.
-            #  4. Only include fields that have content.
-            if sponsors := metadata.get("sponsor"):
-                grantnumbers = metadata.get("grantnumber") or []
-
-                def is_invalid(val: str) -> bool:
-                    return val is None or val.strip().lower() in {"0", "na", "n/a", "", "none", "null"}
-
-                # Regex: two letters followed by 6 digits (basic IC code + project number pattern)
-                grant_pattern = re.compile(r"\b[A-Za-z]{2}\d{6}\b")
-
-                fundings = []
-                for idx, sponsor_val in enumerate(sponsors):
-                    sponsor_val = sponsor_val.strip() if sponsor_val else sponsor_val
-                    grant_val = grantnumbers[idx] if idx < len(grantnumbers) else None
-                    grant_val = grant_val.strip() if isinstance(grant_val, str) else grant_val
-
-                    funding_record = {"@type": "MonetaryGrant"}
-
-                    # Case 1: valid grantnumber provided
-                    if grant_val and not is_invalid(grant_val):
-                        # sponsor is treated as funder name
-                        if sponsor_val:
-                            funding_record["funder"] = {"@type": "Organization", "name": sponsor_val}
-                        funding_record["identifier"] = grant_val
-                    else:
-                        # grantnumber invalid. Check if sponsor itself contains a grant id.
-                        identifier_match = None
-                        if sponsor_val:
-                            # direct entire sponsor value matches the pattern
-                            if grant_pattern.fullmatch(sponsor_val):
-                                identifier_match = sponsor_val
-                            else:
-                                # search inside sponsor string
-                                inner = grant_pattern.search(sponsor_val)
-                                if inner:
-                                    identifier_match = inner.group(0)
-                        if identifier_match:
-                            # Use detected identifier. If sponsor contained extra text, keep as funder name too.
-                            funding_record["identifier"] = identifier_match
-                            # If sponsor has more than just the identifier, store original as name
-                            if sponsor_val and sponsor_val != identifier_match:
-                                funding_record["funder"] = {"@type": "Organization", "name": sponsor_val}
-                        else:
-                            # No identifier; just treat sponsor as funder name
-                            if sponsor_val:
-                                funding_record["funder"] = {"@type": "Organization", "name": sponsor_val}
-
-                    # Only append if we captured something meaningful
-                    if funding_record:
-                        fundings.append(funding_record)
-
-                if fundings:
-                    # Flatten to single dict if only one funding entry
-                    output["funding"] = fundings[0] if len(fundings) == 1 else fundings
+            # Each sponsor pairs with the grant number at its position. A user-entered
+            # sponsor has grant number "0" and may itself be a grant number or a statement
+            # that there was no funding.
+            if fundings := map_funding(metadata.get("sponsor") or [], metadata.get("grantnumber") or []):
+                output["funding"] = fundings[0] if len(fundings) == 1 else fundings
 
             yield output
 
