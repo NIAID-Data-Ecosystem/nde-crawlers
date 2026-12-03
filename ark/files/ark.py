@@ -5,6 +5,7 @@ import datetime
 import logging
 import re
 from typing import Any, Dict, Generator, List, Optional
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -16,6 +17,27 @@ from synapseclient import Synapse
 ARK_DATASETS_TABLE = "syn68554562"
 ARK_PORTAL_DATASET_URL = "https://arkportal.synapse.org/Explore/Datasets/DetailsPage?id={syn_id}"
 SYNAPSE_OBJECT_URL = "https://www.synapse.org/Synapse:{syn_id}"
+ARK_CATALOG = {
+    "@type": "DataCatalog",
+    "name": "SAGE Arthritis and Autoimmune and Related Diseases Knowledge Portal (SAGE ARK Portal)",
+    "url": "https://arkportal.synapse.org/",
+}
+DBGAP_CATALOG = {
+    "@type": "DataCatalog",
+    "name": "NCBI Database of Genotypes and Phenotypes (NCBI dbGaP)",
+    "url": "https://www.ncbi.nlm.nih.gov/gap/",
+}
+# Repositories of the accessions in a dataset's `associatedAccession` annotation ("dbgap:phs003417.v2.p1").
+ACCESSION_PREFIXES = {
+    "dbgap": (DBGAP_CATALOG, "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={value}"),
+}
+
+# NIH grant numbers in the acknowledgement statements: "UH2-AR067676", "UM2- AR067678"
+# (with a stray space) and full project numbers with an application type, "5P50AR080593".
+GRANT_ID = re.compile(r"\b(\d?[A-Z][A-Z0-9]{2})\s*(-?)\s*([A-Z]{2}\d{6})\b")
+
+# Diagnosis values that say nothing about the dataset, kept out of keywords.
+PLACEHOLDER_DIAGNOSES = {"unknown", "not applicable", "not specified"}
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
@@ -109,6 +131,16 @@ DIAGNOSIS_TERMS = {
         "url": "http://purl.obolibrary.org/obo/MONDO_0005083",
         "alternateName": ["PSO", "psoriasis (disease)"],
     },
+    # Datasets spell psoriasis out as well as abbreviating it.
+    "psoriasis": {
+        "@type": "DefinedTerm",
+        "identifier": "0005083",
+        "inDefinedTermSet": "MONDO",
+        "isCurated": False,
+        "name": "psoriasis",
+        "url": "http://purl.obolibrary.org/obo/MONDO_0005083",
+        "alternateName": ["PSO", "psoriasis (disease)"],
+    },
     "psa": {
         "@type": "DefinedTerm",
         "identifier": "0011849",
@@ -184,18 +216,43 @@ def ms_timestamp_to_date(value: Any) -> Optional[str]:
         return None
 
 
+def format_size(size_bytes: Any) -> Optional[str]:
+    """A file size in bytes as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
 def build_distribution_entries(
     syn: Synapse,
     dataset_id: str,
     fallback_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Collect DataDownload entries for each file in a Synapse Dataset."""
-    query = f"SELECT id, fileFormat, modifiedOn, createdOn FROM {dataset_id}"
-    try:
-        result = syn.tableQuery(query)
-        df = result.asDataFrame()
-    except Exception as error:
-        logger.warning("Failed to load distribution items for %s: %s", dataset_id, error)
+    # Every ARK dataset table checked has the file name and size columns, but a
+    # table without them should still give its files, as before.
+    queries = (
+        f"SELECT id, name, fileFormat, dataFileSizeBytes, modifiedOn, createdOn FROM {dataset_id}",
+        f"SELECT id, fileFormat, modifiedOn, createdOn FROM {dataset_id}",
+    )
+    df = None
+    for query in queries:
+        try:
+            df = syn.tableQuery(query).asDataFrame()
+            break
+        except Exception as error:
+            logger.warning("Failed to load distribution items for %s (%s): %s", dataset_id, query, error)
+    if df is None:
         return []
 
     distribution: List[Dict[str, Any]] = []
@@ -223,8 +280,13 @@ def build_distribution_entries(
             "contentUrl": content_url,
             "dateModified": date_modified,
         }
+        file_name = file_row.get("name")
+        if file_name and not pd.isna(file_name) and str(file_name).strip():
+            entry["name"] = str(file_name).strip()
         if encoding_format:
             entry["encodingFormat"] = encoding_format
+        if content_size := format_size(file_row.get("dataFileSizeBytes")):
+            entry["contentSize"] = content_size
         distribution.append(entry)
 
     return distribution
@@ -243,11 +305,8 @@ def extract_grant_ids(credit_text: str) -> List[Dict[str, str]]:
     if not credit_text:
         return []
 
-    # Pattern to match NIH grant IDs (e.g., UH2-AR067676, UM2-AR067678)
-    # Matches formats like: UH2-AR067676, R01-GM123456, etc.
-    grant_pattern = r'\b([A-Z]{1,3}\d{1,2}-[A-Z]{2}\d{6})\b'
-
-    matches = re.findall(grant_pattern, credit_text)
+    # Grant IDs as written, without the stray spaces: "UH2- AR067688" -> "UH2-AR067688".
+    matches = ["".join(parts) for parts in GRANT_ID.findall(credit_text)]
 
     if not matches:
         return []
@@ -276,15 +335,15 @@ def fetch_publication_details(syn: Synapse, pub_syn_id: str) -> Optional[Dict]:
         annotations = syn.get_annotations(pub_syn_id)
 
         pmid = annotations.get("PMID", [None])[0] if annotations.get("PMID") else None
-        # get rid of "pubmed:" prefix if present
-        if pmid and isinstance(pmid, str) and pmid.lower().startswith("pubmed:"):
-            pmid = pmid[7:].strip()
+        # ARK writes PMIDs as "PMID:38862501"; the hub's citations stage drops anything but the number.
+        if pmid and isinstance(pmid, str):
+            pmid = re.sub(r"(?i)^\s*(pubmed|pmid)\s*:\s*", "", pmid).strip()
         if pmid and not pd.isna(pmid):
             # If PMID exists, return only the PMID (util handles the rest)
-            return {"@type": "CreativeWork", "pmids": pmid}
+            return {"@type": "CreativeWork", "pmids": str(pmid)}
 
         # If no PMID, parse publication details as normal
-        pub: Dict[str, Any] = {"synapseId": pub_syn_id}
+        pub: Dict[str, Any] = {"@type": "ScholarlyArticle", "identifier": pub_syn_id}
 
         doi = annotations.get("DOI", [None])[0] if annotations.get("DOI") else None
         if doi and not pd.isna(doi):
@@ -358,8 +417,52 @@ def inject_citation_into_credit_text(credit_text: str, citation: str) -> str:
     return f"{citation}\n\n{credit_text}" if credit_text else citation
 
 
-def process_dataset_row(syn: Synapse, row: pd.Series) -> Dict:
-    """Convert a Synapse table row to NDE format."""
+def row_values(row: pd.Series, column: str) -> List[str]:
+    """A view column's non-empty values, whether the cell holds one value or a list."""
+    value = row.get(column)
+    if value is None:
+        return []
+    items = value if isinstance(value, (list, tuple, pd.Series)) else [value]
+    return [str(item).strip() for item in items if item is not None and not pd.isna(item) and str(item).strip()]
+
+
+def code_repository(url: str) -> Dict[str, str]:
+    """A related code repository, named by its owner/repository path on GitHub-style hosts."""
+    parsed = urlparse(url)
+    parts = [part for part in parsed.path.split("/") if part]
+    name = "/".join(parts[:2]) if len(parts) >= 2 else url
+    return {"@type": "ComputationalTool", "name": name, "url": url}
+
+
+def related_accessions(entity: Any) -> List[Dict[str, Any]]:
+    """The external accessions in the dataset's `associatedAccession` annotation, as related datasets."""
+    try:
+        values = entity.annotations.get("associatedAccession") or []
+    except AttributeError:
+        return []
+    related = []
+    for value in values if isinstance(values, (list, tuple)) else [values]:
+        prefix, _, accession = str(value).strip().partition(":")
+        if not accession or prefix.lower() not in ACCESSION_PREFIXES:
+            continue
+        catalog, url_template = ACCESSION_PREFIXES[prefix.lower()]
+        related.append(
+            {
+                "@type": "CreativeWork",
+                "identifier": accession,
+                "url": url_template.format(value=accession),
+                "includedInDataCatalog": dict(catalog),
+            }
+        )
+    return related
+
+
+def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Dict[str, str]] = None) -> Dict:
+    """Convert a Synapse table row to NDE format.
+
+    `dataset_names` maps the view's dataset IDs to their names, to name the
+    datasets a dataset is based on.
+    """
     syn_id = row["id"]
     logger.info("Processing ARK dataset %s", syn_id)
 
@@ -378,7 +481,12 @@ def process_dataset_row(syn: Synapse, row: pd.Series) -> Dict:
         "url": ARK_PORTAL_DATASET_URL.format(syn_id=digits_only_id),
         # Assigned fields from mapping
     "license": "https://arkportal.synapse.org/Data%20Access",
-    "usageInfo": {"@type": "CreativeWork", "url": "https://help.arkportal.org/help/data-use-certificate#DataUse&Acknowledgement-Acknowledgement"},
+    # The data use terms; the old data-use-certificate address now redirects to the data access request guide.
+    "usageInfo": {
+        "@type": "CreativeWork",
+        "name": "Data Use & Acknowledgment",
+        "url": "https://help.arkportal.org/help/data-use-acknowledgment",
+    },
         "includedInDataCatalog": {
             "@type": "DataCatalog",
             "name": "SAGE Arthritis and Autoimmune and Related Diseases Knowledge Portal (SAGE ARK Portal)",
@@ -532,6 +640,8 @@ def process_dataset_row(syn: Synapse, row: pd.Series) -> Dict:
         if normalized.lower() == "at-risk ra":
             keywords.append(normalized)
             continue
+        if normalized.lower() in PLACEHOLDER_DIAGNOSES:
+            continue
         lookup = DIAGNOSIS_TERMS.get(normalized.lower())
         if lookup:
             health_condition.append(lookup)
@@ -540,6 +650,11 @@ def process_dataset_row(syn: Synapse, row: pd.Series) -> Dict:
             keywords.append(normalized)
     if len(health_condition) > 0:
         doc["healthCondition"] = health_condition
+
+    # Species (the hub's terms stage standardizes the name)
+    species_values = row_values(row, "species")
+    if species_values:
+        doc["species"] = [{"@type": "DefinedTerm", "name": value} for value in dict.fromkeys(species_values)]
 
     # DOI
     doi = row.get("doi")
@@ -609,11 +724,27 @@ def process_dataset_row(syn: Synapse, row: pd.Series) -> Dict:
         elif not pd.isna(code_url) and str(code_url).strip():
             code_urls.append(str(code_url).strip())
 
-    if len(code_urls) > 0:
-        doc["isRelatedTo"] = [
-            {"@type": "ComputationalTool", "codeRepository": url}
-            for url in code_urls
-        ]
+    # A name and url let the portal show the repository and the index search it.
+    related = [code_repository(url) for url in dict.fromkeys(code_urls)]
+    related.extend(related_accessions(entity))
+    if len(related) > 0:
+        doc["isRelatedTo"] = related
+
+    # The ARK datasets a dataset (all of them publication datasets) takes its data from
+    based_on = []
+    for dataset_id in dict.fromkeys(row_values(row, "associatedDataset")):
+        # A CreativeWork reference, the shape SRA uses for its BioProject links.
+        reference = {
+            "@type": "CreativeWork",
+            "identifier": dataset_id,
+            "url": ARK_PORTAL_DATASET_URL.format(syn_id=re.sub(r"\D", "", dataset_id)),
+            "includedInDataCatalog": dict(ARK_CATALOG),
+        }
+        if dataset_name := (dataset_names or {}).get(dataset_id):
+            reference["name"] = dataset_name
+        based_on.append(reference)
+    if based_on:
+        doc["isBasedOn"] = based_on
 
     # Identifiers (dbGap, ImmPort)
     additional_identifiers: List[str] = []
@@ -666,10 +797,16 @@ def parse(
 
     logger.info("Found %d datasets", len(df))
 
+    dataset_names = {
+        str(dataset_id): str(name).strip()
+        for dataset_id, name in zip(df["id"], df["name"])
+        if not pd.isna(name) and str(name).strip()
+    }
+
     processed = 0
     for _, row in df.iterrows():
         try:
-            dataset_doc = process_dataset_row(syn, row)
+            dataset_doc = process_dataset_row(syn, row, dataset_names)
             processed += 1
 
             # Yield the dataset record
