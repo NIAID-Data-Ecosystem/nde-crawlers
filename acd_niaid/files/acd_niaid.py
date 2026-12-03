@@ -20,10 +20,20 @@ _PUBMED_PMID = re.compile(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)")
 # A full DOI, registrant prefix included. The citations stage looks the DOI up
 # verbatim, so the "10.xxxx/" prefix has to survive.
 _DOI = re.compile(r"10\.\d{4,9}/[^\s\"'<>]+")
+# The version suffix of a bioRxiv / medRxiv URL ("10.1101/2023.12.13.571479v1").
+_PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 
 # Month-precision dates ("December 2025") carry no day. Default to the 1st rather
 # than to today, which is what dateutil would otherwise fill in.
 _DATE_DEFAULT = datetime(2000, 1, 1)
+
+# An ISO date at year, month or day precision, with an optional time part.
+_ISO_DATE = re.compile(r"(\d{4}(?:-\d{2}){0,2})(?:T.*)?")
+
+# grant_information: "<grant title> (<grant number>)".
+_GRANT = re.compile(r"(?P<name>.*?)\s*\((?P<identifier>[^()]*\d[^()]*)\)")
+
+_CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov"
 
 _ACTT_STUDY = {
     "name": "Adaptive COVID-19 Treatment Trial",
@@ -67,6 +77,46 @@ def _to_iso_date(value):
         return None
 
 
+def _to_partial_iso_date(value):
+    """The date part of an ISO date or timestamp, at its own precision ("2019", "2019-05", "2019-05-01"), or None."""
+    value = str(value or "").strip()
+    if not value:
+        return None
+    if match := _ISO_DATE.fullmatch(value):
+        try:
+            dateutil.parser.isoparse(match.group(1))
+            return match.group(1)
+        except ValueError:
+            pass
+    logger.warning("Not an ISO date: %r", value)
+    return None
+
+
+def _temporal_coverage(study):
+    """The study's start and completion dates as a TemporalInterval, or None."""
+    interval = {}
+    if start := _to_partial_iso_date(study.get("study_start_date")):
+        interval["startDate"] = start
+    if end := _to_partial_iso_date(study.get("study_completion_date")):
+        interval["endDate"] = end
+    if not interval:
+        return None
+    return {"@type": "TemporalInterval", "temporalType": "study date", **interval}
+
+
+def _grant(grant_information):
+    """A MonetaryGrant from grant_information, or None."""
+    text = (grant_information or "").strip()
+    if not text:
+        return None
+    if match := _GRANT.fullmatch(text):
+        grant = {"@type": "MonetaryGrant", "identifier": match["identifier"].strip()}
+        if name := match["name"].strip():
+            grant["name"] = name
+        return grant
+    return {"@type": "MonetaryGrant", "name": text}
+
+
 def _actt_links(nct_number):
     """The curated isPartOf / isRelatedTo links between the four ACTT iterations."""
     if nct_number not in _ACTT_ITERATIONS:
@@ -101,6 +151,9 @@ def parse():
         result.update(_actt_links(nct_number))
 
         result["name"] = study.get("title")
+        brief_title = (study.get("brief_title") or "").strip()
+        if brief_title and brief_title != (result["name"] or "").strip():
+            result["alternateName"] = brief_title
         unique_id = study.get("cmc_unique_id")
         result["description"] = study.get("description")
         result["abstract"] = study.get("brief_study_description")
@@ -129,11 +182,19 @@ def parse():
             result["hasPart"] = has_part_list
 
         result["datePublished"] = _to_iso_date(study.get("data_availability_date"))
-        result["dateModified"] = _to_iso_date(study.get("most_recent_update"))
+        # most_recent_update first: ACTT and ACTT-2 carry both, and they differ.
+        result["dateModified"] = _to_iso_date(
+            study.get("most_recent_update") or study.get("most_recent_update_datetime")
+        )
+        result["temporalCoverage"] = _temporal_coverage(study)
 
         result["additionalType"] = study.get("data_available")
+        funding = []
         if creator := study.get("creator"):
-            result["funding"] = [{"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": creator}}]
+            funding.append({"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": creator}})
+        if grant := _grant(study.get("grant_information")):
+            funding.append(grant)
+        result["funding"] = funding
         if nct_number and nct_number != "N/A":
             result["nctid"] = nct_number
         if condition := study.get("condition"):
@@ -144,10 +205,16 @@ def parse():
         if citation_url and validators.url(citation_url):
             if pmid_match := _PUBMED_PMID.search(citation_url):
                 result["pmids"] = pmid_match.group(1)
-            elif "doi" in citation_url and (doi_match := _DOI.search(citation_url)):
-                result["citation"] = [{"@type": "ScholarlyArticle", "doi": doi_match.group()}]
+            elif doi_match := _DOI.search(citation_url):
+                doi = _PREPRINT_VERSION.sub(r"\1", doi_match.group())
+                result["citation"] = [{"@type": "ScholarlyArticle", "doi": doi, "url": citation_url}]
             else:
                 result["citation"] = [{"@type": "ScholarlyArticle", "url": citation_url}]
+
+        # external_url is the study's own page in ImmPort.
+        external_url = (study.get("external_url") or "").strip()
+        if external_url and validators.url(external_url):
+            result["sameAs"] = external_url
 
         result["conditionsOfAccess"] = "Restricted" if study.get("data_available_for_request") else "Closed"
 
@@ -169,6 +236,7 @@ def parse():
         result["includedInDataCatalog"] = {
             "@type": "DataCatalog",
             "name": "accessclinicaldata@NIAID (ACD@NIAID)",
+            "url": _CATALOG_URL,
             "archivedAt": dataset_url,
         }
         result["@type"] = "Dataset"
