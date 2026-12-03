@@ -125,6 +125,7 @@ TABLES = (
     "doi_pubmed_ids",
     "pubmed_summaries",
     "crossref_works",
+    "mesh_names",
 )
 
 _UPSERT = (

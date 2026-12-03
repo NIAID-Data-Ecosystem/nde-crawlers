@@ -44,6 +44,8 @@ from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, q
 PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
 # DOI as written -> PMID; a miss is a DOI PubMed has no paper for
 DOI_PMIDS = Cache("doi_pmid", normalize=False)
+# MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
+MESH_NAMES = Cache("mesh_names", normalize=False)
 _TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
 
 # PubTator3 annotations by entity type, as uploaded by the `pubtator` source:
@@ -75,10 +77,11 @@ _VALID_PMID_RE = re.compile(r"^[1-9]\d{0,8}$")
 # The PMC id converter accepts a couple hundred ids per request.
 _PMC_CHUNK_SIZE = 200
 
-_MESH_REQUEST_ATTEMPTS = 7
-_MESH_REQUEST_RETRY_SECONDS = 5
-_MESH_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_MESH_TIMEOUT = (5, 30)
+# MeSH ids per ESearch + ESummary pair.
+_MESH_CHUNK_SIZE = 200
+_MESH_ID_RE = re.compile(r"^[CD]\d{6,9}$")
+# A MeSH id NCBI reported missing is asked again after 90 days.
+_MESH_MISS_SECONDS = 90 * 86400
 
 # PubTator sometimes annotates these as diseases for COVID-19; they are not.
 _INCORRECT_COVID_TERMS = frozenset(
@@ -228,62 +231,52 @@ def _is_non_condition_term(term):
     return normalized_name in _NON_CONDITION_TERM_NAMES or normalized_name.startswith(_NON_CONDITION_TERM_PREFIXES)
 
 
-def _mesh_literal(value, preferred_language="en"):
-    """Return one string from a JSON-LD literal or list of literals."""
-    if isinstance(value, str):
-        return value
+@retry(7, 5)
+def _fetch_mesh_names(mesh_ids):
+    """({MeSH id: names, preferred name first}, ids NCBI reports it doesn't have) for `mesh_ids`."""
+    Entrez.email = GEO_EMAIL
+    if GEO_API_KEY:
+        Entrez.api_key = GEO_API_KEY
+    term = " OR ".join(f"{mesh_id}[MeSH Unique ID]" for mesh_id in mesh_ids)
+    handle = Entrez.esearch(db="mesh", term=term, retmax=len(mesh_ids), retmode="json")
+    found = json.loads(handle.read())["esearchresult"]
+    handle.close()
+    missing = {phrase.split("[")[0] for phrase in (found.get("errorlist") or {}).get("phrasesnotfound", [])}
+    names = {}
+    if uids := found["idlist"]:
+        handle = Entrez.esummary(db="mesh", id=",".join(uids), retmode="json")
+        result = json.loads(handle.read())["result"]
+        handle.close()
+        names = {result[uid]["ds_meshui"]: result[uid]["ds_meshterms"] for uid in result["uids"]}
+    return (
+        {mesh_id: names[mesh_id] for mesh_id in mesh_ids if names.get(mesh_id)},
+        missing.intersection(mesh_ids),
+    )
 
-    literals = []
-    for item in as_list(value):
-        if not isinstance(item, dict) or not item.get("@value"):
-            continue
-        literals.append(item)
 
-    if not literals:
-        return None
-    for item in literals:
-        if item.get("@language") == preferred_language:
-            return item["@value"]
-    for item in literals:
-        if not item.get("@language"):
-            return item["@value"]
-    return literals[0]["@value"]
+def _disease_mesh_ids(disease_annotations):
+    """MeSH ids get_disease_details can look up for these annotations, the COVID-19 remap target included."""
+    ids = {annotation["id"] for annotations in disease_annotations.values() for annotation in annotations}
+    if _COVID_MESH_ID in ids:
+        ids.add(_COVID_MESH_REPLACEMENT)
+    return {mesh_id.split(":")[-1] for mesh_id in ids if "MESH" in mesh_id}
 
 
-def _fetch_mesh_record(identifier):
-    """Fetch MeSH JSON, retrying only transient request failures."""
-    url = f"https://id.nlm.nih.gov/mesh/{identifier}.json"
-    for attempt in range(_MESH_REQUEST_ATTEMPTS):
+def _warm_mesh_names(mesh_ids):
+    """Cache the names of `mesh_ids` not cached yet. If NCBI fails, log it and leave them uncached.
+
+    An id NCBI neither names nor reports missing stays uncached and is asked again next batch.
+    """
+    mesh_ids = sorted(mesh_id for mesh_id in mesh_ids if _MESH_ID_RE.match(mesh_id))
+    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids, max_age=_MESH_MISS_SECONDS)
+    for chunk in batched([mesh_id for mesh_id in mesh_ids if mesh_id not in known], _MESH_CHUNK_SIZE):
         try:
-            response = requests.get(url, timeout=_MESH_TIMEOUT)
-            response.raise_for_status()
-        except requests.HTTPError as error:
-            status_code = error.response.status_code if error.response is not None else None
-            if status_code not in _MESH_RETRY_STATUSES or attempt + 1 == _MESH_REQUEST_ATTEMPTS:
-                raise
-            logger.warning(
-                "MeSH returned HTTP %s for %s; retrying in %ss",
-                status_code,
-                identifier,
-                _MESH_REQUEST_RETRY_SECONDS,
-            )
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if attempt + 1 == _MESH_REQUEST_ATTEMPTS:
-                raise
-            logger.warning(
-                "MeSH request failed for %s (%s); retrying in %ss",
-                identifier,
-                type(error).__name__,
-                _MESH_REQUEST_RETRY_SECONDS,
-            )
-        else:
-            # JSON decoding and schema errors are deterministic for a response;
-            # keep them outside the retry handlers so they fail immediately.
-            return response.json()
-
-        time.sleep(_MESH_REQUEST_RETRY_SECONDS)
-
-    raise RuntimeError("MeSH request retry loop ended unexpectedly")
+            names, missing = _fetch_mesh_names(chunk)
+        except Exception as error:
+            logger.warning("MeSH names unavailable for this batch, so its MeSH-only diseases are skipped: %s", error)
+            return
+        MESH_NAMES.put_many(names)
+        MESH_NAMES.miss_many(missing)
 
 
 def get_disease_details(identifier, original_name):
@@ -315,8 +308,9 @@ def get_disease_details(identifier, original_name):
             pubtator_add(original_name, "health_conditions", non_mesh_result)
             return _as_augmented(non_mesh_result)
 
-    logger.debug("Fetching details for %s with ID %s", original_name, identifier)
-    disease_info = _fetch_mesh_record(identifier)
+    # add_citations fetched the batch's MeSH names before its records.
+    if not (names := MESH_NAMES.get(identifier)):
+        raise Exception(f"No MeSH name for {identifier}")
 
     standard_dict = {
         "@type": "DefinedTerm",
@@ -324,22 +318,8 @@ def get_disease_details(identifier, original_name):
         "inDefinedTermSet": "MeSH",
         "url": f"https://id.nlm.nih.gov/mesh/{identifier}.html",
         "isCurated": False,
+        "name": names[0],
     }
-    if terms := disease_info.get("terms"):
-        alternative_names = []
-        for term in terms:
-            if not isinstance(term, dict) or not (term_label := _mesh_literal(term.get("label"))):
-                continue
-            if term.get("preferred"):
-                standard_dict["name"] = term_label
-            else:
-                alternative_names.append(term_label)
-        if alternative_names:
-            standard_dict["alternateName"] = alternative_names
-    if label := _mesh_literal(disease_info.get("label")):
-        standard_dict["name"] = label
-    if "name" not in standard_dict:
-        raise Exception(f"No name found for {identifier}")
 
     if _is_non_condition_term(standard_dict) or not _term_matches_mention(standard_dict, original_name):
         logger.debug("Ignoring incompatible MeSH mapping for %s: %s", original_name, standard_dict.get("name"))
@@ -801,6 +781,8 @@ def add_citations(docs):
     eutils_info = cached_batch_get_pmid_eutils(pmid_list, GEO_EMAIL, GEO_API_KEY) if pmid_list else {}
     valid_pmids = {pmid for pmid in (raw.strip().lstrip("0") for raw in pmid_list) if _VALID_PMID_RE.match(pmid)}
     annotations = pubtator_annotations(valid_pmids) if pmid_list else {}
+    if annotations:
+        _warm_mesh_names(_disease_mesh_ids(annotations["disease"]))
 
     for rec in docs:
         if pmids := rec.pop("pmids", None):
