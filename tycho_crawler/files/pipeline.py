@@ -132,6 +132,7 @@ class TychoItemProcessorPipeline:
         if description := metadata.get("description"):
             output["description"] = description
 
+        year_interval = None
         if dates := metadata.get("dates"):
             if not isinstance(metadata["dates"], list):
                 dates = [metadata["dates"]]
@@ -139,15 +140,13 @@ class TychoItemProcessorPipeline:
                 if date.get("date") and date.get("type") and date["type"].get("value"):
                     if date["type"]["value"].casefold() == "available":
                         output["datePublished"] = date["date"]
-                    # TODO check if this is correct in dengue
+                    # Year-only interval, used only when isAbout has no gregorian interval
                     elif date["type"]["value"].casefold() == "intervalequals":
-                        output["temporalCoverage"] = [
-                            {
-                                "@type": "TemporalInterval",
-                                "startDate": date["date"].split("-")[0],
-                                "endDate": date["date"].split("-")[1],
-                            }
-                        ]
+                        year_interval = {
+                            "@type": "TemporalInterval",
+                            "startDate": date["date"].split("-")[0],
+                            "endDate": date["date"].split("-")[1],
+                        }
                     elif date["type"]["value"].casefold() == "created":
                         output["dateCreated"] = date["date"]
 
@@ -157,8 +156,6 @@ class TychoItemProcessorPipeline:
                     if date.get("date") and date.get("type") and date["type"].get("value"):
                         if date["type"]["value"].casefold() == "available":
                             output["datePublished"] = date["date"]
-                        elif date["type"]["value"].casefold() == "intervalequals":
-                            output["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": date["date"]}
                         elif date["type"]["value"].casefold() == "created":
                             output["dateCreated"] = date["date"]
 
@@ -178,9 +175,12 @@ class TychoItemProcessorPipeline:
             if not isinstance(metadata["spatialCoverage"], list):
                 s_coverage = [metadata["spatialCoverage"]]
             for coverage in s_coverage:
-                c = {"@type": "AdministrativeArea"}
+                c = {"@type": "AdministrativeArea", "locationType": "other"}
                 if coverage.get("identifier") and coverage["identifier"].get("identifier"):
                     c["identifier"] = coverage["identifier"]["identifier"]
+                    # ISO 3166-1 alpha-2 code, e.g. https://www.iso.org/obp/ui/#iso:code:3166:US
+                    if "iso:code:3166:" in c["identifier"] and len(c["identifier"].rsplit(":", 1)[-1]) == 2:
+                        c["administrativeType"] = "country"
                 if coverage.get("name"):
                     c["name"] = coverage["name"]
                 s_cov.append(c)
@@ -231,8 +231,9 @@ class TychoItemProcessorPipeline:
         if mt_list:
             output["measurementTechnique"] = mt_list
 
-        if keywords := metadata.get("refinement"):
-            output["keywords"] = keywords
+        keywords = []
+        if refinement := metadata.get("refinement"):
+            keywords.append(refinement)
 
         if distributions := metadata.get("distributions"):
             d_list = []
@@ -248,6 +249,9 @@ class TychoItemProcessorPipeline:
                         d["encodingFormat"] = formats[0]
                     else:
                         d["encodingFormat"] = formats
+                # size is in whole megabytes; small files report 0
+                if (size := distribution.get("size")) and (distribution.get("unit") or {}).get("value") == "Megabyte":
+                    d["contentSize"] = f"{size} MB"
                 if d:
                     d_list.append(d)
 
@@ -280,9 +284,9 @@ class TychoItemProcessorPipeline:
                     a["familyName"] = last_name
 
                 aff_list = []
-                if affiliations := author.get("affiliation"):
-                    if not isinstance(author["affiliation"], list):
-                        affiliations = [author["affiliation"]]
+                if affiliations := author.get("affiliations"):
+                    if not isinstance(author["affiliations"], list):
+                        affiliations = [author["affiliations"]]
                     for affiliation in affiliations:
                         aff = {"@type": "Organization"}
                         if affiliation.get("name"):
@@ -296,11 +300,21 @@ class TychoItemProcessorPipeline:
                 if a:
                     a_list.append(a)
 
-        f_list = []
+        grants = []
         if acknowledges := metadata.get("acknowledges"):
             if not isinstance(metadata["acknowledges"], list):
                 acknowledges = [metadata["acknowledges"]]
+            # One MonetaryGrant per DATS Grant; awardees are not mapped to author
             for acknowledge in acknowledges:
+                grant = {"@type": "MonetaryGrant"}
+                if acknowledge.get("name"):
+                    grant["name"] = acknowledge["name"]
+                if acknowledge.get("identifier") and acknowledge["identifier"].get("identifier"):
+                    if acknowledge["identifier"].get("identifierSource") == "URL":
+                        grant["url"] = acknowledge["identifier"]["identifier"]
+                    else:
+                        grant["identifier"] = acknowledge["identifier"]["identifier"]
+                f_list = []
                 if funders := acknowledge.get("funders"):
                     if not isinstance(acknowledge["funders"], list):
                         funders = [acknowledge["funders"]]
@@ -314,35 +328,14 @@ class TychoItemProcessorPipeline:
                             f["alternateName"] = funder["abbreviation"]
                         if f:
                             f_list.append(f)
+                if f_list:
+                    grant["funder"] = f_list
+                if len(grant) > 1:
+                    grants.append(grant)
 
-            if f_list:
-                output["funding"] = {"@type": "MonetaryGrant", "funder": f_list}
+            if grants:
+                output["funding"] = grants
 
-                if authors := acknowledge.get("awardees"):
-                    if not isinstance(acknowledge["awardees"], list):
-                        authors = [acknowledge["awardees"]]
-                    for author in authors:
-                        a = {"@type": "Person"}
-                        if name := author.get("fullName"):
-                            a["name"] = name
-                        if first_name := author.get("firstName"):
-                            a["givenName"] = first_name
-                        if last_name := author.get("lastName"):
-                            a["familyName"] = last_name
-                        if affiliations := author.get("affiliations"):
-                            if not isinstance(author["affiliations"], list):
-                                affiliations = [author["affiliations"]]
-                            aff_list = []
-                            for affiliation in affiliations:
-                                aff = {"@type": "Organization"}
-                                if affiliation.get("identifier") and affiliation["identifier"].get("identifier"):
-                                    aff["url"] = affiliation["identifier"]["identifier"]
-                                if aff:
-                                    aff_list.append(aff)
-                            if aff_list:
-                                a["affiliation"] = aff_list
-                        if a:
-                            a_list.append(a)
         if a_list:
             output["author"] = a_list
 
@@ -372,7 +365,7 @@ class TychoItemProcessorPipeline:
             credit_text += title + "(version 2.0, April 1, 2018): Project Tycho data release, "
 
         credit_text += "DOI: " + metadata["identifier"]["identifier"]
-        output["creditText"] = credit_text
+        output["creditText"] = item.get("credit_text") or credit_text
 
         ia_list = []
         hc_list = []
@@ -382,6 +375,9 @@ class TychoItemProcessorPipeline:
             for a in about:
                 if a.get("name") and a.get("identifier"):
                     url = a["identifier"]["identifier"]
+                    # "NA" is the pathogen name for conditions without one
+                    if a["name"] != "NA" and a["name"] not in keywords:
+                        keywords.append(a["name"])
                     if "http://purl.bioontology.org/ontology/NCBITAXON" in url:
                         ia = {
                             "@type": "DefinedTerm",
@@ -427,12 +423,13 @@ class TychoItemProcessorPipeline:
                             output["variableMeasured"] = [vm]
 
                     # spatial coverage
-                    if "https://www.iso.org/obp/ui" in a["valueIRI"]:
+                    if "https://www.iso.org/obp/ui" in a["valueIRI"] and not any(
+                        place.get("identifier") == a["valueIRI"] for place in output.get("spatialCoverage", [])
+                    ):
                         sp = {
                             "@type": "AdministrativeArea",
                             "identifier": a["valueIRI"],
                             "name": a["value"],
-                            "country": item.get("country"),
                             "locationType": "other",
                         }
                         if output.get("spatialCoverage"):
@@ -452,15 +449,21 @@ class TychoItemProcessorPipeline:
                             "@type": "TemporalInterval",
                             "startDate": start_date.isoformat(),
                             "endDate": end_date.isoformat(),
-                            "duration": str(end_date - start_date),
                             "name": "count period",
-                            "temporalType": "other",
+                            "temporalType": "collection",
                         }
+                        # valueIRI ends with an ISO 8601 duration, e.g. .../1956-01-01T00:00:00/P5Y11M29D
+                        if (duration := a["valueIRI"].rsplit("/", 1)[-1]).startswith("P"):
+                            tc["duration"] = duration
                         if output.get("temporalCoverage"):
                             output["temporalCoverage"].append(tc)
                         else:
                             output["temporalCoverage"] = [tc]
 
+        if year_interval and not output.get("temporalCoverage"):
+            output["temporalCoverage"] = [year_interval]
+        if keywords:
+            output["keywords"] = keywords
         if ia_list:
             output["infectiousAgent"] = ia_list
         if hc_list:

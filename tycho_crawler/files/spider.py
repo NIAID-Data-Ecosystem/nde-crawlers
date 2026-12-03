@@ -50,6 +50,10 @@ class TychoSpider(scrapy.Spider):
         logger.info(f"Processing dataset: {response.url}")
         country = response.meta.get("country")
         zenodo_link = response.xpath('//a[contains(text(), "Download data and metadata from Zenodo")]/@href').get()
+        # Recommended citation: the second paragraph under the "Citation" heading
+        credit_text = response.xpath(
+            'normalize-space(//h4[normalize-space()="Citation"]/following-sibling::p[2])'
+        ).get()
 
         # Try new format: metadata embedded in <script id="download-dats-json">
         metadata_script = response.xpath('//script[@id="download-dats-json"]/text()').get()
@@ -78,5 +82,6 @@ class TychoSpider(scrapy.Spider):
         yield {
             "country": country,
             "zenodo_url": zenodo_link,
+            "credit_text": credit_text,
             "metadata": metadata,
         }
