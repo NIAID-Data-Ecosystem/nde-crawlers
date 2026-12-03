@@ -100,6 +100,19 @@ class BeiSpider(scrapy.Spider):
             elif current_key:
                 output[current_key] = (output[current_key] + " " + text) if current_key in output else text
 
+    def cell_blocks(self, cell):
+        """Cleaned text of a table cell, split at <br> and <p>."""
+        blocks, current = [], []
+        for node in cell.xpath(".//text() | .//br | .//p"):
+            if isinstance(node.root, str):
+                current.append(node.root)
+            elif current:
+                blocks.append("".join(current))
+                current = []
+        if current:
+            blocks.append("".join(current))
+        return self.clean_texts(blocks)
+
     def parse_dataset(self, response):
         table1_keys = response.xpath(
             '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
@@ -120,5 +133,39 @@ class BeiSpider(scrapy.Spider):
         output["_id"] = response.meta["id"]
         output["url"] = response.url
         self.populate_output(table1_keys, table1, output)
-        self.populate_output(table2_keys, table2, output)
+        table2_output = {}
+        self.populate_output(table2_keys, table2, table2_output)
+        # Some labels are in both tables with the same text, e.g. "Material Provided:".
+        for key, value in table2_output.items():
+            if key not in output:
+                output[key] = value
+            elif output[key] != value:
+                output[key] += " " + value
+
+        for key, element_id in (("title", "lblTitle"), ("category", "lblTemplateName")):
+            text = self.clean_texts(
+                [response.xpath(f'string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_{element_id}"])').get()]
+            )
+            if text:
+                output[key] = text[0]
+
+        tables = (
+            '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
+            ' | //*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblPSItemDetails"]'
+        )
+        for key, label in (("references", "References:"), ("publications", "Publications Citing this Reagent:")):
+            cells = response.xpath(
+                f'({tables})//tr[td/*[contains(@style, "float: right")][normalize-space()=$label]]/td[last()]',
+                label=label,
+            )
+            blocks = [block for cell in cells for block in self.cell_blocks(cell)]
+            if blocks:
+                output[key] = blocks
+
+        links = [
+            {"url": a.xpath("@href").get().strip(), "text": " ".join(self.clean_texts(a.xpath(".//text()").getall()))}
+            for a in response.xpath(f"({tables})//a[@href]")
+        ]
+        if links:
+            output["links"] = links
         yield output
