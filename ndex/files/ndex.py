@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 import os
 import re
@@ -123,15 +124,15 @@ def get_valid_network_ids():
     and collects network IDs from the 'networks' array in each response.
 
     Returns:
-        A list of network IDs.
+        A dict of network ID -> isPartOf object for its network set (None for a network listed directly).
     """
     base_url = "https://www.ndexbio.org/v2/networkset/"
-    valid_networks = []
+    valid_networks = {}
 
     for network_set_id in VALID_NETWORK_SETS:
         if network_set_id == "78db519f-eb1d-11eb-b666-0ac135e8bacf":
-            # Zhang (bioinformatics 2018) is just one network
-            valid_networks.append("78db519f-eb1d-11eb-b666-0ac135e8bacf")
+            # Swaney (Science 2021) is a network, not a network set
+            valid_networks[network_set_id] = None
             continue
         url = base_url + network_set_id
         logger.info(f"Fetching network set: {network_set_id} from {url}")
@@ -139,7 +140,15 @@ def get_valid_network_ids():
             response = requests.get(url, timeout=10)
             if response.status_code == 200:
                 data = response.json()
-                valid_networks.extend(data.get("networks", []))
+                network_set = {
+                    "@type": "CreativeWork",
+                    "identifier": network_set_id,
+                    "url": f"https://www.ndexbio.org/folders/{network_set_id}",
+                }
+                if set_name := data.get("name"):
+                    network_set["name"] = set_name
+                for network_id in data.get("networks", []):
+                    valid_networks[network_id] = network_set
                 logger.info(f"Fetched {len(data.get('networks', []))} networks from {url}")
             else:
                 logger.error(f"Failed to fetch {url}: HTTP {response.status_code}")
@@ -199,6 +208,7 @@ def process_reference(ref: str) -> tuple:
       - PMIDs (as a comma-separated string)
       - Extra URL found (if any)
       - A fallback description (if no identifiers/URLs were found)
+      - DOI found (if any)
     """
     pmid_set = set()
     extra_url = None
@@ -246,11 +256,12 @@ def process_reference(ref: str) -> tuple:
             pmid_set.add(pmid_from_pmcid)
 
     # Look for a DOI (allowing for URL-encoded characters and optional dx.).
+    found_doi = None
     doi_match = re.search(
         r"(?:https?://(?:dx\.)?(?:doi\.org)/)?(10\.\d{4,9}/[-._;()/:A-Z0-9%]+)", clean_ref, re.IGNORECASE
     )
     if doi_match:
-        found_doi = doi_match.group(1)
+        found_doi = doi_match.group(1).rstrip(".;")
         logger.info(f"Found DOI: {found_doi}")
         pmid_from_doi = convert_to_pmid(found_doi)
         if pmid_from_doi:
@@ -272,13 +283,19 @@ def process_reference(ref: str) -> tuple:
         if remaining_text:
             description = remaining_text
 
-    return ",".join(sorted(pmid_set)), extra_url, description
+    return ",".join(sorted(pmid_set)), extra_url, description, found_doi
 
 
 def process_networks(networks, valid_network_ids):
     for raw_network in networks.get("networks", []):
         network = {k.lower(): v for k, v in raw_network.items()}
         properties_dict = {prop["predicateString"].lower(): prop["value"] for prop in raw_network.get("properties", [])}
+        # list_of_* attribute values are served as JSON-encoded strings
+        list_properties = {
+            prop["predicateString"].lower()
+            for prop in raw_network.get("properties", [])
+            if str(prop.get("dataType", "")).startswith("list_of_")
+        }
 
         def get_value(*keys):
             for key in keys:
@@ -345,27 +362,50 @@ def process_networks(networks, valid_network_ids):
             if properties_visibility is False:
                 output["conditionsOfAccess"] = "Open"
 
-        distribution = {"@type": "DataDownload"}
+        cx_distribution = {
+            "@type": "DataDownload",
+            "contentUrl": f"https://www.ndexbio.org/v2/network/{external_id}",
+            "encodingFormat": "cx",
+        }
         if cx_file_size := get_value("cxFileSize"):
-            distribution["contentSize"] = cx_file_size
-        if cx_format := get_value("cxFormat"):
-            distribution["encodingFormat"] = cx_format
-        if distribution:
-            output["distribution"] = distribution
+            cx_distribution["contentSize"] = cx_file_size
+        cx2_distribution = {
+            "@type": "DataDownload",
+            "contentUrl": f"https://www.ndexbio.org/v3/networks/{external_id}",
+            "encodingFormat": "cx2",
+        }
+        if cx2_file_size := get_value("cx2FileSize"):
+            cx2_distribution["contentSize"] = cx2_file_size
+        output["distribution"] = [cx_distribution, cx2_distribution]
+
+        if network_set := valid_network_ids.get(external_id):
+            output["isPartOf"] = dict(network_set)
 
         author = {"@type": "Person"}
         if author_name := get_value("author", "rightsHolder", "owner", "bel:author", "Author"):
-            author["name"] = author_name
+            author["name"] = strip_html_tags(author_name)
         if author:
             output["author"] = author
 
         health_condition_list = []
         if disease := get_value("disease"):
+            # link text -> DOID number, from links like ...?obo_id=DOID%3A12347
+            doids = {
+                strip_html_tags(link_text).strip(): doid
+                for doid, link_text in re.findall(
+                    r"<a\s[^>]*href=[\"'][^\"']*DOID(?:%3A|:|_)(\d+)[^>]*>(.*?)</a>", disease, re.IGNORECASE
+                )
+            }
             disease_text = strip_html_tags(disease)
             for item in disease_text.split(","):
                 cleaned_name = item.strip()
                 if cleaned_name:
-                    health_condition_list.append({"@type": "DefinedTerm", "name": cleaned_name})
+                    health_condition = {"@type": "DefinedTerm", "name": cleaned_name}
+                    if doid := doids.get(cleaned_name):
+                        health_condition["identifier"] = doid
+                        health_condition["inDefinedTermSet"] = "DOID"
+                        health_condition["url"] = f"http://purl.obolibrary.org/obo/DOID_{doid}"
+                    health_condition_list.append(health_condition)
         if properties_disease := get_value("diseases_id"):
             for disease_item in properties_disease:
                 cleaned_name = strip_html_tags(disease_item).strip()
@@ -383,7 +423,7 @@ def process_networks(networks, valid_network_ids):
             output["species"] = species_list
 
         if reference := get_value("reference"):
-            pmids, extra_url, desc = process_reference(reference)
+            pmids, extra_url, desc, doi = process_reference(reference)
             if pmids:
                 output["pmids"] = pmids
             if extra_url:
@@ -392,6 +432,11 @@ def process_networks(networks, valid_network_ids):
                     "url": extra_url,
                     "description": f"{output['name']} is found accessible at {extra_url}",
                 }
+            elif doi and not pmids:
+                # the hub citations stage resolves citation.doi to a PMID
+                output["citation"] = {"@type": "ScholarlyArticle", "doi": doi}
+                if desc:
+                    output["citation"]["description"] = desc
             elif desc:
                 output["citation"] = {"@type": "CreativeWork", "description": desc}
 
@@ -402,7 +447,7 @@ def process_networks(networks, valid_network_ids):
             properties_is_related_to["name"] = figure_title
         if figure_link := get_value("figureLink"):
             properties_is_related_to["url"] = figure_link
-        if properties_is_related_to:
+        if len(properties_is_related_to) > 1:
             is_related_to_list.append(properties_is_related_to)
         if uri := get_value("uri"):
             is_related_to_list.append({"@type": "CreativeWork", "url": uri})
@@ -431,6 +476,13 @@ def process_networks(networks, valid_network_ids):
 
         for field in fields:
             if value := get_value(field):
+                if isinstance(value, str) and field.lower() in list_properties:
+                    try:
+                        decoded = json.loads(value)
+                    except ValueError:
+                        decoded = None
+                    if isinstance(decoded, list):
+                        value = [str(item) for item in decoded]
                 values = value if isinstance(value, list) else [value]
                 for raw in values:
                     for kw in split_and_clean(raw):
@@ -479,7 +531,7 @@ def process_networks(networks, valid_network_ids):
                 is_based_on_dict["url"] = ftp_url
             else:
                 is_based_on_dict["name"] = was_derived_from
-        if is_based_on_dict:
+        if len(is_based_on_dict) > 1:
             output["isBasedOn"] = is_based_on_dict
 
         if properties_treatment := get_value("Treatment"):
@@ -542,7 +594,7 @@ def parse():
     total_networks = networks.get("numFound", 0)
     logger.info(f"Found {total_networks} networks")
 
-    valid_network_ids = set(get_valid_network_ids())
+    valid_network_ids = get_valid_network_ids()
     logger.info(f"Found {len(valid_network_ids)} valid network IDs")
 
     while networks.get("networks"):
