@@ -15,3 +15,6 @@ Conclusion:,description
 Comments:,description
 Funding:,funding.description
 Quality control:,description
+Updated (listing timestamp),"dateModified,distribution.dateModified"
+Download FCS Files (link),distribution.contentUrl
+Project:,isPartOf.name

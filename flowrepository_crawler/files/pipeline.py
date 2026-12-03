@@ -32,8 +32,11 @@ class FlowRepositoryItemProcessorPipeline:
         return authors
 
     def process_item(self, item: dict, spider):
-        # pop url first as it is the only key that doesnt contain a list
+        # pop the keys that do not contain a list first
         url = item.pop("url")
+        updated_at = item.pop("updated_at", None)
+        download_url = item.pop("download_url", None)
+        project = item.pop("project", None)
         # convert keys that are not organizations or manuscripts
         for key, value in item.items():
             if key != "Organizations:" and key != "Manuscripts:":
@@ -130,42 +133,35 @@ class FlowRepositoryItemProcessorPipeline:
                 logger.info("There is only end date. URL: %s", output["url"])
 
         if date_pub := item.pop("Dataset uploaded:", None):
-            date_iso = ""
-            # This is to cover weird exception cases like http://flowrepository.org/id/FR-FCM-Z645.
-            # Long year length
-            if len(date_pub.split()[1]) == 4:
-                date_iso = datetime.datetime.strptime(date_pub, "%b %Y").date().isoformat()
-                output["datePublished"] = date_iso
-            # Short Year length
-            elif len(date_pub.split()[1]) == 2:
-                date_iso = datetime.datetime.strptime(date_pub, "%b %y").date().isoformat()
+            # Recent uploads show as "Mon DD" or a time ("11:45AM"), which carry no year
+            if re.fullmatch(r"[A-Za-z]{3} \d{4}", date_pub):
+                output["datePublished"] = datetime.datetime.strptime(date_pub, "%b %Y").date().isoformat()
             else:
                 logger.warning("Date Uploaded has not been parsed. URL: %s", output["url"])
-            if date_iso:
-                output["datePublished"] = date_iso
 
-        if date_mod := item.pop("Last updated:", None):
-            date_iso = ""
-            # This is to cover weird exception cases. Does not cover this execption case http://flowrepository.org/id/FR-FCM-Z3L9 "11:45AM"
-            # Long year length
-            if len(date_mod.split()[1]) == 4:
-                date_iso = datetime.datetime.strptime(date_mod, "%b %Y").date().isoformat()
-                output["dateModified"] = date_iso
-            # Short Year length
-            elif len(date_pub.split()[1]) == 2:
-                date_iso = datetime.datetime.strptime(date_pub, "%b %y").date().isoformat()
+        date_mod = item.pop("Last updated:", None)
+        if updated_at:
+            output["dateModified"] = (
+                datetime.datetime.fromtimestamp(int(updated_at), datetime.timezone.utc).date().isoformat()
+            )
+        elif date_mod:
+            # Recent updates show as "Mon DD" or a time ("11:45AM"), which carry no year
+            if re.fullmatch(r"[A-Za-z]{3} \d{4}", date_mod):
+                output["dateModified"] = datetime.datetime.strptime(date_mod, "%b %Y").date().isoformat()
             else:
-                logger.warning("Date Uploaded has not been parsed. URL: %s", output["url"])
-            if date_iso:
-                output["dateModified"] = date_iso
+                logger.warning("Last updated has not been parsed. URL: %s", output["url"])
 
+        if download_url:
             output["distribution"] = {
                 "@type": "DataDownload",
                 "name": "FCS files",
-                "contentUrl": "http://flowrepository.org/experiments/510/download_ziped_files",
+                "contentUrl": download_url,
             }
             if output.get("dateModified"):
                 output["distribution"]["dateModified"] = output["dateModified"]
+
+        if project:
+            output["isPartOf"] = {"@type": "CreativeWork", "name": project}
 
         if keywords := item.pop("Keywords:", None):
             keywords = keywords.strip("[]").split("] [")
@@ -194,22 +190,33 @@ class FlowRepositoryItemProcessorPipeline:
 
         # format the description
         description = ""
-        # Do not include these in the description
-        none_list = ["none", "n/a", "see linked paper", "not disclosed"]
+        # Do not include these in the description or funding; compared without a trailing "."
+        none_list = [
+            "none",
+            "n/a",
+            "na",
+            "n.a",
+            "-",
+            "non",
+            "not disclosed",
+            "see linked paper",
+            "see manuscript",
+            "see linked manuscript",
+        ]
         if purpose := item.pop("Purpose:", None):
-            if purpose.casefold() not in none_list:
+            if purpose.rstrip(".").casefold() not in none_list:
                 description = description + purpose
 
         if conclusion := item.pop("Conclusion:", None):
-            if conclusion.casefold() not in none_list:
+            if conclusion.rstrip(".").casefold() not in none_list:
                 description = description + "\nConclusion: \n" + conclusion
 
         if notes := item.pop("Comments:", None):
-            if notes.casefold() not in none_list:
+            if notes.rstrip(".").casefold() not in none_list:
                 description = description + "\n Notes: \n" + notes
 
         if qc := item.pop("Quality control:", None):
-            if qc.casefold() not in none_list:
+            if qc.rstrip(".").casefold() not in none_list:
                 description = description + " " + qc
 
         if description:
@@ -217,7 +224,7 @@ class FlowRepositoryItemProcessorPipeline:
 
         # TODO Funding is under one string and there's no clear delimiter. We will keep it as if its only one funder for now.
         if funding := item.pop("Funding:", None):
-            if funding.casefold() not in none_list:
+            if funding.rstrip(".").casefold() not in none_list:
                 output["funding"] = {"@type": "MonetaryGrant", "description": funding}
 
         # pop unneeded values
