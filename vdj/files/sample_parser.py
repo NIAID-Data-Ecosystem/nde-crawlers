@@ -10,9 +10,16 @@ import re
 _SEROLOGY_SUFFIX = re.compile(r"\s+[+\-]\s*$")
 from decimal import Decimal, InvalidOperation
 
+from dataset_parser import AIRR_VARIABLES
 from parser_utils import _add_unique_dict, _add_unique_value, _ensure_list, _iter_string_values, _sanitize_identifier
 
 logger = logging.getLogger("nde-logger")
+
+BIOSAMPLE = re.compile(r"SAM[NED][A-Z]?\d+")
+# An SRA/ENA/DDBJ run, as in "SRR10600326" or "SRR10600326.sra_1".
+SEQUENCING_RUN = re.compile(r"[SED]RR\d+")
+# Study-level fields every Sample of the study shares.
+STUDY_FIELDS = ("author", "datePublished", "dateModified", "keywords")
 
 GENERIC_VERSION_RE = re.compile(
     r"^(?:v(?:ersion)?\s*)?\d+(?:[._-]\d+)*$",
@@ -31,9 +38,11 @@ def _build_sample_record(
     dataset_name,
     repertoire_id=None,
     subjects=None,
+    repertoire=None,
 ):
     if not samples:
         return None
+    repertoire = repertoire or {}
 
     dataset_identifier = dataset_identifier or _sanitize_identifier(dataset_record.get("_id"), fallback="dataset")
     dataset_record_id = dataset_record.get("_id") or _sanitize_identifier(dataset_identifier, fallback="dataset")
@@ -72,8 +81,16 @@ def _build_sample_record(
         sample_record["conditionsOfAccess"] = dataset_record["conditionsOfAccess"]
     if dataset_record.get("isAccessibleForFree") is not None:
         sample_record["isAccessibleForFree"] = dataset_record["isAccessibleForFree"]
-    if dataset_record.get("variableMeasured"):
-        sample_record["variableMeasured"] = copy.deepcopy(dataset_record["variableMeasured"])
+    # The Dataset's variableMeasured also lists every other subject's race,
+    # ethnicity and disease stage; this Sample adds its own subject's below.
+    sample_record["variableMeasured"] = copy.deepcopy(AIRR_VARIABLES)
+    for field in STUDY_FIELDS:
+        if dataset_record.get(field):
+            sample_record[field] = copy.deepcopy(dataset_record[field])
+    if isinstance(name := repertoire.get("repertoire_name"), str) and name.strip():
+        sample_record["name"] = f"{dataset_name or dataset_identifier} ({name.strip()})"
+    if isinstance(description := repertoire.get("repertoire_description"), str) and description.strip():
+        sample_record["description"] = description.strip()
     if dataset_record.get("license"):
         sample_record["license"] = dataset_record["license"]
     if dataset_record.get("usageInfo"):
@@ -445,6 +462,12 @@ def _build_sample_record(
         if value:
             _add_unique_value(alternate_identifiers, alternate_ids_seen, value)
 
+    same_as = []
+
+    def add_same_as(url):
+        if url not in same_as:
+            same_as.append(url)
+
     numeric_pattern = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
 
     def _normalize_unit(value):
@@ -615,6 +638,11 @@ def _build_sample_record(
             elif isinstance(species_block, str):
                 add_species(name=species_block.strip())
 
+        # HLA typing: VDJServer's own subject.mhc list ("HLA-A*30:02"), or AIRR's genotype set.
+        for allele in _ensure_list(subject.get("mhc")):
+            if isinstance(allele, str):
+                add_associated_genotype(allele)
+
         genotype = subject.get("genotype") or {}
         mhc_set = genotype.get("mhc_genotype_set")
         if isinstance(mhc_set, dict):
@@ -622,6 +650,9 @@ def _build_sample_record(
             for entry in _ensure_list(mhc_set.get("mhc_genotype_list")):
                 if isinstance(entry, dict):
                     add_associated_genotype(entry.get("mhc_genotype_id"))
+                    for allele in _ensure_list(entry.get("mhc_alleles")):
+                        if isinstance(allele, dict) and isinstance(allele.get("allele_designation"), str):
+                            add_associated_genotype(allele["allele_designation"])
             for entry in _ensure_list(mhc_set.get("mhc_genotype_class_list")):
                 if isinstance(entry, dict):
                     add_associated_genotype(entry.get("mhc_genotype_id"))
@@ -712,8 +743,12 @@ def _build_sample_record(
             add_sample_process(f"Single cell: {sample['single_cell']}")
 
         for linkage in _ensure_list(sample.get("physical_linkage")):
-            if isinstance(linkage, str):
+            # "none" says the chains are not physically linked; it is not a process.
+            if isinstance(linkage, str) and linkage.strip().casefold() != "none":
                 add_sample_process(linkage.strip())
+
+        if isinstance(sample_id := sample.get("sample_id"), str) and (biosample := BIOSAMPLE.fullmatch(sample_id)):
+            add_same_as(f"https://www.ncbi.nlm.nih.gov/biosample/{biosample.group(0)}")
 
         for state in _ensure_list(sample.get("cell_quality")):
             if isinstance(state, str):
@@ -776,15 +811,20 @@ def _build_sample_record(
             if not isinstance(file_entry, dict):
                 continue
             main_entry = {}
-            content_url = file_entry.get("filename") or file_entry.get("file_url") or file_entry.get("content_url")
+            # AIRR gives a file name, not a link; a URL, if a repository gives one, is kept as one.
+            content_url = file_entry.get("file_url") or file_entry.get("content_url")
             if content_url:
                 main_entry["contentUrl"] = content_url
+            if file_entry.get("filename"):
+                main_entry["name"] = file_entry["filename"]
             if file_entry.get("file_type"):
                 main_entry["encodingFormat"] = file_entry["file_type"]
             if file_entry.get("sequencing_data_id"):
                 data_id = str(file_entry["sequencing_data_id"])
                 main_entry["identifier"] = data_id
                 add_alt_identifier(data_id)
+                if run := SEQUENCING_RUN.match(data_id):
+                    add_same_as(f"https://www.ncbi.nlm.nih.gov/sra/{run.group(0)}")
             desc_parts = []
             if file_entry.get("read_direction"):
                 desc_parts.append(f"direction: {file_entry['read_direction']}")
@@ -800,7 +840,7 @@ def _build_sample_record(
 
             paired_filename = file_entry.get("paired_filename")
             if paired_filename:
-                paired_entry = {"contentUrl": paired_filename}
+                paired_entry = {"name": paired_filename}
                 if file_entry.get("file_type"):
                     paired_entry["encodingFormat"] = file_entry["file_type"]
                 if file_entry.get("sequencing_data_id"):
@@ -974,6 +1014,8 @@ def _build_sample_record(
         sample_record["dateProcessed"] = dates_processed
     if alternate_identifiers:
         sample_record["alternateIdentifier"] = alternate_identifiers
+    if same_as:
+        sample_record["sameAs"] = same_as[0] if len(same_as) == 1 else same_as
     if sample_quantities:
         sample_record["sampleQuantity"] = _normalize_quantitative_values(sample_quantities)
     if extra_variables:
@@ -1023,7 +1065,7 @@ def build_sample_records(sid, metadata, dataset_record):
             rep_subjects = [s for s in _ensure_list(rep.get("subject")) if isinstance(s, dict)]
             if not rep_subjects:
                 rep_subjects = all_subjects
-            sample_groups.append((rep_samples, rep.get("repertoire_id"), rep_subjects))
+            sample_groups.append((rep_samples, rep.get("repertoire_id"), rep_subjects, rep))
     else:
         samples = metadata.get("samples")
         if samples is None:
@@ -1032,10 +1074,10 @@ def build_sample_records(sid, metadata, dataset_record):
             samples = [samples]
         samples = [s for s in samples if isinstance(s, dict)]
         if samples:
-            sample_groups.append((samples, None, all_subjects))
+            sample_groups.append((samples, None, all_subjects, None))
 
     records = []
-    for samples, repertoire_id, subjects in sample_groups:
+    for samples, repertoire_id, subjects, repertoire in sample_groups:
         record = _build_sample_record(
             samples,
             dataset_record,
@@ -1044,6 +1086,7 @@ def build_sample_records(sid, metadata, dataset_record):
             dataset_name,
             repertoire_id=repertoire_id,
             subjects=subjects,
+            repertoire=repertoire,
         )
         if record:
             records.append(record)

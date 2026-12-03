@@ -3,7 +3,7 @@ import json
 import logging
 
 import requests
-from dataset_parser import build_dataset_record, build_dataset_sample_objects
+from dataset_parser import add_library_methods, build_dataset_record, build_dataset_sample_objects
 from parser_utils import _ensure_list
 from sample_parser import build_sample_records
 
@@ -276,6 +276,7 @@ def parse():
 
         dataset_record = build_dataset_record(sid, md, core, samples, subjects)
         sample_records = build_sample_records(sid, md, dataset_record)
+        add_library_methods(dataset_record, samples)
 
         sample_objects = build_dataset_sample_objects(sample_records)
         if sample_objects:
