@@ -14,8 +14,55 @@ BIOPROJECT_XML_URL = "https://ftp.ncbi.nlm.nih.gov/bioproject/bioproject.xml"
 BIOPROJECT_XML_PATH = "bioproject.xml"
 BIOPROJECT_SUMMARY_URL = "https://ftp.ncbi.nlm.nih.gov/bioproject/summary.txt"
 
+CATALOG = {"@type": "DataCatalog", "name": "NCBI BioProject", "url": "https://www.ncbi.nlm.nih.gov/bioproject/"}
+PROJECT_URL = "https://www.ncbi.nlm.nih.gov/bioproject/{}"
+DBGAP_CATALOG = {
+    "@type": "DataCatalog",
+    "name": "NCBI Database of Genotypes and Phenotypes (NCBI dbGaP)",
+    "url": "https://www.ncbi.nlm.nih.gov/gap/",
+}
+DBGAP_URL = "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={}"
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+# What submitters, mostly through DDBJ, put in a grant field they had nothing for.
+PLACEHOLDERS = {"missing", "none", "n/a", "na", "not applicable", "not available", "not provided", "unknown", "-"}
+# The yes/no relevance flags, as keywords.
+RELEVANCE_KEYWORDS = {
+    "Agricultural": "agricultural",
+    "Medical": "medical",
+    "Industrial": "industrial",
+    "Environmental": "environmental",
+    "Evolution": "evolution",
+    "ModelOrganism": "model organism",
+}
+# An umbrella project lists its members, which also point back to it with isPartOf.
+# Organism overview projects list every project of their organism (~100k for human),
+# so only umbrella (TopAdmin) links are used, and the list is capped.
+MAX_PARTS = 1000
+
 # Global variable to cache summary data
 _summary_data_cache = None
+
+
+def _text(value):
+    """`value` stripped, or None when it is empty or a placeholder such as "missing"."""
+    value = (value or "").strip()
+    return value if value and value.casefold() not in PLACEHOLDERS else None
+
+
+def _date(value):
+    """The YYYY-MM-DD date that starts an XML date or dateTime, or None."""
+    value = (value or "").strip()[:10]
+    return value if DATE.fullmatch(value) else None
+
+
+def _project_reference(accession):
+    """Another BioProject, in the shape SRA and GEO records use to point at BioProjects."""
+    return {
+        "@type": "CreativeWork",
+        "identifier": accession,
+        "url": PROJECT_URL.format(accession),
+        "includedInDataCatalog": dict(CATALOG),
+    }
 
 
 def load_summary_data() -> Dict[str, Dict[str, str]]:
@@ -207,6 +254,301 @@ def debug_xml_structure():
         print(f"Error debugging XML: {e}")
 
 
+def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) -> Optional[Dict[str, Any]]:
+    """Map one bulk-dump <Package> to an NDE Dataset, or None when it holds no project.
+
+    A package's outer <Project> holds the project itself (an inner <Project>),
+    its <Submission> (dates, submitting organization, access) and its <ProjectLinks>.
+    """
+    project = package.find("Project")
+    project_elem = project.find("Project") if project is not None else None
+    if project_elem is None:
+        return None
+    submission = project.find("Submission")
+
+    output = {
+        "@type": "Dataset",
+        "includedInDataCatalog": {**CATALOG, "versionDate": datetime.date.today().isoformat()},
+    }
+
+    # Extract accession and build identifiers
+    archive_id = project_elem.find(".//ProjectID/ArchiveID")
+    accession = archive_id.get("accession") if archive_id is not None else None
+
+    if accession:
+        output["identifier"] = accession
+        output["_id"] = f"{accession}"
+        output["url"] = PROJECT_URL.format(accession)
+        output["includedInDataCatalog"]["archivedAt"] = output["url"]
+
+    # Extract title and name. Many projects repeat their title as their name (#335).
+    title = (project_elem.findtext(".//ProjectDescr/Title") or "").strip()
+    name = (project_elem.findtext(".//ProjectDescr/Name") or "").strip()
+    if title and name and " ".join(title.split()).casefold() != " ".join(name.split()).casefold():
+        output["name"] = f"{title}. {name}"
+    elif title or name:
+        output["name"] = title or name
+
+    # Extract description
+    if desc := project_elem.findtext(".//ProjectDescr/Description"):
+        # Clean up HTML tags and formatting
+        cleaned_desc = desc.strip()
+        # Remove HTML tags
+        cleaned_desc = re.sub(r"<[^>]+>", "", cleaned_desc)
+        # Replace multiple whitespace with single space
+        cleaned_desc = re.sub(r"\s+", " ", cleaned_desc)
+        # Remove carriage returns and line feeds
+        cleaned_desc = cleaned_desc.replace("\r", "").replace("\n", " ")
+        # Final cleanup of extra spaces
+        cleaned_desc = cleaned_desc.strip()
+
+        if cleaned_desc:
+            output["description"] = cleaned_desc
+
+    # Dates: registration, release and last update. A project is published at the
+    # later of its registration and release dates: a held project is released after
+    # it is registered, and the oldest genome projects were registered in 2003 for
+    # data released years before. NCBI's summary.txt dates projects the same way.
+    submitted = _date(submission.get("submitted")) if submission is not None else None
+    if submitted:
+        output["dateCreated"] = submitted
+    released = _date(project_elem.findtext(".//ProjectDescr/ProjectReleaseDate"))
+    if published := max(filter(None, (submitted, released)), default=None):
+        output["datePublished"] = published
+    if submission is not None and (last_update := _date(submission.get("last_update"))):
+        output["dateModified"] = last_update
+
+    # Extract data types (variableMeasured)
+    # Priority: ProjectDataTypeSet.DataType > IntendedDataTypeSet.DataType > Objectives.Data.@data_type
+    data_types = [dt.text.strip() for dt in project_elem.findall(".//ProjectDataTypeSet/DataType") if dt.text]
+
+    # Fallback to IntendedDataTypeSet.DataType
+    if not data_types:
+        data_types = [dt.text.strip() for dt in project_elem.findall(".//IntendedDataTypeSet/DataType") if dt.text]
+
+    # Final fallback to Objectives.Data.@data_type
+    if not data_types:
+        data_types = [
+            dt.get("data_type").lstrip("e").strip()
+            for dt in project_elem.findall(".//Objectives/Data")
+            if dt.get("data_type")
+        ]
+
+    if data_types := list(dict.fromkeys(dt for dt in data_types if dt)):
+        variable_measured = [{"@type": "DefinedTerm", "name": dt} for dt in data_types]
+        output["variableMeasured"] = variable_measured if len(variable_measured) > 1 else variable_measured[0]
+
+    # Extract measurement technique
+    method = project_elem.find(".//ProjectTypeSubmission/Method")
+    if method is not None:
+        if method_type := method.get("method_type"):
+            output["measurementTechnique"] = {"@type": "DefinedTerm", "name": method_type.lstrip("e")}
+
+    # Extract species/organism information. Umbrella and organism overview
+    # projects name their organism directly under the project type.
+    organism = project_elem.find(".//ProjectTypeSubmission/Target/Organism")
+    if organism is None:
+        organism = project_elem.find("ProjectType/*/Organism")
+    if organism is not None:
+        species = {"@type": "DefinedTerm"}
+        # species="-1" marks an organism without a species-level taxon.
+        if taxid := next(
+            (t.strip() for t in (organism.get("taxID"), organism.get("species")) if t and t.strip().isdigit()), None
+        ):
+            species["identifier"] = f"NCBITaxon:{taxid}"
+        if org_name := (organism.findtext("OrganismName") or "").strip():
+            species["name"] = org_name
+        if len(species) > 1:
+            output["species"] = species
+
+    # Extract funding information - handle multiple grants
+    grants = project_elem.findall(".//ProjectDescr/Grant")
+    funding_list = []
+    for grant in grants:
+        funding = {"@type": "MonetaryGrant"}
+        if grant_id := _text(grant.get("GrantId")):
+            funding["identifier"] = grant_id
+        if gtitle := _text(grant.findtext("Title")):
+            funding["name"] = gtitle
+
+        agency = grant.find("Agency")
+        if agency is not None:
+            funder = {"@type": "Organization"}
+            abbr = _text(agency.get("abbr"))
+            if agency_name := _text(agency.text) or abbr:
+                funder["name"] = agency_name
+            if abbr and abbr != agency_name:
+                funder["alternateName"] = abbr
+            if len(funder) > 1:
+                funding["funder"] = funder
+
+        if len(funding) > 1:
+            funding_list.append(funding)
+
+    if funding_list:
+        # If only one grant, store as single object; if multiple, store as array
+        output["funding"] = funding_list[0] if len(funding_list) == 1 else funding_list
+
+    # Extract authors
+    author_list = []
+
+    # Add PI from grants
+    for grant in grants:
+        pi = grant.find("PI")
+        if pi is not None:
+            pi_author = {"@type": "Person"}
+            if given := pi.findtext("Given"):
+                pi_author["givenName"] = given
+            if last := pi.findtext("Last"):
+                pi_author["familyName"] = last
+            if affil := pi.get("affil"):
+                pi_author["affiliation"] = {"@type": "Organization", "name": affil}
+            if len(pi_author) > 1:  # More than just @type
+                author_list.append(pi_author)
+
+    # Also check Provider field for PI information
+    target = project_elem.find(".//ProjectTypeSubmission/Target")
+    if target is not None:
+        provider = target.findtext("Provider")
+        if provider and provider.startswith("PI:"):
+            pi_author = {"@type": "Person", "name": provider.replace("PI:", "").strip()}
+            author_list.append(pi_author)
+
+    # Add the submitting organizations: the owner, and any participants.
+    org_names = set()
+    for org in submission.findall("Description/Organization") if submission is not None else []:
+        name_elem = org.find("Name")
+        org_name = (_text(name_elem.text) or _text(name_elem.get("abbr"))) if name_elem is not None else None
+        if not org_name or org_name.casefold() in org_names:
+            continue
+        org_names.add(org_name.casefold())
+        org_author = {"@type": "Organization", "name": org_name}
+        if role := org.get("role"):
+            org_author["role"] = role
+        if org_url := _text(org.get("url")):
+            org_author["url"] = org_url
+        author_list.append(org_author)
+
+    if author_list:
+        output["author"] = author_list
+
+    # Extract publications. DbType is a child element. The hub's citations stage
+    # builds the citation of each PubMed id; a DOI or a publication without a
+    # PubMed id becomes a citation of its own, which the hub swaps for the PubMed
+    # citation when the DOI resolves to one.
+    pmids, pmcs, citations = [], [], []
+    for pub in project_elem.findall(".//ProjectDescr/Publication"):
+        pub_id = (pub.get("id") or "").strip()
+        db = (pub.findtext("DbType") or "").strip()
+        if db == "ePubmed" and pub_id.isdigit():
+            pmids.append(pub_id)
+            continue
+        if db in ("ePMC", "ePubMedCentral") and pub_id:
+            pmcs.append(pub_id if pub_id.upper().startswith("PMC") else f"PMC{pub_id}")
+            continue
+        citation = {"@type": "ScholarlyArticle"}
+        if db == "eDOI" and (doi := re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", pub_id, flags=re.IGNORECASE)):
+            citation["doi"] = doi
+            citation["url"] = f"https://doi.org/{doi}"
+        structured = pub.find("StructuredCitation")
+        if structured is not None:
+            if pub_title := (structured.findtext("Title") or "").strip():
+                citation["name"] = pub_title
+            if journal := (structured.findtext("Journal/JournalTitle") or "").strip():
+                citation["journalName"] = journal
+            authors = []
+            for author in structured.findall("AuthorSet/Author/Name"):
+                person = {"@type": "Person"}
+                if first := (author.findtext("First") or "").strip():
+                    person["givenName"] = first
+                if last := (author.findtext("Last") or "").strip():
+                    person["familyName"] = last
+                if len(person) > 1:
+                    person["name"] = " ".join(filter(None, (first, last)))
+                    authors.append(person)
+            if authors:
+                citation["author"] = authors
+        if pub_date := _date(pub.get("date")):
+            citation["datePublished"] = pub_date
+        # A publication known only by its date says nothing about the paper.
+        if any(key in citation for key in ("doi", "name")):
+            citations.append(citation)
+
+    if pmids:
+        output["pmids"] = ",".join(dict.fromkeys(pmids))
+    if pmcs:
+        output["pmcs"] = ",".join(dict.fromkeys(pmcs))
+    if citations:
+        output["citation"] = citations
+
+    # Umbrella projects. In a link, ProjectIDRef is the member project and
+    # Hierarchical/MemberID the umbrella it belongs to.
+    members, umbrellas = [], []
+    for link in project.findall("ProjectLinks/Link"):
+        hierarchical = link.find("Hierarchical")
+        if hierarchical is None or hierarchical.get("type") != "TopAdmin":
+            continue
+        ref, member_id = link.find("ProjectIDRef"), hierarchical.find("MemberID")
+        member = ref.get("accession") if ref is not None else None
+        umbrella = member_id.get("accession") if member_id is not None else None
+        if not member or not umbrella or member == umbrella:
+            continue
+        if member == accession:
+            umbrellas.append(umbrella)
+        elif umbrella == accession:
+            members.append(member)
+
+    if umbrellas:
+        output["isPartOf"] = [_project_reference(acc) for acc in dict.fromkeys(umbrellas)]
+    if members := list(dict.fromkeys(members)):
+        if len(members) > MAX_PARTS:
+            logger.info("%s lists %d member projects, keeping the first %d", accession, len(members), MAX_PARTS)
+        output["hasPart"] = [_project_reference(acc) for acc in members[:MAX_PARTS]]
+
+    # Extract access conditions. Projects whose data are in dbGaP are controlled access.
+    dbgap_studies = []
+    for xref in project_elem.findall(".//ProjectDescr/ExternalLink/dbXREF"):
+        if (xref.get("db") or "").casefold() == "dbgap" and (study := _text(xref.findtext("ID"))):
+            dbgap_studies.append(study)
+    if dbgap_studies := list(dict.fromkeys(dbgap_studies)):
+        output["conditionsOfAccess"] = "Restricted"
+        output["isRelatedTo"] = [
+            {
+                "@type": "CreativeWork",
+                "identifier": study,
+                "url": DBGAP_URL.format(study),
+                "includedInDataCatalog": dict(DBGAP_CATALOG),
+            }
+            for study in dbgap_studies
+        ]
+    elif submission is not None and (submission.findtext("Description/Access") or "").strip().casefold() == "public":
+        output["conditionsOfAccess"] = "Open"
+
+    # Extract keywords from relevance and properties
+    keywords = []
+
+    # Relevance flags ("Medical": "yes" or "Yes")
+    for flag in project_elem.findall(".//ProjectDescr/Relevance/*"):
+        if flag.tag in RELEVANCE_KEYWORDS and (flag.text or "").strip().casefold() == "yes":
+            keywords.append(RELEVANCE_KEYWORDS[flag.tag])
+
+    # Sample scope as keyword
+    target_elem = project_elem.find(".//ProjectTypeSubmission/Target")
+    if target_elem is not None:
+        sample_scope = target_elem.get("sample_scope")
+        if sample_scope and sample_scope.strip():
+            keywords.append(sample_scope.lstrip("e").strip().lower())
+
+    if keywords:
+        output["keywords"] = list(dict.fromkeys(keywords))
+
+    # Enrich with summary data for any missing fields
+    if accession and summary_data:
+        enrich_with_summary_data(output, accession, summary_data)
+
+    return output
+
+
 def parse() -> Generator[Dict[str, Any], None, None]:
     """Parse BioProject XML and yield structured records."""
     # Download the XML file
@@ -224,287 +566,15 @@ def parse() -> Generator[Dict[str, Any], None, None]:
         if elem.tag != "Package":
             continue
 
-        # Find the nested Project element within the Package
-        project_elem = elem.find(".//Project/Project")
-        if project_elem is None:
+        output = parse_package(elem, summary_data)
+        elem.clear()
+        root.clear()
+        if output is None:
             continue
 
         count += 1
         if count % 50 == 0:
             logger.info("Parsed %s records", count)
-
-        output = {
-            "@type": "Dataset",
-            "includedInDataCatalog": {
-                "@type": "DataCatalog",
-                "name": "NCBI BioProject",
-                "url": "https://www.ncbi.nlm.nih.gov/bioproject/",
-                "versionDate": datetime.date.today().isoformat(),
-            },
-        }
-
-        # Extract accession and build identifiers
-        archive_id = project_elem.find(".//ProjectID/ArchiveID")
-        accession = archive_id.get("accession") if archive_id is not None else None
-
-        if accession:
-            output["identifier"] = accession
-            output["_id"] = f"{accession}"
-            output["url"] = f"https://www.ncbi.nlm.nih.gov/bioproject/{accession}"
-            output["includedInDataCatalog"]["archivedAt"] = output["url"]
-
-        # Extract title and name
-        title = project_elem.findtext(".//ProjectDescr/Title")
-        name = project_elem.findtext(".//ProjectDescr/Name")
-        if title and name:
-            output["name"] = f"{title}. {name}"
-        else:
-            output["name"] = title or name
-
-        # Extract description
-        if desc := project_elem.findtext(".//ProjectDescr/Description"):
-            # Clean up HTML tags and formatting
-            cleaned_desc = desc.strip()
-            # Remove HTML tags
-            cleaned_desc = re.sub(r"<[^>]+>", "", cleaned_desc)
-            # Replace multiple whitespace with single space
-            cleaned_desc = re.sub(r"\s+", " ", cleaned_desc)
-            # Remove carriage returns and line feeds
-            cleaned_desc = cleaned_desc.replace("\r", "").replace("\n", " ")
-            # Final cleanup of extra spaces
-            cleaned_desc = cleaned_desc.strip()
-
-            if cleaned_desc:
-                output["description"] = cleaned_desc
-
-        # Extract dates
-        submission_elem = project_elem.find(".//Submission")
-        if submission_elem is not None:
-            if submitted_date := submission_elem.get("submitted"):
-                output["datePublished"] = submitted_date
-            if last_update_date := submission_elem.get("last_update"):
-                output["dateModified"] = last_update_date
-
-        # Extract data types (variableMeasured)
-        # Priority: ProjectDataTypeSet.DataType > IntendedDataTypeSet.DataType > Objectives.Data.@data_type
-        data_types = []
-
-        # First try ProjectDataTypeSet.DataType
-        data_types = [dt.text.strip() for dt in project_elem.findall(".//ProjectDataTypeSet/DataType") if dt.text]
-
-        # Fallback to IntendedDataTypeSet.DataType
-        if not data_types:
-            data_types = [dt.text.strip() for dt in project_elem.findall(".//IntendedDataTypeSet/DataType") if dt.text]
-
-        # Final fallback to Objectives.Data.@data_type
-        if not data_types:
-            data_types = [
-                dt.get("data_type").lstrip("e").strip()
-                for dt in project_elem.findall(".//Objectives/Data")
-                if dt.get("data_type")
-            ]
-
-        if data_types:
-            # Convert to objects with name property
-            variable_measured = [{"name": dt} for dt in data_types]
-            output["variableMeasured"] = variable_measured if len(variable_measured) > 1 else variable_measured[0]
-
-        # Extract measurement technique
-        method = project_elem.find(".//ProjectTypeSubmission/Method")
-        if method is not None:
-            if method_type := method.get("method_type"):
-                output["measurementTechnique"] = {"@type": "DefinedTerm", "name": method_type.lstrip("e")}
-
-        # Extract species/organism information
-        organism = project_elem.find(".//ProjectTypeSubmission/Target/Organism")
-        if organism is not None:
-            species = {"@type": "DefinedTerm"}
-            if taxid := organism.get("taxID"):
-                species["identifier"] = f"NCBITaxon:{taxid}"
-            elif species_id := organism.get("species"):
-                species["identifier"] = f"NCBITaxon:{species_id}"
-
-            if org_name := organism.findtext("OrganismName"):
-                species["name"] = org_name
-
-            if species:
-                output["species"] = species
-
-        # Extract funding information - handle multiple grants
-        grants = project_elem.findall(".//ProjectDescr/Grant")
-        if grants:
-            funding_list = []
-            for grant in grants:
-                funding = {"@type": "MonetaryGrant"}
-                if grant_id := grant.get("GrantId"):
-                    funding["identifier"] = grant_id
-                    logger.debug(f"Found grant ID: {grant_id}")
-                if gtitle := grant.findtext("Title"):
-                    funding["name"] = gtitle
-                    logger.debug(f"Found grant title: {gtitle}")
-
-                agency = grant.find("Agency")
-                if agency is not None:
-                    funder = {"@type": "Organization"}
-                    if abbr := agency.get("abbr"):
-                        funder["alternateName"] = abbr
-                        logger.debug(f"Found agency abbr: {abbr}")
-                    if agency.text:
-                        funder["name"] = agency.text
-                        logger.debug(f"Found agency name: {agency.text}")
-                    if funder:
-                        funding["funder"] = funder
-
-                if funding:
-                    funding_list.append(funding)
-                    logger.debug(f"Added funding to list: {funding}")
-
-            if funding_list:
-                # If only one grant, store as single object; if multiple, store as array
-                output["funding"] = funding_list[0] if len(funding_list) == 1 else funding_list
-                logger.debug(f"Added {len(funding_list)} funding record(s) to output")
-            else:
-                logger.debug("No funding data found - empty funding list")
-        else:
-            logger.debug("No Grant elements found")
-
-        # Extract authors
-        author_list = []
-
-        # Add PI from grants
-        if grants:
-            for grant in grants:
-                pi = grant.find("PI")
-                if pi is not None:
-                    pi_author = {"@type": "Person"}
-                    if given := pi.findtext("Given"):
-                        pi_author["givenName"] = given
-                    if last := pi.findtext("Last"):
-                        pi_author["familyName"] = last
-                    if affil := pi.get("affil"):
-                        pi_author["affiliation"] = {"@type": "Organization", "name": affil}
-                    if len(pi_author) > 1:  # More than just @type
-                        author_list.append(pi_author)
-
-        # Also check Provider field for PI information
-        target = project_elem.find(".//ProjectTypeSubmission/Target")
-        if target is not None:
-            provider = target.findtext("Provider")
-            if provider and provider.startswith("PI:"):
-                pi_author = {"@type": "Person", "name": provider.replace("PI:", "").strip()}
-                author_list.append(pi_author)
-
-        # Add organization
-        org = project_elem.find(".//Submission/Description/Organization")
-        if org is not None:
-            org_author = {"@type": "Organization"}
-
-            # Get organization name
-            org_name = org.findtext("Name")
-            if not org_name:
-                # Try Name/@abbr
-                name_elem = org.find("Name")
-                if name_elem is not None:
-                    org_name = name_elem.get("abbr")
-            if not org_name:
-                # Try Name/#text
-                name_elem = org.find("Name")
-                if name_elem is not None and name_elem.text:
-                    org_name = name_elem.text
-
-            if org_name:
-                org_author["name"] = org_name
-
-                if role := org.get("role"):
-                    org_author["role"] = role
-
-                author_list.append(org_author)
-
-        if author_list:
-            output["author"] = author_list
-
-        # Extract publications
-        publications = []
-        for pub in project_elem.findall(".//ProjectDescr/Publication"):
-            pub_entry = {"@type": "ScholarlyArticle"}
-            if pub_id := pub.get("id"):
-                if db := pub.get("DbType"):
-                    if db == "ePubmed":
-                        pub_entry["pmid"] = pub_id
-                    elif db == "ePubMedCentral":
-                        pub_entry["pmcid"] = pub_id
-
-            if pub_entry:
-                publications.append(pub_entry)
-
-        if publications:
-            output["citation"] = publications
-
-        # Extract hierarchical relationships and related SRA projects
-        numeric_id = project_elem.findtext(".//ProjectID/ArchiveID[@id]")
-        has_parts = []
-        part_of = []
-
-        # Process BioProject hierarchical relationships
-        for link in project_elem.findall(".//ProjectLinks/Link"):
-            ref_acc = link.findtext("ProjectIDRef[@accession]")
-            hierarchical = link.find("Hierarchical")
-
-            if hierarchical is not None and ref_acc:
-                if hierarchical.get("type") == "TopAdmin":
-                    member = hierarchical.find("MemberID")
-                    if member is not None:
-                        member_id = member.get("id")
-                        if member_id == numeric_id:
-                            # This project is the parent of the referenced project
-                            has_parts.append({"@type": "CreativeWork", "identifier": ref_acc})
-                        else:
-                            # This project is a child of the referenced project
-                            part_of.append({"@type": "CreativeWork", "identifier": ref_acc})
-
-        # Add related SRA projects to hasPart (Option 3 implementation)
-        # if accession:
-        #     related_sra_projects = get_related_sra_projects(accession)
-        #     if related_sra_projects:
-        #         # Add SRA project IDs to hasPart
-        #         # Format them as portal URLs or identifiers as needed
-        #         sra_parts = [{"identifier": f"ncbi_sra_{srp_id}"} for srp_id in related_sra_projects]
-        #         has_parts.extend(sra_parts)
-
-        if has_parts:
-            output["hasPart"] = has_parts
-        if part_of:
-            output["isPartOf"] = part_of
-
-        # Extract access conditions
-        access = project_elem.findtext(".//Submission/Description/Access")
-        if access:
-            if access.lower() == "public":
-                output["conditionsOfAccess"] = "Open"
-
-        # Extract keywords from relevance and properties
-        keywords = []
-
-        # Medical relevance
-        if project_elem.findtext(".//ProjectDescr/Relevance/Medical") == "yes":
-            keywords.append("medical")
-
-        # Sample scope as keyword
-        target_elem = project_elem.find(".//ProjectTypeSubmission/Target")
-        if target_elem is not None:
-            sample_scope = target_elem.get("sample_scope")
-            if sample_scope and sample_scope.strip():
-                keywords.append(sample_scope.lstrip("e").strip().lower())
-
-        if keywords:
-            output["keywords"] = keywords
-
-        # Enrich with summary data for any missing fields
-        if accession and summary_data:
-            enrich_with_summary_data(output, accession, summary_data)
-
         yield output
-        elem.clear()
-        root.clear()
 
     logger.info("Finished parsing %s BioProject records", count)
