@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 
 import requests
@@ -9,6 +10,23 @@ logging.basicConfig(
 logger = logging.getLogger("nde-logger")
 
 CATALOG_NAME = "Immunology Database and Analysis Portal (ImmPort)"
+STUDY_URL = "https://immport.org/shared/study/{}"
+USER_AGREEMENT_URL = "https://www.immport.org/agreement"
+USER_AGREEMENT = {
+    "@type": "CreativeWork",
+    "name": "User Agreement for the NIAID Immunology Database and Analysis Portal (ImmPort)",
+    "url": USER_AGREEMENT_URL,
+}
+
+# Search field values that say nothing about the study.
+PLACEHOLDERS = {"other", "unknown", "not specified", "not applicable", "not provided", "no research focus specified"}
+# The search API's unit for minimum_age and maximum_age.
+AGE_UNITS = {"Years": "years", "Months": "months", "Weeks": "weeks", "Days": "days", "Hours": "hours"}
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+NCT_ID = re.compile(r"NCT\d{8}", re.IGNORECASE)
+# Search list values end in a count, as in "CD4 (8033)" or "SDY557 (230)".
+COUNTED = re.compile(r"^(.*?)\s*\((\d+)\)$")
 
 REQUEST_TIMEOUT = 30
 REQUEST_ATTEMPTS = 5
@@ -55,6 +73,27 @@ def get_studies():
     return studies
 
 
+def _unique(values):
+    """`values` without repeats, compared case-insensitively, in their first-seen order."""
+    seen = {}
+    for value in values:
+        seen.setdefault(value.casefold(), value)
+    return list(seen.values())
+
+
+def _search_values(study, field):
+    """A search field's values, a list or one string, without blanks and placeholders."""
+    values = study.get(field)
+    values = [" ".join(v.split()) for v in (values if isinstance(values, list) else [values]) if isinstance(v, str)]
+    return [value for value in values if value and value.casefold() not in PLACEHOLDERS]
+
+
+def _uncounted(value):
+    """Drop a search value's trailing count: "CD4 (8033)" → "CD4"."""
+    match = COUNTED.match(value)
+    return match.group(1) if match else value
+
+
 def _type_terms(schema_json, field):
     """Type an ontology term list ImmPort exports untyped, and its `curatedBy`."""
     terms = schema_json.get(field)
@@ -79,6 +118,8 @@ def map_schema_json(schema_json):
     - creator → author (with affiliation wrapping)
     - citation → citedBy
     - species/measurementTechnique: wrap strings in {"name": ...}
+    - keywords: drop HTML objectives and repeats
+    - license (ImmPort's user agreement) → also usageInfo
     """
     # Remove JSON-LD context fields not needed downstream
     schema_json.pop("@context", None)
@@ -123,6 +164,17 @@ def map_schema_json(schema_json):
     # ImmPort types neither the term nor the curation record on it.
     _type_terms(schema_json, "healthCondition")
 
+    # Some studies export their objectives, as HTML, as a keyword, and keywords repeat.
+    if keywords := schema_json.pop("keywords", None):
+        keywords = [k.strip() for k in (keywords if isinstance(keywords, list) else [keywords]) if isinstance(k, str)]
+        if keywords := _unique(k for k in keywords if k and not HTML_TAG.search(k)):
+            schema_json["keywords"] = keywords
+
+    # The license ImmPort exports is its user agreement, which governs data use.
+    license_url = re.sub(r"^https?://(www\.)?", "", str(schema_json.get("license", ""))).rstrip("/").casefold()
+    if license_url == "immport.org/agreement":
+        schema_json["usageInfo"] = dict(USER_AGREEMENT)
+
     # identifier: list of strings/dicts → list of strings (extract "value" if dict)
     if identifiers := schema_json.pop("identifier", None):
         id_list = []
@@ -139,21 +191,147 @@ def map_schema_json(schema_json):
     return schema_json
 
 
+def map_grants(schema_json, grant_titles):
+    """Name each grant after its title, which the JSON-LD export gives as the funder's name.
+
+    A grant NIH RePORTER knows is replaced by its curated record at upload, but
+    any other grant would list its title as the funder. The funder itself is not
+    in the export. ImmPort's own NIAID funding entry, which has no grant
+    identifier, keeps its funder.
+    """
+    for grant in schema_json.get("funding") or []:
+        if not isinstance(grant, dict):
+            continue
+        grant.setdefault("@type", "MonetaryGrant")
+        if not grant.get("identifier") or not isinstance(grant.get("funder"), dict):
+            continue
+        funder = grant["funder"]
+        title = str(funder.get("name") or "").strip()
+        if title and title not in grant_titles:
+            continue
+        del grant["funder"]
+        if title:
+            grant["name"] = title
+        # Some grants list two RePORTER pages, comma-separated.
+        if url := str(funder.get("url") or "").split(",")[0].strip():
+            grant["url"] = url
+
+
+def map_study_pi(study):
+    """The study PIs ("Name: Affiliation") as authors, for studies whose JSON-LD has no creator."""
+    authors = []
+    for pi in _unique(_search_values(study, "study_pi")):
+        name, _, affiliation = pi.partition(":")
+        author = {"@type": "Person", "name": name.strip()}
+        # ImmPort prefixes an affiliation it has no organization record for with "Other: ".
+        affiliation = affiliation.strip().removeprefix("Other:").strip()
+        if affiliation:
+            author["affiliation"] = {"@type": "Organization", "name": affiliation}
+        if author["name"]:
+            authors.append(author)
+    return authors
+
+
+def _age(value):
+    """A minimum_age or maximum_age ("  18.00", "    .00", "Not Applicable") as a number, or None."""
+    try:
+        age = float(str(value).strip())
+    except ValueError:
+        return None
+    if age < 0:  # -9 marks an unknown age
+        return None
+    return int(age) if age.is_integer() else age
+
+
+def map_age_range(study):
+    """The study's eligible age range, in its own unit, as a QuantitativeValue.
+
+    min_age and max_age are not used: they hold the same range converted to
+    years, so a mouse study's "10 to 20 weeks" reads 0.19 to 0.38 there.
+    """
+    if not (unit := AGE_UNITS.get(study.get("age_unit"))):
+        return None
+    low, high = _age(study.get("minimum_age")), _age(study.get("maximum_age"))
+    # 0 to 0, or no ages at all, is an unrecorded range.
+    if not high and not low:
+        return None
+    if low is not None and high is not None and low > high:
+        return None
+    age_range = {"@type": "QuantitativeValue", "unitText": unit}
+    if low is not None:
+        age_range["minValue"] = low
+    if high:
+        age_range["maxValue"] = high
+    return age_range
+
+
 def map_study_search(study):
     """Map the study search fields the JSON-LD export leaves out."""
     search_dict = {}
+
+    sample = {"@type": "Sample"}
     # 0 marks unreported enrollment, as on the CITC consortium study (SDY1432).
     if actual_enrollment := study.get("actual_enrollment"):
-        search_dict["sample"] = {
-            "@type": "Sample",
-            "sampleQuantity": {
-                "@type": "QuantitativeValue",
-                "value": actual_enrollment,
-                "unitText": "enrolled subjects",
-                "unitCode": "http://purl.obolibrary.org/obo/NCIT_C207572",
-            },
+        sample["sampleQuantity"] = {
+            "@type": "QuantitativeValue",
+            "value": actual_enrollment,
+            "unitText": "enrolled subjects",
+            "unitCode": "http://purl.obolibrary.org/obo/NCIT_C207572",
         }
+    if sexes := _search_values(study, "gender"):
+        sample["sex"] = sorted(_unique(sexes))
+    if sample_types := _search_values(study, "biosample_type"):
+        sample["sampleType"] = [{"@type": "DefinedTerm", "name": name} for name in _unique(sample_types)]
+    if age_range := map_age_range(study):
+        sample["developmentalStage"] = age_range
+    if len(sample) > 1:
+        search_dict["sample"] = sample
+
+    # ImmPort's first and latest data releases of the study.
+    for field, date_field in (
+        ("initial_data_release_date", "datePublished"),
+        ("latest_data_release_date", "dateModified"),
+    ):
+        if DATE.fullmatch(released := str(study.get(field))):
+            search_dict[date_field] = released
+
+    links = _search_values(study, "clinicaltrials_link")
+    if nctids := _unique(nctid.upper() for link in links for nctid in NCT_ID.findall(link)):
+        search_dict["nctid"] = nctids
+
+    # The analytes and lab test panels the study measured. A panel repeated per
+    # visit is numbered ("Chloride Measurement_3"). Assessment panels are left
+    # out: most are form names or per-subject panel IDs, not variables.
+    variables = [_uncounted(value) for value in _search_values(study, "analyte_preferred_count")]
+    variables += [re.sub(r"_\d+$", "", _uncounted(value)) for value in _search_values(study, "lab_test_panel_count")]
+    if variables := _unique(v for v in variables if v):
+        search_dict["variableMeasured"] = [{"@type": "DefinedTerm", "name": name} for name in variables]
+
+    if research_focus := _search_values(study, "research_focus"):
+        search_dict["keywords"] = research_focus
+
+    # Other studies that share subjects with this one, as "SDY557 (230)".
+    related = _unique(_uncounted(value) for value in _search_values(study, "shared_subject_count"))
+    if related := [accession for accession in related if re.fullmatch(r"SDY\d+", accession)]:
+        search_dict["isRelatedTo"] = [
+            {"@type": "Dataset", "identifier": accession, "url": STUDY_URL.format(accession)} for accession in related
+        ]
+
     return search_dict
+
+
+def merge_study_search(schema_json, study):
+    """Add the search hit's fields to a mapped JSON-LD record."""
+    map_grants(schema_json, {title.strip() for title in study.get("contract_grant_name") or []})
+
+    search_dict = map_study_search(study)
+    if research_focus := search_dict.pop("keywords", None):
+        schema_json["keywords"] = _unique(schema_json.get("keywords", []) + research_focus)
+    schema_json.update(search_dict)
+
+    if not schema_json.get("author") and (authors := map_study_pi(study)):
+        schema_json["author"] = authors
+    return schema_json
 
 
 def map_protocol_json(protocol_json, immport_id):
@@ -199,7 +377,7 @@ def parse():
             logger.info(f"Skipping {immport_id}, could not fetch its JSON-LD: {e}")
             continue
 
-        schema_json.update(map_study_search(study))
+        merge_study_search(schema_json, study)
 
         protocol_url = f"https://www.immport.org/shared/data/query/ui/study/design/{immport_id}"
         try:
