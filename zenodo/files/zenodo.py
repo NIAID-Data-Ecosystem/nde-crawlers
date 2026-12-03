@@ -16,6 +16,7 @@ import datetime
 import itertools
 import logging
 import os
+import re
 import tarfile
 import xml.etree.ElementTree as ET
 
@@ -33,6 +34,24 @@ MAX_FAILED_RECORDS = 1000
 
 # DataCite kernel-4 namespace, used as an ElementTree tag prefix.
 NS = "{http://datacite.org/schema/kernel-4}"
+
+# DataCite relationType -> (NDE field, @type of the related work)
+RELATIONS = {
+    "IsCitedBy": ("citedBy", "ScholarlyArticle"),
+    "IsSupplementTo": ("citation", "ScholarlyArticle"),
+    "IsDescribedBy": ("citation", "ScholarlyArticle"),
+    "IsDocumentedBy": ("citation", "ScholarlyArticle"),
+    "IsDerivedFrom": ("isBasedOn", "CreativeWork"),
+    "IsCompiledBy": ("isBasedOn", "CreativeWork"),
+    "IsSourceOf": ("isBasisFor", "CreativeWork"),
+    "HasPart": ("hasPart", "CreativeWork"),
+    "IsPartOf": ("isPartOf", "CreativeWork"),
+}
+# Fields whose index mapping has `doi`; the others take a DOI as `identifier`.
+DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
+DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
+ISO_DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\S*)?)?)?")
+
 
 # schema.org types for (resourceTypeGeneral, resourceType) pairs. Built at runtime from Zenodo's resource type vocabulary.
 def _build_type_mapping():
@@ -85,6 +104,84 @@ def _date_published(root):
         except Exception:
             logger.info("Could not parse date: %s", el.text)
             return None
+
+
+def _iso_date(value):
+    """Return an ISO date at its own precision (YYYY, YYYY-MM or YYYY-MM-DD), else None."""
+    match = ISO_DATE.fullmatch(value.strip())
+    if not match:
+        return None
+    year, month, day = match.groups()
+    try:
+        # validation only
+        datetime.date(int(year), int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+    return "-".join(part for part in (year, month, day) if part)
+
+
+def _temporal_coverage(root):
+    """Return TemporalIntervals from the Collected and Valid dates (EDTF dates or ranges)."""
+    intervals = []
+    for el in root.findall(f".//{NS}dates/{NS}date"):
+        date_type = el.get("dateType")
+        if date_type not in ("Collected", "Valid") or not el.text:
+            continue
+        start, sep, end = el.text.partition("/")
+        interval = {"@type": "TemporalInterval"}
+        if start_date := _iso_date(start):
+            interval["startDate"] = start_date
+        if end_date := _iso_date(end if sep else start):
+            interval["endDate"] = end_date
+        if len(interval) == 1:
+            continue
+        if date_type == "Collected":
+            interval["temporalType"] = "collection"
+        intervals.append(interval)
+    return intervals
+
+
+def _spatial_coverage(root):
+    """Return AdministrativeAreas from geoLocationPlace and geoLocationPoint."""
+    places = []
+    for location in root.findall(f".//{NS}geoLocation"):
+        place = {"@type": "AdministrativeArea"}
+        name = location.findtext(f"./{NS}geoLocationPlace")
+        if name and name.strip():
+            place["name"] = name.strip()
+        point = location.find(f"./{NS}geoLocationPoint")
+        if point is not None:
+            try:
+                latitude = float(point.findtext(f"./{NS}pointLatitude"))
+                longitude = float(point.findtext(f"./{NS}pointLongitude"))
+            except (TypeError, ValueError):
+                latitude = longitude = None
+            if latitude is not None and -90 <= latitude <= 90 and -180 <= longitude <= 180:
+                place["geo"] = {"@type": "GeoCoordinates", "latitude": latitude, "longitude": longitude}
+        if len(place) > 1:
+            places.append(place)
+    return places
+
+
+def _related_work(id_type, value, field, work_type):
+    """Return the object for one relatedIdentifier, or None for an identifier type not handled."""
+    work = {"@type": work_type}
+    if id_type == "URL":
+        work["url"] = value
+    elif id_type == "DOI":
+        doi = DOI_PREFIX.sub("", value)
+        work["doi" if field in DOI_FIELDS else "identifier"] = doi
+        work["url"] = "https://doi.org/" + doi
+    elif id_type == "PMID" and value.isdigit():
+        work["pmid"] = value
+        work["url"] = f"https://pubmed.ncbi.nlm.nih.gov/{value}/"
+    elif id_type == "arXiv":
+        arxiv_id = value.removeprefix("arXiv:")
+        work["identifier"] = "arXiv:" + arxiv_id
+        work["url"] = "https://arxiv.org/abs/" + arxiv_id
+    else:
+        return None
+    return work
 
 
 def _apply_version(output, root, url):
@@ -185,6 +282,19 @@ def build_doc(content, record_id, types, missing_types):
     if date_published := _date_published(root):
         output["datePublished"] = date_published
 
+    # dateCreated: full dates only; add_date parses the latest top-level date with fromisoformat
+    created = root.findtext(f".//{NS}date[@dateType='Created']")
+    if created and (date_created := _iso_date(created)) and len(date_created) == 10:
+        output["dateCreated"] = date_created
+
+    # temporalCoverage
+    if temporal_coverage := _temporal_coverage(root):
+        output["temporalCoverage"] = temporal_coverage
+
+    # spatialCoverage
+    if spatial_coverage := _spatial_coverage(root):
+        output["spatialCoverage"] = spatial_coverage
+
     # inLanguage
     language = root.find(f".//{NS}language")
     if language is not None and language.text:
@@ -199,7 +309,7 @@ def build_doc(content, record_id, types, missing_types):
     sdps = []
     for rel in root.findall(f".//{NS}relatedIdentifier"):
         if rel.text and "https://zenodo.org/communities/" in rel.text:
-            sdps.append({"@type": "DataCatalog", "name": rel.text.rsplit("/", 1)[-1], "url": rel.text})
+            sdps.append({"@type": "DataCatalog", "name": rel.text.rstrip("/").rsplit("/", 1)[-1], "url": rel.text})
     if sdps:
         output["sdPublisher"] = sdps
 
@@ -246,14 +356,25 @@ def build_doc(content, record_id, types, missing_types):
         elif right_uri:
             output["license"] = right_uri
 
-    # citedBy
-    cited_by = [
-        {"@type": "ScholarlyArticle", "url": rel.text}
-        for rel in root.findall(f".//{NS}relatedIdentifier")
-        if rel.get("relationType") == "IsCitedBy" and rel.get("relatedIdentifierType") == "URL"
-    ]
-    if cited_by:
-        output["citedBy"] = cited_by
+    # citation, citedBy, isBasedOn, isBasisFor, hasPart, isPartOf
+    related = {}
+    pmids = []
+    for rel in root.findall(f".//{NS}relatedIdentifier"):
+        value = (rel.text or "").strip()
+        if rel.get("relationType") not in RELATIONS or not value or "https://zenodo.org/communities/" in value:
+            continue
+        field, work_type = RELATIONS[rel.get("relationType")]
+        id_type = rel.get("relatedIdentifierType")
+        # the citations stage turns `pmids` into full citations
+        if field == "citation" and id_type == "PMID" and value.isdigit():
+            pmids.append(value)
+            continue
+        work = _related_work(id_type, value, field, work_type)
+        if work and work not in related.setdefault(field, []):
+            related[field].append(work)
+    output.update(related)
+    if pmids:
+        output["pmids"] = ",".join(dict.fromkeys(pmids))
 
     # versioning (may rewrite _id / url / identifier / doi)
     _apply_version(output, root, url)
