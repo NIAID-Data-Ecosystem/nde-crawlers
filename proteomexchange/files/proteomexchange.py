@@ -14,6 +14,38 @@ logging.basicConfig(
 logger = logging.getLogger("nde-logger")
 
 PROXI_BASE = "https://proteomecentral.proteomexchange.org/api/proxi/v0.1"
+GET_DATASET_URL = "https://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={}"
+
+# The hosting repository's page for the dataset, PRIDE's first as before.
+DATASET_URI_TERMS = (
+    "PRIDE project URI",
+    "iProX dataset URI",
+    "jPOST dataset URI",
+    "MassIVE dataset URI",
+    "Panorama Public dataset URI",
+    "PeptideAtlas dataset URI",
+)
+# The dataset's accession in its hosting repository.
+REPOSITORY_ID_TERMS = (
+    "MassIVE dataset identifier",
+    "jPOST dataset identifier",
+    "iProX dataset identifier",
+    "Panorama Public dataset identifier",
+)
+KEYWORD_TERMS = ("submitter keyword", "curator keyword", "ProteomeXchange project tag")
+# The repository a reanalysis's parent dataset is in, by the term that names the parent.
+PARENT_DATASETS = {
+    "ProteomeXchange accession number": (
+        {"@type": "DataCatalog", "name": "ProteomeXchange", "url": "https://www.proteomexchange.org/"},
+        GET_DATASET_URL,
+    ),
+    "jPOST dataset identifier": (
+        {"@type": "DataCatalog", "name": "jPOST Repository", "url": "https://repository.jpostdb.org/"},
+        "https://repository.jpostdb.org/entry/{}",
+    ),
+}
+# Newer records prefix the NCBI TaxID with its namespace ("NEWT:9606", "NCBITaxon:9606").
+TAXID_PREFIX = re.compile(r"^(NEWT|NCBITaxon|taxonomy):", re.IGNORECASE)
 
 
 def _get_session():
@@ -42,6 +74,35 @@ def _has_term(terms_list, term_name):
     if not terms_list:
         return False
     return any(term.get("name") == term_name for term in terms_list)
+
+
+def _unique(values):
+    """`values` without repeats, compared case-insensitively, in their first-seen order."""
+    seen = {}
+    for value in values:
+        seen.setdefault(value.casefold(), value)
+    return list(seen.values())
+
+
+def _identifier_date(dataset):
+    """The date the PX identifier was assigned, which only the first history entries carry."""
+    dates = [
+        date for entry in dataset.get("datasetHistory") or [] if (date := _parse_date(entry.get("identifierDate")))
+    ]
+    return min(dates) if dates else None
+
+
+def _parent_dataset(terms):
+    """The dataset a reanalysis was derived from, as an isBasedOn entry, or None."""
+    for term_name, (catalog, url_template) in PARENT_DATASETS.items():
+        if parent := _get_term(terms, term_name):
+            return {
+                "@type": "CreativeWork",
+                "identifier": parent,
+                "url": url_template.format(parent),
+                "includedInDataCatalog": dict(catalog),
+            }
+    return None
 
 
 def _parse_date(date_str):
@@ -88,46 +149,44 @@ def _parse_authors_from_contacts(contacts):
     return authors
 
 
+def _split_keywords(value):
+    """A comma-separated keyword value as keywords, without the stray ": " some submitters start with."""
+    return [k.strip(" :;") for k in str(value or "").split(",") if k.strip(" :;")]
+
+
 def _parse_keywords_from_keyword_list(keyword_list_str):
-    """Parse submitter keywords from datasetHistory keywordList string.
+    """Parse submitter and curator keywords and project tags from a datasetHistory keywordList string.
 
     Format: 'ProteomeXchange project tag: PRIME-XS Project; submitter keyword: spikes,TMT,Eriwinia;'
     """
     keywords = []
     if not keyword_list_str:
         return keywords
-    match = re.search(r"submitter keyword:\s*([^;]+)", keyword_list_str)
-    if match:
-        kw_str = match.group(1)
-        keywords = [k.strip() for k in kw_str.split(",") if k.strip()]
+    for _, kw_str in re.findall(rf"({'|'.join(KEYWORD_TERMS)}):\s*([^;]+)", keyword_list_str):
+        keywords.extend(_split_keywords(kw_str))
     return keywords
 
 
 def _parse_citations_from_html(publication_html, dataset_doi=None):
-    """Parse citation info from HTML publication string in datasetHistory.
+    """Parse PubMed IDs and DOIs from the HTML publication string in datasetHistory.
 
     Format: '<a href="https://www.ncbi.nlm.nih.gov/pubmed/23692960" ...>text</a>; ...'
+    Returns (pmids, citations): DOIs become citations only when there is no
+    PubMed link, since both links can point to the same paper.
     """
-    citations = []
+    pmids, dois = [], []
     if not publication_html or publication_html == "no publication":
-        return citations
+        return pmids, []
 
-    urls = re.findall(r'href="([^"]+)"', publication_html)
-    citation = {"@type": "ScholarlyArticle"}
-    for url in urls:
+    for url in re.findall(r'href="([^"]+)"', publication_html):
         if "pubmed" in url:
-            pmid_match = re.search(r"/pubmed/(\d+)", url)
-            if pmid_match:
-                citation["pmid"] = pmid_match.group(1)
+            if pmid_match := re.search(r"/pubmed/(\d+)", url):
+                pmids.append(pmid_match.group(1))
         elif "doi.org" in url:
-            doi_match = re.search(r"doi\.org/(.+?)(?:\"|$)", url)
-            if doi_match:
-                doi_val = doi_match.group(1).strip()
-                if doi_val != dataset_doi:
-                    citation["doi"] = doi_val
-    if citation:
-        citations.append(citation)
-    return citations
+            if (doi_match := re.search(r"doi\.org/(.+?)(?:\"|$)", url)) and doi_match.group(1).strip() != dataset_doi:
+                dois.append(doi_match.group(1).strip())
+    citations = [] if pmids else [{"@type": "ScholarlyArticle", "doi": doi} for doi in dois]
+    return pmids, citations
 
 
 def _parse_dataset(dataset):
@@ -142,8 +201,14 @@ def _parse_dataset(dataset):
         return None
 
     result["_id"] = pxd_id
-    massive_id = _get_term(identifiers, "MassIVE dataset identifier")
-    result["identifier"] = [pxd_id, massive_id] if massive_id else pxd_id
+    # The hosting repository's own accession (MSV…, JPST…, IPX…). Panorama Public
+    # gives its dataset URL here, which is not an identifier.
+    repository_ids = [
+        repository_id
+        for term_name in REPOSITORY_ID_TERMS
+        if (repository_id := _get_term(identifiers, term_name)) and not repository_id.startswith("http")
+    ]
+    result["identifier"] = [pxd_id, *repository_ids] if repository_ids else pxd_id
 
     doi = _get_term(identifiers, "Digital Object Identifier (DOI)")
     if doi:
@@ -168,68 +233,61 @@ def _parse_dataset(dataset):
         if sci_name:
             species_obj = {"@type": "DefinedTerm", "name": sci_name}
             if tax_id:
-                species_obj["identifier"] = f"taxonomy:{tax_id}"
+                species_obj["identifier"] = f"taxonomy:{TAXID_PREFIX.sub('', tax_id)}"
             species_list.append(species_obj)
 
-    # ── Instruments ──────────────────────────────────────────────────
-    instrument_names = []
+    # ── Instruments (PSI-MS terms) ───────────────────────────────────
+    instruments = []
     for inst in dataset.get("instruments", []):
-        inst_name = inst.get("name")
-        if inst_name:
-            instrument_names.append(inst_name)
+        if inst_name := inst.get("name"):
+            instrument = {"@type": "DefinedTerm", "name": inst_name}
+            if (accession := str(inst.get("accession") or "")).startswith("MS:"):
+                instrument["identifier"] = accession
+                instrument["url"] = f"http://purl.obolibrary.org/obo/{accession.replace(':', '_')}"
+            instruments.append(instrument)
 
-    # ── Keywords (submitter keywords only) ───────────────────────────
+    # ── Keywords (submitter and curator keywords, project tags) ──────
     keywords = []
     for kw in dataset.get("keywords", []):
-        if kw.get("name") == "submitter keyword":
-            val = kw.get("value", "")
-            keywords.extend([k.strip() for k in val.split(",") if k.strip()])
+        if kw.get("name") in KEYWORD_TERMS:
+            keywords.extend(_split_keywords(kw.get("value")))
 
     # ── Citations (from publications) ────────────────────────────────
+    # A PubMed ID goes to `pmids`, which the hub's citations stage turns into a
+    # full citation; a DOI-only paper stays a DOI stub, which that stage also
+    # resolves. "Publication pending" and "no manuscript" groups carry neither.
     citations = []
+    pmids = []
     for pub in dataset.get("publications", []):
         terms = pub.get("terms", [])
-        # Skip "no manuscript" marker entries
-        if _has_term(terms, "Dataset with no associated published manuscript"):
-            continue
-        citation = {"@type": "ScholarlyArticle"}
         pmid = _get_term(terms, "PubMed identifier")
-        if pmid:
-            citation["pmid"] = pmid
         pub_doi = _get_term(terms, "Digital Object Identifier (DOI)")
-        if pub_doi and pub_doi != doi:  # exclude the dataset's own DOI
-            citation["doi"] = pub_doi
-        if citation:
-            citations.append(citation)
+        if pmid and pmid.isdigit():
+            pmids.append(pmid)
+        elif pub_doi and pub_doi != doi:  # exclude the dataset's own DOI
+            citations.append({"@type": "ScholarlyArticle", "doi": pub_doi})
 
     # ── Dataset Origins (reanalysis relationships) ─────────────────────
+    # A reanalysis ("Data derived from previous dataset") names its parent with
+    # a sibling term; "Original data" marks a first-hand submission.
     is_based_on = []
     is_related_to = []
     for origin in dataset.get("datasetOrigins", []):
         terms = origin.get("terms", [])
-        # Skip "Original data" entries — they indicate first-hand submissions
-        if _has_term(terms, "Original data"):
+        if _has_term(terms, "Original data") or not (parent := _parent_dataset(terms)):
             continue
-        # "Data derived from previous dataset" marks the dataset as a reanalysis
         if _has_term(terms, "Data derived from previous dataset"):
-            is_based_on.append({"@type": "CreativeWork", "identifier": pxd_id})
-        # Sibling terms carry the parent dataset identifier
-        parent_pxd = _get_term(terms, "ProteomeXchange accession number")
-        if parent_pxd:
-            is_related_to.append({"@type": "CreativeWork", "identifier": parent_pxd})
-        parent_jpost = _get_term(terms, "jPOST dataset identifier")
-        if parent_jpost:
-            is_related_to.append({"@type": "CreativeWork", "identifier": parent_jpost})
+            is_based_on.append(parent)
+        else:
+            is_related_to.append(parent)
 
-    # ── sdPublisher (hosting repository + PRIDE URI) ─────────────────
+    # ── sdPublisher (hosting repository + its dataset page) ──────────
     summary = dataset.get("datasetSummary") or {}
     hosting_repo = summary.get("hostingRepository")
 
-    pride_url = None
-    for link in dataset.get("fullDatasetLinks", []):
-        if link.get("name") == "PRIDE project URI":
-            pride_url = link.get("value")
-            break
+    links = dataset.get("fullDatasetLinks", [])
+    repository_url = next((url for term_name in DATASET_URI_TERMS if (url := _get_term(links, term_name))), None)
+    ftp_location = _get_term(links, "Dataset FTP location")
 
     # ── Dates ────────────────────────────────────────────────────────
     announce_date = summary.get("announceDate")
@@ -237,25 +295,30 @@ def _parse_dataset(dataset):
 
     history = _get_latest_history(dataset)
 
-    identifier_date = history.get("identifierDate")
-    date_created = _parse_date(identifier_date) if identifier_date else None
+    # The latest history entry never has identifierDate; the first ones do.
+    date_created = _identifier_date(dataset)
 
     revision_date = history.get("revisionDate")
     submission_date = history.get("submissionDate")
     date_modified = _parse_date(revision_date) if revision_date else _parse_date(submission_date)
 
     # ── Distribution (from datasetFiles) ─────────────────────────────
+    # The term name is the file's role ("Associated raw file URI"), not its name.
     distributions = []
     for df in dataset.get("datasetFiles", []):
-        dist = {"@type": "DataDownload"}
-        df_name = df.get("name")
-        df_value = df.get("value")
-        if df_name:
-            dist["name"] = df_name
-        if df_value:
-            dist["contentUrl"] = df_value
-        if dist:
-            distributions.append(dist)
+        if not (df_value := str(df.get("value") or "").strip()):
+            continue
+        dist = {"@type": "DataDownload", "contentUrl": df_value}
+        if file_name := df_value.rstrip("/").rsplit("/", 1)[-1]:
+            dist["name"] = file_name
+        if df_name := df.get("name"):
+            dist["description"] = df_name.removesuffix(" URI")
+        distributions.append(dist)
+    # MassIVE and jPOST datasets list no files, only the dataset's FTP folder.
+    if not distributions and ftp_location:
+        distributions.append(
+            {"@type": "DataDownload", "contentUrl": ftp_location, "description": "Dataset FTP location"}
+        )
 
     # ══ Fallbacks from datasetHistory (only when primary is missing) ═
     if not name:
@@ -271,23 +334,24 @@ def _parse_dataset(dataset):
         if hist_species:
             species_list = [{"@type": "DefinedTerm", "name": hist_species}]
 
-    if not instrument_names:
+    if not instruments:
         hist_instrument = history.get("instrument")
         if hist_instrument:
-            instrument_names = [hist_instrument]
+            instruments = [{"@type": "DefinedTerm", "name": hist_instrument}]
 
     if not keywords:
         keywords = _parse_keywords_from_keyword_list(history.get("keywordList"))
+    keywords = _unique(keywords)
 
     if not version:
         hist_version = history.get("revisionNumber")
         if hist_version:
             version = str(hist_version)
 
-    if not citations:
+    if not citations and not pmids:
         hist_pub = history.get("publication")
         if hist_pub:
-            citations = _parse_citations_from_html(hist_pub, doi)
+            pmids, citations = _parse_citations_from_html(hist_pub, doi)
 
     # ══ Build final result ═══════════════════════════════════════════
     if name:
@@ -298,15 +362,14 @@ def _parse_dataset(dataset):
         result["author"] = authors
     if species_list:
         result["species"] = species_list
-    if instrument_names:
-        result["sample"] = {
-            "@type": "Sample",
-            "instrument": [{"@type": "DefinedTerm", "name": n} for n in instrument_names],
-        }
+    if instruments:
+        result["sample"] = {"@type": "Sample", "instrument": instruments}
     if keywords:
         result["keywords"] = keywords
     if citations:
         result["citation"] = citations
+    if pmids := _unique(pmids):
+        result["pmids"] = ",".join(pmids)
     if distributions:
         result["distribution"] = distributions
     if is_based_on:
@@ -325,12 +388,12 @@ def _parse_dataset(dataset):
     # sdPublisher
     if hosting_repo:
         sd_publisher = {"@type": "DataCatalog", "name": hosting_repo}
-        if pride_url:
-            sd_publisher["url"] = pride_url
+        if repository_url:
+            sd_publisher["url"] = repository_url
         result["sdPublisher"] = sd_publisher
 
-    # URL
-    dataset_url = pride_url or f"http://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={pxd_id}"
+    # URL: the hosting repository's dataset page, else ProteomeCentral's
+    dataset_url = repository_url or GET_DATASET_URL.format(pxd_id)
     result["url"] = dataset_url
 
     # includedInDataCatalog
