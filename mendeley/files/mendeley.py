@@ -2,7 +2,7 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 
 import dateutil.parser as parser
 import requests
@@ -151,6 +151,12 @@ def parse():
                         author_obj["familyName"] = last_name
                     if first_name and last_name:
                         author_obj["name"] = first_name + " " + last_name
+                    if orcid_id := (contributor.get("orcid_id") or "").strip():
+                        author_obj["identifier"] = (
+                            orcid_id if orcid_id.startswith("http") else "https://orcid.org/" + orcid_id
+                        )
+                    if institution_name := (contributor.get("institution") or {}).get("name"):
+                        author_obj["affiliation"] = {"@type": "Organization", "name": institution_name}
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
@@ -190,10 +196,8 @@ def parse():
                         citation_obj["name"] = title
                     if doi := article.get("doi"):
                         citation_obj["doi"] = doi
-                    if issueNumber := article.get("issueNumber"):
-                        citation_obj["issn"] = issueNumber
-                    if name := article.get("name"):
-                        citation_obj["journalName"] = name
+                    if journal_name := (article.get("journal") or {}).get("name"):
+                        citation_obj["journalName"] = journal_name
                     if url := article.get("url"):
                         citation_obj["url"] = url
                     if citation_obj:
@@ -206,28 +210,79 @@ def parse():
                         category_list.append(label)
                 output["keywords"] = category_list
 
+            # publish_date is the latest version's; datePublished takes the first version's.
             if publish_date := metadata.get("publish_date"):
-                output["datePublished"] = parser.parse(publish_date).strftime("%Y-%m-%d")
+                version_dates = [v["publish_date"] for v in metadata.get("versions") or [] if v.get("publish_date")]
+                output["datePublished"] = parser.parse(min(version_dates, default=publish_date)).strftime("%Y-%m-%d")
 
+            # Same text as the landing page's citation (JSON-LD citation.text).
+            credit_names = [
+                ", ".join(part for part in (contributor.get("last_name"), contributor.get("first_name")) if part)
+                for contributor in metadata.get("contributors") or []
+            ]
+            dataset_name = metadata.get("name")
+            dataset_version = metadata.get("version")
+            doi_id = (metadata.get("doi") or {}).get("id")
+            if credit_names and all(credit_names) and dataset_name and publish_date and dataset_version and doi_id:
+                output["creditText"] = (
+                    f"{'; '.join(credit_names)} ({parser.parse(publish_date).year}), '{dataset_name}', "
+                    f"Mendeley Data, v{dataset_version}, http://doi.org/{doi_id}"
+                )
+
+            is_based_on = []
+            is_related_to = []
+            cited_by = []
             if related_links := metadata.get("related_links"):
                 for link in related_links:
+                    link_url = link.get("href") or link.get("url")
+                    # Links to the dataset's own draft only open with a share token.
+                    if link_url and f"/datasets/{mendeley_id}/draft" in link_url:
+                        continue
                     # A related link is not necessarily an article, and Mendeley's
                     # own link type ("html", "pdf", ...) is not a schema @type, so
                     # keep it in additionalType.
-                    citation_obj = {"@type": "CreativeWork"}
-                    if citation_type := link.get("type"):
-                        citation_obj["additionalType"] = citation_type
-                    if url := link.get("url"):
-                        citation_obj["url"] = url
-                    if href := link.get("href"):
-                        citation_obj["url"] = href
-                    if citation_obj:
-                        citation_list.append(citation_obj)
+                    link_obj = {"@type": "CreativeWork"}
+                    link_type = link.get("type")
+                    if link_type:
+                        link_obj["additionalType"] = link_type
+                    if link_url:
+                        link_obj["url"] = link_url
+                    rel = link.get("rel")
+                    if rel == "derived_from":
+                        # isBasedOn.additionalType is mapped as a DefinedTerm object.
+                        if link_type:
+                            link_obj["additionalType"] = {"@type": "DefinedTerm", "name": link_type}
+                        is_based_on.append(link_obj)
+                    elif rel == "related_to":
+                        is_related_to.append(link_obj)
+                    elif rel == "source_of":
+                        cited_by.append(link_obj)
+                    else:
+                        citation_list.append(link_obj)
             if citation_list:
                 output["citation"] = citation_list
+            if is_based_on:
+                output["isBasedOn"] = is_based_on
+            if is_related_to:
+                output["isRelatedTo"] = is_related_to
+            if cited_by:
+                output["citedBy"] = cited_by
+
+            if created_on := metadata.get("created_on"):
+                output["dateCreated"] = parser.parse(created_on).strftime("%Y-%m-%d")
 
             if modified_on := metadata.get("modified_on"):
                 output["dateModified"] = parser.parse(modified_on).strftime("%Y-%m-%d")
+
+            # The API flags only embargoed and confidential datasets.
+            embargo_date = metadata.get("embargo_date")
+            if embargo_date and parser.parse(embargo_date).date() >= datetime.now(timezone.utc).date():
+                output["conditionsOfAccess"] = "Embargoed"
+            elif metadata.get("confidential"):
+                output["conditionsOfAccess"] = "Restricted"
+            else:
+                output["conditionsOfAccess"] = "Open"
+                output["isAccessibleForFree"] = True
 
             if links := metadata.get("links"):
                 output["url"] = links["view"]
