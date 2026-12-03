@@ -5,6 +5,10 @@ CSV in `/data/nde-hub/standardizers/measurement_technique_lookup/`. Each row
 maps a repository technique to an ontology term, optionally routing it to a
 different field (`Field` column, e.g. `keywords`). A row whose manually mapped
 term is `DELETE` removes the repository technique instead.
+
+The CSVs are curated in the "mt mappings" Google Sheet; when the hub is
+configured for it, each upload refreshes the source's CSV from its tab first
+(`drive_lookups.py`).
 """
 
 import csv
@@ -120,6 +124,11 @@ def load_mapping(source):
             mapping.setdefault(repo_technique, []).append(entry)
     logger.info("Loaded %s measurementTechnique mappings for %s", len(mapping), source)
     return mapping
+
+
+def reset_caches():
+    """Re-read the mapping CSVs on the next upload. Term labels stay cached."""
+    load_mapping.cache_clear()
 
 
 def append_to_field(doc, field, new_entry):

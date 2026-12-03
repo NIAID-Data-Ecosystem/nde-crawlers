@@ -8,3 +8,4 @@ lxml        # for utils to remove html tags
 rdflib      # for parsing RDF/OWL ontology data
 regex       # for advanced regex operations in utils
 google-cloud-bigquery   # for the mdc release dumper
+google-auth     # for reading the curated lookup sheets in utils/drive_lookups.py

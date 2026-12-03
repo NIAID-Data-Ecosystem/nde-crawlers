@@ -6,8 +6,9 @@ through every applicable stage. A stage is applicable when
   * the records in front of it carry the field it works on (`funding`,
     `species`, `pmids`, ...), and
   * for the stages driven by a curated file (`measurementTechnique`,
-    `topicCategory`, ...), that file exists for this source, and for the
-    stages driven by a lookup source (`mdc`), its collection
+    `topicCategory`, ...), that file exists for this source (files curated
+    in Google Sheets are refreshed from them first, `utils/drive_lookups.py`),
+    and for the stages driven by a lookup source (`mdc`), its collection
     holds data.
 
 An inapplicable stage does not open its lookup tables, a database connection
@@ -95,7 +96,10 @@ class Stage:
             self._reset()
 
     def available(self, source):
-        """False when the lookup file or lookup collection driving this stage is missing."""
+        """False when the lookup file or lookup collection driving this stage is missing.
+
+        A lookup file curated in a Google Sheet is first brought up to date with it.
+        """
         if self._lookup_collection is not None:
             from .lookups import ready
 
@@ -107,6 +111,10 @@ class Stage:
         if self._lookup_file is None:
             return True
         path = self._lookup_file(source)
+        if path:
+            from .drive_lookups import refresh
+
+            refresh(self.name, path)
         if path and os.path.exists(path):
             return True
         logger.debug("Pipeline: no %s lookup file for %s (%s), skipping stage", self.name, source, path)
@@ -471,8 +479,20 @@ def _reset_terms():
     reset_caches()
 
 
+def _reset_measurement_technique():
+    from .measurement_technique import reset_caches
+
+    reset_caches()
+
+
 def _reset_nctid():
     from .nctid import reset_caches
+
+    reset_caches()
+
+
+def _reset_disambiguating_description():
+    from .disambiguating_description import reset_caches
 
     reset_caches()
 
@@ -563,6 +583,7 @@ STAGES = (
         _run_measurement_technique,
         _any_doc(lambda doc: bool(doc.get("measurementTechnique"))),
         _measurement_technique_file,
+        reset=_reset_measurement_technique,
         tracked_fields=("measurementTechnique", "keywords"),
     ),
     Stage(
@@ -593,6 +614,7 @@ STAGES = (
         _run_disambiguating_description,
         _always,
         _disambiguating_description_file,
+        reset=_reset_disambiguating_description,
         tracked_fields=("disambiguatingDescription",),
     ),
     Stage(
