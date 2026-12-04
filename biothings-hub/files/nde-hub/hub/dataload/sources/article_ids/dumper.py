@@ -18,8 +18,9 @@ from config import DATA_ARCHIVE_ROOT
 class ArticleIdsDumper(LastModifiedHTTPDumper):
     SRC_NAME = "article_ids"
     SRC_ROOT_FOLDER = os.path.join(DATA_ARCHIVE_ROOT, SRC_NAME)
+    # EBI over HTTP: its HTTPS server refuses most connections.
     SRC_URLS = [
-        "https://ftp.ebi.ac.uk/pub/databases/pmc/DOI/PMID_PMCID_DOI.csv.gz",
+        "http://ftp.ebi.ac.uk/pub/databases/pmc/DOI/PMID_PMCID_DOI.csv.gz",
         "https://ftp.ncbi.nlm.nih.gov/pub/pmc/PMC-ids.csv.gz",
     ]
     SCHEDULE = "0 6 * * 2"  # Tuesdays at 06:00
