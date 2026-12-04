@@ -1,6 +1,5 @@
 import datetime
 import logging
-import re
 
 import requests
 
@@ -88,7 +87,7 @@ class LINCS:
                 # One string may hold several grants: "NIH 1U54HG006097-01; NIH 1U54HL127365-01".
                 funding = document.pop("funding")
                 if isinstance(funding, str):
-                    funding = re.split(r"[;,]", funding)
+                    funding = funding.split(";")
                 grants = [{"@type": "MonetaryGrant", "identifier": grant.strip()} for grant in funding if grant.strip()]
                 if grants:
                     document["funding"] = grants if len(grants) > 1 else grants[0]
