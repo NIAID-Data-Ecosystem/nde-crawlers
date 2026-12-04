@@ -10,6 +10,7 @@
 import datetime
 import json
 import logging
+from urllib.parse import parse_qs, urlparse
 
 import dateutil
 from biothings.utils.dataload import tab2dict
@@ -178,9 +179,6 @@ class TychoItemProcessorPipeline:
                 c = {"@type": "AdministrativeArea", "locationType": "other"}
                 if coverage.get("identifier") and coverage["identifier"].get("identifier"):
                     c["identifier"] = coverage["identifier"]["identifier"]
-                    # ISO 3166-1 alpha-2 code, e.g. https://www.iso.org/obp/ui/#iso:code:3166:US
-                    if "iso:code:3166:" in c["identifier"] and len(c["identifier"].rsplit(":", 1)[-1]) == 2:
-                        c["administrativeType"] = "country"
                 if coverage.get("name"):
                     c["name"] = coverage["name"]
                 s_cov.append(c)
@@ -311,7 +309,12 @@ class TychoItemProcessorPipeline:
                     grant["name"] = acknowledge["name"]
                 if acknowledge.get("identifier") and acknowledge["identifier"].get("identifier"):
                     if acknowledge["identifier"].get("identifierSource") == "URL":
-                        grant["url"] = acknowledge["identifier"]["identifier"]
+                        grant_url = acknowledge["identifier"]["identifier"]
+                        # projectreporter.nih.gov no longer resolves; its aid is the RePORTER appl_id
+                        if urlparse(grant_url).hostname == "projectreporter.nih.gov":
+                            if aid := parse_qs(urlparse(grant_url).query).get("aid"):
+                                grant_url = f"https://reporter.nih.gov/project-details/{aid[0]}"
+                        grant["url"] = grant_url
                     else:
                         grant["identifier"] = acknowledge["identifier"]["identifier"]
                 f_list = []
@@ -449,12 +452,10 @@ class TychoItemProcessorPipeline:
                             "@type": "TemporalInterval",
                             "startDate": start_date.isoformat(),
                             "endDate": end_date.isoformat(),
+                            "duration": f"P{(end_date - start_date).days}D",
                             "name": "count period",
                             "temporalType": "collection",
                         }
-                        # valueIRI ends with an ISO 8601 duration, e.g. .../1956-01-01T00:00:00/P5Y11M29D
-                        if (duration := a["valueIRI"].rsplit("/", 1)[-1]).startswith("P"):
-                            tc["duration"] = duration
                         if output.get("temporalCoverage"):
                             output["temporalCoverage"].append(tc)
                         else:
