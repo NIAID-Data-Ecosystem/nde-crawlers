@@ -19,13 +19,11 @@ __all__ = [
     "DryadItemProcessorPipeline",
 ]
 
-# API relatedWorks relationship -> (NDE property, @type). primary_article is the JSON-LD citation.
+# API relatedWorks relationship -> NDE property. primary_article is the JSON-LD citation; other relationships are
+# not mapped.
 RELATED_WORKS = {
-    "article": ("citedBy", "ScholarlyArticle"),
-    "preprint": ("citedBy", "ScholarlyArticle"),
-    "software": ("isBasedOn", "CreativeWork"),
-    "dataset": ("isRelatedTo", "CreativeWork"),
-    "supplemental_information": ("hasPart", "CreativeWork"),
+    "software": "isBasedOn",
+    "dataset": "isRelatedTo",
 }
 
 # API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.
@@ -50,12 +48,12 @@ class DryadItemProcessorPipeline:
             return datetime.datetime.fromisoformat(date_only).date().isoformat()
         return None
 
-    def related_work(self, work, schema_type):
-        """The object for one API relatedWorks entry, or None without an identifier."""
+    def related_work(self, work):
+        """The CreativeWork for one API relatedWorks entry, or None without an identifier."""
         identifier = (work.get("identifier") or "").strip()
         if not identifier:
             return None
-        entry = {"@type": schema_type}
+        entry = {"@type": "CreativeWork"}
         if identifier.startswith("http"):
             entry["url"] = identifier
         if (work.get("identifierType") or "").casefold() == "doi":
@@ -91,9 +89,9 @@ class DryadItemProcessorPipeline:
                 description = description + "\nMethods\n" + methods
             output["description"] = description
 
-        if usage_notes := item.pop("usageNotes", None):
-            if clean_text := remove_tags(usage_notes).strip():
-                output["usageInfo"] = {"@type": "CreativeWork", "name": "Usage notes", "description": clean_text}
+        if has_part := item.pop("usageNotes", None):
+            clean_text = remove_tags(has_part).strip()
+            output["hasPart"] = {"@type": "CreativeWork", "name": clean_text}
 
         if identifier := item.pop("identifier", None):
             output["identifier"] = identifier
@@ -164,8 +162,7 @@ class DryadItemProcessorPipeline:
             output["citation"] = {"@type": "CreativeWork", "url": citation}
 
         for work in item.pop("relatedWorks", None) or []:
-            field, schema_type = RELATED_WORKS.get(work.get("relationship"), (None, None))
-            if field and (entry := self.related_work(work, schema_type)):
+            if (field := RELATED_WORKS.get(work.get("relationship"))) and (entry := self.related_work(work)):
                 output.setdefault(field, []).append(entry)
 
         if license_obj := item.pop("license", None):
