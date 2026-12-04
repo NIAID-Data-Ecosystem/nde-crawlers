@@ -325,9 +325,8 @@ def parse():
                                     author["@type"] = "Person"
                                     add_author(output, author)
 
+                            # library_selection (PCR, RANDOM, cDNA, ...) is how fragments were selected, not a technique.
                             if attributes := exp.get("attributes"):
-                                if name := attributes.get("library_selection"):
-                                    insert_value(output, "measurementTechnique", {"@type": "DefinedTerm", "name": name})
                                 if name := attributes.get("library_strategy"):
                                     insert_value(output, "measurementTechnique", {"@type": "DefinedTerm", "name": name})
                                 if name := attributes.get("platform"):
