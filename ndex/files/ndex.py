@@ -261,7 +261,10 @@ def process_reference(ref: str) -> tuple:
         r"(?:https?://(?:dx\.)?(?:doi\.org)/)?(10\.\d{4,9}/[-._;()/:A-Z0-9%]+)", clean_ref, re.IGNORECASE
     )
     if doi_match:
-        found_doi = doi_match.group(1).rstrip(".;")
+        found_doi = doi_match.group(1)
+        # drop trailing punctuation and an unmatched closing parenthesis, e.g. "(Doi: 10.1093/brain/awae272)"
+        while found_doi[-1] in ".;" or (found_doi[-1] == ")" and found_doi.count(")") > found_doi.count("(")):
+            found_doi = found_doi[:-1]
         logger.info(f"Found DOI: {found_doi}")
         pmid_from_doi = convert_to_pmid(found_doi)
         if pmid_from_doi:
@@ -362,19 +365,22 @@ def process_networks(networks, valid_network_ids):
             if properties_visibility is False:
                 output["conditionsOfAccess"] = "Open"
 
+        # cxFileSize/cx2FileSize equal the download sizes only for networks without cxFormat;
+        # for cxFormat "cx2" networks both downloads differ from them
+        sizes_match_downloads = not get_value("cxFormat")
         cx_distribution = {
             "@type": "DataDownload",
             "contentUrl": f"https://www.ndexbio.org/v2/network/{external_id}",
             "encodingFormat": "cx",
         }
-        if cx_file_size := get_value("cxFileSize"):
+        if sizes_match_downloads and (cx_file_size := get_value("cxFileSize")):
             cx_distribution["contentSize"] = cx_file_size
         cx2_distribution = {
             "@type": "DataDownload",
             "contentUrl": f"https://www.ndexbio.org/v3/networks/{external_id}",
             "encodingFormat": "cx2",
         }
-        if cx2_file_size := get_value("cx2FileSize"):
+        if sizes_match_downloads and (cx2_file_size := get_value("cx2FileSize")):
             cx2_distribution["contentSize"] = cx2_file_size
         output["distribution"] = [cx_distribution, cx2_distribution]
 
