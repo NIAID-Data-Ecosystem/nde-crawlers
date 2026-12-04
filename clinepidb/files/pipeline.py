@@ -1,4 +1,6 @@
+import contextlib
 import datetime
+import json
 import logging
 import re
 
@@ -9,6 +11,91 @@ logger = logging.getLogger("clinepidb-logger")
 
 
 _NCIT_LABEL_CACHE = {}
+
+STUDY_URL = "https://clinepidb.org/ce/app/record/dataset/"
+WDK_ATTRIBUTES = [
+    "dataset_id",
+    "eda_study_id",
+    "study_access",
+    "disease",
+    "sex",
+    "Sample_Type",
+    "Study_Type",
+    "Study_Design",
+    "HH_count",
+    "Variable_count",
+    "approved",
+    "Part_count",
+    "percent_approved",
+    "total",
+    "total_number",
+    "Obser_count",
+    "Samp_count",
+    "Country",
+    "Years",
+    "AdditionalData",
+    "WHO",
+    "ProjectName",
+    "contact",
+    "institution",
+    "description",
+    "eupath_release",
+    "email",
+    "summary",
+    "Age",
+    "short_attribution",
+    "policy_url",
+    "bulk_download_url",
+]
+WDK_TABLES = [
+    "StudyCharacteristicTable",
+    "Publications",
+    "DownloadVersion",
+    "Contacts",
+    "AccessRequestStats",
+    "AccessRequest",
+    "HyperLinks",
+    "AssociatedDatasets",
+]
+# "Reproductive, maternal, newborn, child and adolescent health" is one WHO subdomain.
+_WHO_SEPARATOR = re.compile(r",\s*(?=[A-Z])")
+# Age ranges such as "0 - 18 months", "0-28 days", "0 - 2,680 days", "0.5 - 72 years".
+_AGE_RANGE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*-\s*(\d[\d,]*(?:\.\d+)?)\s*([A-Za-z]+)\s*$")
+_NCT_ID = re.compile(r"NCT\d{8}")
+_ANCHOR = re.compile(r"""<a\s[^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL)
+_TAG = re.compile(r"<[^>]+>")
+
+
+@contextlib.contextmanager
+def _logged(identifier, section):
+    """Log and swallow an exception so one failing section leaves the rest of the record intact."""
+    try:
+        yield
+    except Exception as e:
+        logger.error("identifier:%s: %s: %s", identifier, section, e)
+
+
+def _strip_tags(value):
+    return _TAG.sub("", value).strip() if isinstance(value, str) else value
+
+
+def _coerce_number(text):
+    number = float(text.replace(",", ""))
+    return int(number) if number.is_integer() else number
+
+
+def _developmental_stage(age):
+    match = _AGE_RANGE.match(age)
+    if not match:
+        return {"@type": "DefinedTerm", "name": age}
+    low, high, unit = match.groups()
+    return {
+        "@type": "QuantitativeValue",
+        "name": age,
+        "minValue": _coerce_number(low),
+        "maxValue": _coerce_number(high),
+        "unitText": unit,
+    }
 
 
 def _looks_like_url(value):
@@ -143,12 +230,17 @@ def get_variableMeasured(entity):
     if entity.get("displayName") == "Sample":
         return variableMeasured
 
-    # Collect variable display names
+    # Collect variables; "category" entries are grouping nodes in the variable tree
     variables = entity.get("variables", [])
     for variable in variables:
         displayName = variable.get("displayName")
-        if displayName:
-            variableMeasured.append({"@type": "DefinedTerm", "name": displayName})
+        if displayName and variable.get("type") != "category":
+            term = {"@type": "DefinedTerm", "name": displayName}
+            if variable.get("id"):
+                term["identifier"] = variable["id"]
+            if variable.get("definition"):
+                term["description"] = variable["definition"]
+            variableMeasured.append(term)
 
     # Recursively traverse child entities
     children = entity.get("children", [])
@@ -164,20 +256,17 @@ def record_generator():
     sitemap_request = requests.get(xml_url)
     dict_data = xmltodict.parse(sitemap_request.content)
     data_urls = [hit["loc"] for hit in dict_data["urlset"]["url"]]
+    study_ids = {url.split("/")[-1] for url in data_urls}
     logger.info("%s datasets found" % len(data_urls))
     cond_acc_dict = {
         "public": "Open",
         "protected": "Restricted",
-        "controlled": "Restricted",
-        "prerelease": "Restricted",
+        "controlled": "Closed",
+        "prerelease": "Embargoed",
     }
 
     for url in data_urls:
         dataset_id = url.split("/")[-1]
-
-        cookies = {
-            "JSESSIONID": "34D7C5C6EDE1FBA34B0956E13896A19D",
-        }
 
         headers = {
             "Accept": "*/*",
@@ -190,23 +279,22 @@ def record_generator():
             "content-type": "application/json",
         }
 
-        data = (
-            '{"attributes":["dataset_id","eda_study_id","study_access", "disease","sex","Sample_Type","Study_Type","Study_Design", \
-                "HH_count","Variable_count","approved", "Part_count","percent_approved","total","total_number","Obser_count","Samp_count","Country","Years","AdditionalData","WHO", \
-                "ProjectName","contact","institution","description","eupath_release","email","summary"], \
-                "primaryKey":[{"name":"dataset_id","value":%s}], \
-                "tables":["StudyCharacteristicTable","Publications","DownloadVersion","Contacts","AccessRequestStats","AccessRequest","HyperLinks"]}'
-            % dataset_id
+        data = json.dumps(
+            {
+                "attributes": WDK_ATTRIBUTES,
+                "primaryKey": [{"name": "dataset_id", "value": dataset_id}],
+                "tables": WDK_TABLES,
+            }
         )
 
         response = requests.post(
-            "https://clinepidb.org/ce/service/record-types/dataset/records", headers=headers, cookies=cookies, data=data
+            "https://clinepidb.org/ce/service/record-types/dataset/records", headers=headers, data=data
         )
         record = response.json()
 
         # set initial available values
         record["identifier"] = record["id"][0].pop("value")
-        record["name"] = record.pop("displayName")
+        record["name"] = _strip_tags(record.pop("displayName"))
 
         url = "https://clinepidb.org/ce/app/record/dataset/" + record["identifier"]
 
@@ -226,52 +314,58 @@ def record_generator():
             }
         )
 
-        try:
+        with _logged(record["identifier"], "attributes"):
             # attributes
             measurement_technique = record["attributes"].pop("Study_Design")
             if measurement_technique:
                 record["measurementTechnique"] = {"@type": "DefinedTerm", "name": measurement_technique}
-            record["description"] = record["attributes"].pop("description")
-            record["description"] += record["attributes"].pop("summary")
+            description_parts = [record["attributes"].pop("description"), record["attributes"].pop("summary")]
+            record["description"] = "\n".join(part for part in description_parts if part)
             keywords = []
             if record["attributes"].get("WHO"):
-                keywords += record["attributes"].pop("WHO").split(",")
+                keywords += _WHO_SEPARATOR.split(record["attributes"].pop("WHO"))
             # clinepidb removed Participant_Type from attributes
             # record["keywords"] += record["attributes"].pop("Participant_Type")
             # record["keywords"] += record["attributes"].pop("Study_Type")
             if record["attributes"].get("Study_Type"):
                 keywords += record["attributes"].pop("Study_Type").split(",")
+            keywords = [keyword.strip() for keyword in keywords if keyword.strip()]
             if keywords:
                 record["keywords"] = keywords
-            record["spatialCoverage"] = {"@type": "AdministrativeArea", "name": record["attributes"].pop("Country")}
+            countries = [re.sub(r"^and\s+", "", country) for country in _split_csv(record["attributes"].pop("Country"))]
+            if countries:
+                record["spatialCoverage"] = [
+                    {"@type": "AdministrativeArea", "name": country, "administrativeType": "country"}
+                    for country in countries
+                ]
 
             ##version_date =  record['attributes'].pop('eupath_release').split(",")[0]
             # iso_version_date = datetime.datetime.strptime(version_date, "%Y-%m-%d").date().isoformat()
             # record['version'] = {str( record['attributes'].pop('eupath_release'))}
 
-            cond_acc = cond_acc_dict[record["attributes"]["study_access"].lower()]
-            record["conditionsOfAccess"] = cond_acc
+            study_access = record["attributes"]["study_access"]
+            if cond_acc := cond_acc_dict.get((study_access or "").lower()):
+                record["conditionsOfAccess"] = cond_acc
+            else:
+                logger.warning("identifier:%s: unmapped study_access %r", record["identifier"], study_access)
 
-            temp_cov = record["attributes"].pop("Years")
-            record["temporalCoverage"] = {
-                "@type": "TemporalInterval",
-                "startDate": (temp_cov.split(" ")[0].replace(",", "")),
-                "endDate": (temp_cov.split(" ")[-1]),
-            }
-            if not temp_cov:
-                record["temporalCoverage"] = {
-                    "@type": "TemporalInterval",
-                    "startDate": record["tables"]["StudyCharacteristicTable"][0]["Years"][0].replace(",", ""),
-                    "endDate": record["tables"]["StudyCharacteristicTable"][0]["Years"][-1],
-                }
+            years = _split_csv(record["attributes"].pop("Years") or _get_study_characteristic_value(record, "Years"))
+            if years:
+                record["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": years[0], "endDate": years[-1]}
 
             # tables.StudyCharacteriticTable -- get these variables if the variables above are missing
-            health_cond = record["attributes"].pop("disease") or record["tables"]["StudyCharacteristicTable"][0].pop(
-                "disease"
-            )
-            if health_cond:
-                record["healthCondition"] = {"@type": "DefinedTerm", "name": health_cond}
+            health_cond = record["attributes"].pop("disease") or _get_study_characteristic_value(record, "disease")
+            if diseases := _split_csv(health_cond):
+                record["healthCondition"] = [{"@type": "DefinedTerm", "name": disease} for disease in diseases]
 
+            if credit_text := record["attributes"].get("short_attribution"):
+                record["creditText"] = credit_text
+            if policy_url := record["attributes"].get("policy_url"):
+                if not _looks_like_url(policy_url):
+                    policy_url = "https://clinepidb.org/ce/app" + policy_url
+                record["usageInfo"] = {"@type": "CreativeWork", "url": policy_url}
+
+        with _logged(record["identifier"], "sample"):
             # # Sample metadata (minimal Sample object inside Dataset)
             # base_sample_type = {
             #     "@type": "DefinedTerm",
@@ -310,16 +404,13 @@ def record_generator():
             if sex_parts:
                 sample["sex"] = sex_parts[0] if len(sex_parts) == 1 else sorted(set(sex_parts))
 
-            participant_type = _get_study_characteristic_value(record, "Participant_Type")
-            participant_parts = _split_csv(participant_type)
-            if participant_parts:
-                sample["developmentalStage"] = [
-                    {"@type": "DefinedTerm", "name": part} for part in sorted(set(participant_parts))
-                ]
+            age = record.get("attributes", {}).get("Age") or _get_study_characteristic_value(record, "Age")
+            if age:
+                sample["developmentalStage"] = _developmental_stage(age)
 
             # If participant metadata exists, tag sampleType with Clinical Study Participants.
             table_part_count = _get_study_characteristic_value(record, "Part_count")
-            if participant_parts or table_part_count not in (None, ""):
+            if table_part_count not in (None, ""):
                 clinical_participants_term = {
                     "@type": "DefinedTerm",
                     "name": "Study Subject",
@@ -371,6 +462,7 @@ def record_generator():
                 sample.pop("sampleType")
             record["sample"] = sample
 
+        with _logged(record["identifier"], "Publications"):
             # tables.Publications -- helper function to create citations
             pmid_list = [hit.pop("pmid") for hit in record["tables"]["Publications"]]
 
@@ -380,6 +472,7 @@ def record_generator():
                 else:
                     record["pmids"] = ",".join(pmid_list)
 
+        with _logged(record["identifier"], "DownloadVersion"):
             # tables.DowloadVersion
             date_dict = {
                 "JAN": "01",
@@ -403,15 +496,22 @@ def record_generator():
                 if month in date_dict.keys():
                     new_date = date.split("-")[0] + "-" + date_dict[month] + "-" + date.split("-")[2]
                     distr_dic[new_date] = hit
-            recent_date = sorted(
+            release_dates = sorted(
                 [datetime.datetime.strptime(date, "%Y-%m-%d").date().isoformat() for date in distr_dic]
-            )[-1]
-            record["distribution"] = {
-                "@type": "DataDownload",
-                "dateModified": recent_date,
-                "name": distr_dic[recent_date].pop("dataset_name"),
-            }
+            )
+            if release_dates:
+                # first release (Version 1) and latest release
+                record["datePublished"] = release_dates[0]
+                recent_date = release_dates[-1]
+                record["distribution"] = {
+                    "@type": "DataDownload",
+                    "dateModified": recent_date,
+                    "name": distr_dic[recent_date].pop("dataset_name"),
+                }
+                if download_url := (record["attributes"].get("bulk_download_url") or {}).get("url"):
+                    record["distribution"]["contentUrl"] = "https://clinepidb.org" + download_url
 
+        with _logged(record["identifier"], "Contacts"):
             # tables.Contacts -- multiple
             record["author"] = [
                 {
@@ -422,20 +522,49 @@ def record_generator():
                 for hit in record["tables"]["Contacts"]
             ]
 
+        with _logged(record["identifier"], "HyperLinks"):
             # tables.HyperLinks
             hl_list = []
+            nct_ids = []
             for dict_ in record["tables"]["HyperLinks"]:
                 # TODO DO WE NEED TO CAPTURE THE URL?
                 # url_ = dict_.pop("url")
                 dict_.pop("url")
                 hl_url = dict_["hyper_link"].pop("url")
                 if "NCT" in hl_url:
-                    hl_list.append({"@type": "CreativeWork", "identifier": hl_url.split("/")[-1], "url": hl_url})
+                    hl = {"@type": "CreativeWork", "identifier": hl_url.split("/")[-1], "url": hl_url}
                 else:
-                    hl_list.append({"@type": "CreativeWork", "url": hl_url})
+                    hl = {"@type": "CreativeWork", "url": hl_url}
+                if dict_.get("text"):
+                    hl["name"] = dict_["text"]
+                hl_list.append(hl)
+                nct_ids += _NCT_ID.findall(hl_url)
 
-            record["isBasedOn"] = hl_list
+            if hl_list:
+                record["isBasedOn"] = hl_list
+            nct_ids = list(dict.fromkeys(nct_ids))
+            if nct_ids:
+                record["nctid"] = nct_ids[0] if len(nct_ids) == 1 else nct_ids
 
+        with _logged(record["identifier"], "isRelatedTo"):
+            # tables.AssociatedDatasets: other ClinEpiDB studies sharing a publication; keep current, distinct ones
+            related = {}
+            for hit in record["tables"]["AssociatedDatasets"]:
+                related_id = hit.get("associated_dataset_id")
+                if related_id in study_ids and related_id != record["identifier"] and related_id not in related:
+                    related[related_id] = {"@type": "Dataset", "identifier": related_id, "url": STUDY_URL + related_id}
+                    if hit.get("display_name"):
+                        related[related_id]["name"] = _strip_tags(hit["display_name"])
+            # attributes.AdditionalData: HTML links to related data on other sites
+            for href, text in _ANCHOR.findall(record["attributes"].get("AdditionalData") or ""):
+                if href not in related:
+                    related[href] = {"@type": "CreativeWork", "url": href}
+                    if _strip_tags(text):
+                        related[href]["name"] = _strip_tags(text)
+            if related:
+                record["isRelatedTo"] = list(related.values())
+
+        with _logged(record["identifier"], "variableMeasured"):
             # Get variableMeasured
             eda_study_id = record["attributes"]["eda_study_id"]
             study_url = "https://clinepidb.org/eda/studies/%s" % eda_study_id
@@ -445,10 +574,9 @@ def record_generator():
             study_response = requests.get(study_url, headers=headers, cookies=cookies)
             study_data = study_response.json()
             variableMeasured = get_variableMeasured(study_data["study"]["rootEntity"])
-            record["variableMeasured"] = variableMeasured
-
-        except Exception as e:
-            logger.error("identifier:" + record["identifier"] + ": " + str(e))
+            # the same variable can be listed under more than one entity
+            variableMeasured = {(term.get("identifier"), term["name"]): term for term in variableMeasured}
+            record["variableMeasured"] = list(variableMeasured.values())
 
         # Remove excess data
         record.pop("attributes")

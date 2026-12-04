@@ -3,14 +3,19 @@ Study_Design,measurementTechnique
 description,description
 summary,description
 WHO,keywords
-Participant_Type,keywords
+Age,sample.developmentalStage
 Country,spatialCoverage
-study_access,conditionOfAccess
+study_access,conditionsOfAccess
 Years,temporalCoverage
 disease,healthCondition
 Publications,citation
-release_date,distribution.dateModified
+release_date,"distribution.dateModified, datePublished"
 dataset_name,distribution.name
+bulk_download_url,distribution.contentUrl
 contact_name,author.name
 Contacts,affiliation
-HyperLinks,isBasedOn.url
+HyperLinks,"isBasedOn.url, isBasedOn.name, nctid"
+AssociatedDatasets,isRelatedTo
+AdditionalData,isRelatedTo
+short_attribution,creditText
+policy_url,usageInfo.url
