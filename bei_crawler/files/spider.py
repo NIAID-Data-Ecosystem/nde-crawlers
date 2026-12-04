@@ -142,25 +142,21 @@ class BeiSpider(scrapy.Spider):
             elif output[key] != value:
                 output[key] += " " + value
 
-        for key, element_id in (("title", "lblTitle"), ("category", "lblTemplateName")):
-            text = self.clean_texts(
-                [response.xpath(f'string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_{element_id}"])').get()]
-            )
-            if text:
-                output[key] = text[0]
+        if title := self.clean_texts(
+            [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTitle"])').get()]
+        ):
+            output["title"] = title[0]
 
         tables = (
             '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
             ' | //*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblPSItemDetails"]'
         )
-        for key, label in (("references", "References:"), ("publications", "Publications Citing this Reagent:")):
-            cells = response.xpath(
-                f'({tables})//tr[td/*[contains(@style, "float: right")][normalize-space()=$label]]/td[last()]',
-                label=label,
-            )
-            blocks = [block for cell in cells for block in self.cell_blocks(cell)]
-            if blocks:
-                output[key] = blocks
+        cells = response.xpath(
+            f'({tables})//tr[td/*[contains(@style, "float: right")][normalize-space()=$label]]/td[last()]',
+            label="Publications Citing this Reagent:",
+        )
+        if publications := [block for cell in cells for block in self.cell_blocks(cell)]:
+            output["publications"] = publications
 
         links = [
             {"url": a.xpath("@href").get().strip(), "text": " ".join(self.clean_texts(a.xpath(".//text()").getall()))}

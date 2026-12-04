@@ -37,8 +37,8 @@ def insert_value(d, key, value, extend=False):
 
 PMID_RE = re.compile(r"PubMed:\s*(\d+)")
 DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+")
-# NCBI record pages linked from the item tables; a BioSample link is the sample itself.
-NCBI_RECORD_RE = re.compile(r"ncbi\.nlm\.nih\.gov/(?:(biosample)|nuccore|nucleotide|bioproject|sra|Traces/sra)\b", re.I)
+# NCBI record pages linked from the item tables. A BioSample link can be another catalog item's isolate.
+NCBI_RECORD_RE = re.compile(r"ncbi\.nlm\.nih\.gov/(?:biosample|nuccore|nucleotide|bioproject|sra|Traces/sra)\b", re.I)
 ACCESSION_RE = re.compile(r"[A-Z]+_?\d+(?:\.\d+)?")
 
 
@@ -47,7 +47,8 @@ def storage_temperature(text):
     temperature = {"@type": "QuantitativeValue", "name": text}
     if match := re.fullmatch(r"(-?\d+)\s*°C", text):
         temperature.update(value=int(match[1]), unitText="°C")
-    elif match := re.match(r"(-?\d+)\s*°C or colder\b", text):
+    # Skip texts with a second temperature, e.g. "-20°C or colder, and -80°C after reconstitution".
+    elif text.count("°C") == 1 and (match := re.match(r"(-?\d+)\s*°C or colder\b", text)):
         temperature.update(maxValue=int(match[1]), unitText="°C")
     elif match := re.fullmatch(r"(-?\d+)\s*°C to (-?\d+)\s*°C", text):
         low, high = sorted((int(match[1]), int(match[2])))
@@ -56,7 +57,7 @@ def storage_temperature(text):
 
 
 def publication(text):
-    """Citation object for one reference or citing publication."""
+    """Citation object for one citing publication."""
     entry = {"@type": "CreativeWork", "citation": text}
     if match := PMID_RE.search(text):
         entry["pmid"] = match[1]
@@ -93,14 +94,11 @@ class BeiItemProcessorPipeline:
         if name := item.get("Organism:"):
             insert_value(output, "species", {"@type": "DefinedTerm", "name": name})
 
-        # Page title is "<catalog number> <organism>, <product name>".
+        # Page title is the catalog number followed by the product title.
         if name := re.sub(rf"^{re.escape(_id)}\s*", "", item.get("title", ""), flags=re.I):
             insert_value(output, "name", name)
         elif name := item.get("Product Name:") or item.get("Designations:"):
             insert_value(output, "name", name)
-
-        if category := item.get("category"):
-            insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": category.strip("() ")})
 
         if keywords := item.get("Biosafety Level:"):
             try:
@@ -142,28 +140,15 @@ class BeiItemProcessorPipeline:
         if license := item.get("Restrictions On Use:"):
             insert_value(output, "license", license)
 
-        # References with a PubMed id go to `pmids`; the hub's citations stage builds those citations.
-        pmids = []
-        for text in item.get("references", []):
-            if text := re.sub(r"^\d+\.\s*", "", text):
-                if found := PMID_RE.findall(text):
-                    pmids += [pmid for pmid in found if pmid not in pmids]
-                else:
-                    insert_value(output, "citation", publication(text))
-        if pmids:
-            output["pmids"] = ",".join(pmids)
-
         for link in item.get("links", []):
-            if not (match := NCBI_RECORD_RE.search(link["url"])):
-                continue
-            link_url = re.sub(r"^http://", "https://", link["url"])
-            if match[1]:
-                insert_value(output, "sameAs", link_url)
-            else:
-                related = {"@type": "CreativeWork", "url": link_url}
+            if NCBI_RECORD_RE.search(link["url"]):
+                related = {"@type": "CreativeWork", "url": re.sub(r"^http://", "https://", link["url"])}
                 if ACCESSION_RE.fullmatch(link["text"]):
                     related["identifier"] = link["text"]
                 insert_value(output, "isRelatedTo", related)
+
+        if credit_text := item.get("References:"):
+            insert_value(output, "creditText", credit_text, extend=True)
 
         if description := item.get("Description:"):
             insert_value(output, "description", description, extend=True)
@@ -182,6 +167,9 @@ class BeiItemProcessorPipeline:
 
         if experimental_purpose := item.get("Functional Activity:"):
             insert_value(output, "experimentalPurpose", experimental_purpose)
+
+        if citation := item.get("References:"):
+            insert_value(output, "isBasedOn", {"@type": "CreativeWork", "citation": citation})
 
         if identifiers := item.get("Components:"):
             identifiers = identifiers.split(",")
