@@ -99,13 +99,6 @@ Parser output before the hub pipeline (the hub resolves `pmids`, `species` and `
             "name": "Plasmodium vivax PvW1"
         }
     ],
-    "distribution": [
-        {
-            "@type": "DataDownload",
-            "name": "Download Genome Data from PlasmoDB",
-            "contentUrl": "https://veupathdb.org/veupathdb/app/downloads/Current_Release/PvivaxPvW1"
-        }
-    ],
     "isBasedOn": [
         {
             "@type": "CreativeWork",

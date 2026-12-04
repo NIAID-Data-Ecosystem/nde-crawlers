@@ -10,14 +10,13 @@ import requests
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
-# WDK writes site-relative links with an /a/ prefix for the webapp.
 WEBAPP_URL = "https://veupathdb.org/veupathdb"
 TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
 ACCESSION_PATTERN = re.compile(
     r"^(PRJ[DEN][A-Z]\d+|GC[AF]_\d+(?:\.\d+)?|G(?:SE|PL|DS)\d+|[DES]R[APRSX]\d+|SAM[DEN][A-Z]?\d+|[AE]-[A-Z]{4}-\d+)$"
 )
-# eupath_release of datasets loaded before release tracking.
-PLACEHOLDER_RELEASE_DATE = "2005-01-01"
+# Hosts of the NCBI and EBI archive records VEuPathDB loads data from.
+ARCHIVE_HOST_PATTERN = re.compile(r"(^|\.)(ncbi\.nlm\.nih\.gov|ncbi\.nih\.gov|ebi\.ac\.uk)$")
 
 
 def _strip_tags(text):
@@ -117,10 +116,9 @@ def record_generator():
         if description := "\n\n".join(part for part in (summary, description) if part):
             _record_dict["description"] = description
 
-        newcategory = _record_dict["attributes"].pop("newcategory")
-        if technique := _record_dict["attributes"].pop("type") or newcategory:
+        if technique := _record_dict["attributes"].pop("type"):
             _record_dict["measurementTechnique"] = {"@type": "DefinedTerm", "name": technique}
-        if newcategory:
+        if newcategory := _record_dict["attributes"].pop("newcategory"):
             _record_dict["keywords"] = [newcategory]
 
         if short_name := _strip_tags(_record_dict["attributes"].pop("short_display_name") or ""):
@@ -184,16 +182,6 @@ def record_generator():
             except Exception:
                 logging.debug("[INFO] BAD DATE FROM _record_dict['tables']['Version']: %s" % published_dates)
 
-        # attributes.eupath_release ("<date>, UniDB <n>") when no Version date parses
-        if "datePublished" not in _record_dict:
-            release_date = (_record_dict["attributes"]["eupath_release"] or "").split(",")[0].split(" ")[0]
-            try:
-                release_date = datetime.datetime.strptime(release_date, "%Y-%m-%d").date().isoformat()
-                if release_date != PLACEHOLDER_RELEASE_DATE:
-                    _record_dict["datePublished"] = release_date
-            except ValueError:
-                logging.debug("[INFO] BAD DATE FROM _record_dict['attributes']['eupath_release']: %s" % release_date)
-
         # organism "ALL" marks reference resources that span all organisms
         species = [
             {"@type": "DefinedTerm", "name": hit["organism"]}
@@ -203,26 +191,22 @@ def record_generator():
         if species:
             _record_dict["species"] = species
 
-        # tables.References: download directories
-        distribution = [
-            {"@type": "DataDownload", "name": hit["text"], "contentUrl": WEBAPP_URL + hit["url"][len("/a") :]}
-            for hit in _record_dict["tables"]["References"]
-            if hit["link_type"] == "genomicsInternal" and (hit["url"] or "").startswith("/a/app/downloads/")
-        ]
+        # tables.HyperLinks: NCBI/EBI archive records go to isBasedOn, other links stay in distribution
+        # tables.GenomeHistory: the current INSDC assembly
+        is_based_on = []
+        distribution = []
+        for hit in _record_dict["tables"]["HyperLinks"]:
+            if hit["url"] and ARCHIVE_HOST_PATTERN.search(urlparse(hit["url"]).netloc.lower()):
+                work = {"@type": "CreativeWork", "url": hit["url"]}
+                if hit["text"]:
+                    work["name"] = hit["text"]
+                if accession := _accession(hit["url"]):
+                    work["identifier"] = accession
+                is_based_on.append(work)
+            else:
+                distribution.append({"@type": "DataDownload", "name": hit["text"], "url": hit["url"]})
         if distribution:
             _record_dict["distribution"] = distribution
-
-        # tables.HyperLinks: external source records; tables.GenomeHistory: the current INSDC assembly
-        is_based_on = []
-        for hit in _record_dict["tables"]["HyperLinks"]:
-            if not hit["url"]:
-                continue
-            work = {"@type": "CreativeWork", "url": hit["url"]}
-            if hit["text"]:
-                work["name"] = hit["text"]
-            if accession := _accession(hit["url"]):
-                work["identifier"] = accession
-            is_based_on.append(work)
         assemblies = [
             hit
             for hit in _record_dict["tables"]["GenomeHistory"]
