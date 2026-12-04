@@ -4,6 +4,7 @@ import math
 import dateutil.parser
 import regex as re
 from utils.sex import _parse_mf_list, extract_sex, find_sex_number_map
+from utils.validate import PLACEHOLDER_TERMS
 
 try:
     from config import logger
@@ -57,6 +58,26 @@ NDE_OBJECT_EXTRAS = {
     "spatialCoverage": {"locationType": "collection"},
 }
 
+# Characteristic values that name no term for the field: placeholders and the control
+# groups of disease and infection characteristics. GSM records keep them in additionalProperty.
+NON_TERM_VALUES = {
+    "cellType": PLACEHOLDER_TERMS,
+    "healthCondition": PLACEHOLDER_TERMS
+    | {"control", "healthy", "healthy control", "normal control", "untreated", "wild type", "wt"},
+    "infectiousAgent": PLACEHOLDER_TERMS
+    | {
+        "control",
+        "mock",
+        "mock infected",
+        "mock-infected",
+        "no infection",
+        "non-infected",
+        "not infected",
+        "uninfected",
+        "untreated",
+    },
+}
+
 # Units for the quantity-valued subproperties in mapping_dict.json, used when the
 # value itself carries no unit. QuantitativeValue requires unitText.
 SAMPLE_QUANTITY_UNITS = {
@@ -69,7 +90,9 @@ SAMPLE_QUANTITY_UNITS = {
 DEVELOPMENTAL_STAGE_UNITS = {
     "age(years)": "years",
     "age_(days)": "days",
+    "age_(month)": "months",
     "age_(weeks)": "weeks",
+    "age_(yr)": "years",
     "age_(yrs)": "years",
 }
 
@@ -386,6 +409,10 @@ def _parse_sex(subproperty, value, mapping):
     if isinstance(value, str):
         value = value.strip().lower()
 
+    # GEO submitters use "gender" as often as "sex".
+    if subproperty == "gender":
+        subproperty = "sex"
+
     if subproperty not in _SEX_SUBPROPERTIES:
         return None
 
@@ -438,9 +465,15 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
         subproperty = re.sub(r"\s+", "_", subproperty.strip().lower())
         if subproperty in sample_mapping:
             k, v = sample_mapping[subproperty]
+            if v == "subproperty":
+                # k receives only the tag name; keep the value as well.
+                as_additional_property(output, subproperty, field_value)
             if v:
                 v = subproperty if v == "subproperty" else field_value
                 if k in nde_mapping and nde_mapping[k][0] == "object":
+                    if v.casefold() in NON_TERM_VALUES.get(k, ()):
+                        as_additional_property(output, subproperty, v)
+                        continue
                     if k == "sampleQuantity":
                         d = build_quantity(subproperty, v, SAMPLE_QUANTITY_UNITS)
                         if d is None or d is OUT_OF_RANGE:
@@ -521,6 +554,8 @@ def parse_series_sample_characteristics(output, value, sample_mapping, nde_mappi
             if v:
                 v = subproperty if v == "subproperty" else field_value
                 if k in nde_mapping and nde_mapping[k][0] == "object":
+                    if v.casefold() in NON_TERM_VALUES.get(k, ()):
+                        continue
                     if k == "sampleQuantity":
                         d = build_quantity(subproperty, v, SAMPLE_QUANTITY_UNITS)
                         if d is None or d is OUT_OF_RANGE:

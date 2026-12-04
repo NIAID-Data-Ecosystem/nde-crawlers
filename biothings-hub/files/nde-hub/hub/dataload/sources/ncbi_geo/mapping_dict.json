@@ -30228,8 +30228,8 @@
     null
   ],
   "cell_line": [
-    "additionalProperty",
-    null
+    "cellType",
+    "value"
   ],
   "cell_line(s)": [
     "additionalProperty",
@@ -31564,8 +31564,8 @@
     null
   ],
   "cell_subtype": [
-    "additionalProperty",
-    null
+    "cellType",
+    "value"
   ],
   "cell_subtype/info": [
     "additionalProperty",
@@ -31760,8 +31760,8 @@
     null
   ],
   "cell_type": [
-    "additionalProperty",
-    null
+    "cellType",
+    "value"
   ],
   "cell_type(s)": [
     "additionalProperty",
@@ -51016,8 +51016,8 @@
     null
   ],
   "dev_stage": [
-    "additionalProperty",
-    null
+    "developmentalStage",
+    "value"
   ],
   "dev_stage(boyes_et_al._plant_cell_2001)": [
     "additionalProperty",
@@ -51340,8 +51340,8 @@
     null
   ],
   "developmental_stage": [
-    "additionalProperty",
-    null
+    "developmentalStage",
+    "value"
   ],
   "developmental_stage(days_past_sown)": [
     "additionalProperty",
@@ -54320,8 +54320,8 @@
     null
   ],
   "disease_state": [
-    "additionalProperty",
-    null
+    "healthCondition",
+    "value"
   ],
   "disease_state/diagnosis": [
     "additionalProperty",
@@ -129308,8 +129308,8 @@
     null
   ],
   "pathogen": [
-    "additionalProperty",
-    null
+    "infectiousAgent",
+    "value"
   ],
   "pathogen-stimulation": [
     "additionalProperty",
@@ -202988,19 +202988,19 @@
     "value"
   ],
   "breed": [
-    "species",
-    "value"
+    "additionalProperty",
+    null
   ],
   "cultivar": [
-    "species",
-    "value"
+    "additionalProperty",
+    null
   ],
   "speciescommonname": [
     "species",
     "value"
   ],
   "strain": [
-    "species",
+    "associatedGenotype",
     "value"
   ],
   "time": [
@@ -203028,12 +203028,12 @@
     "subproperty"
   ],
   "age_(month)": [
-    "variableMeasured",
-    "subproperty"
+    "developmentalStage",
+    "value"
   ],
   "age_(yr)": [
-    "variableMeasured",
-    "subproperty"
+    "developmentalStage",
+    "value"
   ],
   "ageatsexualmaturityyears": [
     "variableMeasured",
@@ -203692,8 +203692,8 @@
     "subproperty"
   ],
   "gender": [
-    "variableMeasured",
-    "subproperty"
+    "additionalProperty",
+    null
   ],
   "gender_(1=male,_2=female)": [
     "variableMeasured",
@@ -203828,8 +203828,8 @@
     "subproperty"
   ],
   "infection": [
-    "variableMeasured",
-    "subproperty"
+    "infectiousAgent",
+    "value"
   ],
   "inferred_cell_type": [
     "variableMeasured",

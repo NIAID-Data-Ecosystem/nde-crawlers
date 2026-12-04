@@ -48,18 +48,19 @@ def build_species(names, taxids):
 _BIOPROJECT_ACCESSION = re.compile(r"\bPRJ[A-Z]{2}\d+\b")
 
 
-def build_bioprojects(relations, series_title=None):
+def build_bioprojects(relations, series_title=None, gp_ids=None):
     """isBasedOn entries for the BioProjects a series lists in !Series_relation.
 
-    "BioProject: https://www.ncbi.nlm.nih.gov/bioproject/PRJNA254351". The
+    "BioProject: https://www.ncbi.nlm.nih.gov/bioproject/PRJNA254351"; some
+    series give the bare accession in !Series_gp_id instead. The
     entries match the NCBI SRA crawler's, so a project's GEO series, SRA study
     and BioProject records all name it the same way. A series lists the
     BioProject GEO registered for it, which carries the series title; umbrella
     projects such as ENCODE's aren't listed there.
     """
-    if not relations:
-        return []
-    relations = relations if isinstance(relations, list) else [relations]
+    relations = relations if isinstance(relations, list) else [relations] if relations else []
+    gp_ids = gp_ids if isinstance(gp_ids, list) else [gp_ids] if gp_ids else []
+    relations = relations + [f"BioProject: {gp_id}" for gp_id in gp_ids]
 
     bioprojects = []
     for relation in relations:
@@ -81,6 +82,18 @@ def build_bioprojects(relations, series_title=None):
             if entry not in bioprojects:
                 bioprojects.append(entry)
     return bioprojects
+
+
+def sample_type_names(sample_type):
+    """!Sample_type values that name a sample type; "SRA" marks a sequencing submission."""
+    names = sample_type if isinstance(sample_type, list) else [sample_type] if sample_type else []
+    return [name for name in names if name != "SRA"]
+
+
+# !Sample_relation labels followed by the sample's URL in that NCBI database.
+SAME_AS_RELATIONS = ("BioSample: ", "SRA: ")
+
+FILE_URL_SCHEMES = ("ftp://", "http://", "https://")
 
 
 # The only GSM fields a parent GSE document reads. Keep in sync with
@@ -206,11 +219,8 @@ def parse_gsm(data_folder):
             except Exception as e:
                 logger.warning(f"Error parsing date '{date_modified}': {e}")
 
-        if sample_type := item.get("!Sample_type"):
-            if isinstance(sample_type, list):
-                output["sampleType"] = [{"name": s, "@type": "DefinedTerm"} for s in sample_type]
-            else:
-                output["sampleType"] = [{"name": sample_type, "@type": "DefinedTerm"}]
+        if sample_types := sample_type_names(item.get("!Sample_type")):
+            output["sampleType"] = [{"name": s, "@type": "DefinedTerm"} for s in sample_types]
 
         if description := item.get("!Sample_description"):
             if isinstance(description, list):
@@ -228,6 +238,11 @@ def parse_gsm(data_folder):
             output["author"] = {"@type": "Person", "name": get_full_name(author)}
             if affiliation := item.get("!Sample_contact_institute"):
                 output["author"]["affiliation"] = {"@type": "Organization", "name": affiliation}
+
+        for key in sorted(k for k in item if k.startswith("!Sample_biomaterial_provider_ch")):
+            providers = item[key] if isinstance(item[key], list) else [item[key]]
+            for provider in providers:
+                insert_value(output, "collector", {"@type": "Organization", "name": provider})
 
         species = []
         for key in sorted(k for k in item if k.startswith("!Sample_organism_ch")):
@@ -271,8 +286,10 @@ def parse_gsm(data_folder):
             else:
                 output["sampleType"].append({"name": sample_type, "@type": "DefinedTerm"})
 
-        if same_as := item.get("!Sample_relation"):
-            output["sameAs"] = same_as
+        if relations := item.get("!Sample_relation"):
+            relations = relations if isinstance(relations, list) else [relations]
+            if same_as := [r.split(": ", 1)[1] for r in relations if r.startswith(SAME_AS_RELATIONS)]:
+                output["sameAs"] = same_as
 
         if is_basis_for := item.get("!Sample_series_id"):
             if isinstance(is_basis_for, list):
@@ -308,11 +325,10 @@ def parse_gsm(data_folder):
                     output["sampleProcess"] = sample_process
 
             if key.startswith("!Sample_supplementary_file"):
-                if isinstance(value, list):
-                    for v in value:
+                for v in value if isinstance(value, list) else [value]:
+                    # GEO writes NONE for a sample without files.
+                    if v.startswith(FILE_URL_SCHEMES):
                         insert_value(output, "distribution", {"@type": "DataDownload", "contentUrl": v})
-                else:
-                    insert_value(output, "distribution", {"@type": "DataDownload", "contentUrl": value})
 
         yield output
 
@@ -361,12 +377,8 @@ def parse_series_sample(item, sample, sample_mapping, nde_mapping, sex_mapping):
         "url",
         "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + item.get("!Sample_geo_accession"),
     )
-    if sample_type := item.get("!Sample_type"):
-        if isinstance(sample_type, list):
-            for s in sample_type:
-                insert_value(sample_elements, "sampleType", {"name": s, "@type": "DefinedTerm"})
-        else:
-            insert_value(sample_elements, "sampleType", {"name": sample_type, "@type": "DefinedTerm"})
+    for s in sample_type_names(item.get("!Sample_type")):
+        insert_value(sample_elements, "sampleType", {"name": s, "@type": "DefinedTerm"})
 
     if sample_type := item.get("!Sample_library_source"):
         if isinstance(sample_type, list):
@@ -504,6 +516,13 @@ def parse_gse(data_folder):
                 output["author"] = [{"@type": "Person", "name": get_full_name(a)} for a in authors]
             else:
                 output["author"] = [{"@type": "Person", "name": get_full_name(authors)}]
+        elif contacts := item.get("!Series_contact_name"):
+            # Series without contributors, such as SuperSeries, name only the submitting contact.
+            contacts = contacts if isinstance(contacts, list) else [contacts]
+            output["author"] = [{"@type": "Person", "name": get_full_name(c)} for c in contacts]
+            if isinstance(institute := item.get("!Series_contact_institute"), str):
+                for author in output["author"]:
+                    author["affiliation"] = {"@type": "Organization", "name": institute}
 
         if institutes := item.get("!Series_contact_institute"):
             if isinstance(institutes, list):
@@ -511,10 +530,31 @@ def parse_gse(data_folder):
             else:
                 output["sdPublisher"] = [{"@type": "Organization", "name": institutes}]
 
+        if files := item.get("!Series_supplementary_file"):
+            files = files if isinstance(files, list) else [files]
+            downloads = [{"@type": "DataDownload", "contentUrl": f} for f in files if f.startswith(FILE_URL_SCHEMES)]
+            if downloads:
+                output["distribution"] = [output["distribution"], *downloads]
+
         if species := build_species(item.get("!Series_platform_organism"), item.get("!Series_platform_taxid")):
             output["species"] = species
 
-        if bioprojects := build_bioprojects(item.get("!Series_relation"), output.get("name")):
+        if bioprojects := build_bioprojects(
+            item.get("!Series_relation"), output.get("name"), item.get("!Series_gp_id")
+        ):
             output["isBasedOn"] = bioprojects
+
+        if relations := item.get("!Series_relation"):
+            relations = relations if isinstance(relations, list) else [relations]
+            # "SubSeries of: GSE248798" names the SuperSeries this series belongs to.
+            if superseries := [r.split(": ", 1)[1] for r in relations if r.startswith("SubSeries of: ")]:
+                output["isPartOf"] = [
+                    {
+                        "@type": "Dataset",
+                        "identifier": acc,
+                        "url": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + acc,
+                    }
+                    for acc in superseries
+                ]
 
         yield output
