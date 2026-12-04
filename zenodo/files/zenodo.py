@@ -35,17 +35,29 @@ MAX_FAILED_RECORDS = 1000
 # DataCite kernel-4 namespace, used as an ElementTree tag prefix.
 NS = "{http://datacite.org/schema/kernel-4}"
 
-# DataCite relationType -> (NDE field, @type of the related work)
+# DataCite relationType -> NDE field
 RELATIONS = {
-    "IsCitedBy": ("citedBy", "ScholarlyArticle"),
-    "IsSupplementTo": ("citation", "ScholarlyArticle"),
-    "IsDescribedBy": ("citation", "ScholarlyArticle"),
-    "IsDocumentedBy": ("citation", "ScholarlyArticle"),
-    "IsDerivedFrom": ("isBasedOn", "CreativeWork"),
-    "IsCompiledBy": ("isBasedOn", "CreativeWork"),
-    "IsSourceOf": ("isBasisFor", "CreativeWork"),
-    "HasPart": ("hasPart", "CreativeWork"),
-    "IsPartOf": ("isPartOf", "CreativeWork"),
+    "IsCitedBy": "citedBy",
+    "IsSupplementTo": "citation",
+    "IsDescribedBy": "citation",
+    "IsDocumentedBy": "citation",
+    "IsDerivedFrom": "isBasedOn",
+    "IsCompiledBy": "isBasedOn",
+    "IsSourceOf": "isBasisFor",
+    "HasPart": "hasPart",
+}
+# resourceTypeGeneral values of Zenodo's publication resource types
+PUBLICATION_TYPES = {
+    "Book",
+    "BookChapter",
+    "ConferencePaper",
+    "ConferenceProceeding",
+    "Dissertation",
+    "JournalArticle",
+    "Preprint",
+    "Report",
+    "Standard",
+    "Text",
 }
 # Fields whose index mapping has `doi`; the others take a DOI as `identifier`.
 DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
@@ -121,13 +133,16 @@ def _iso_date(value):
 
 
 def _temporal_coverage(root):
-    """Return TemporalIntervals from the Collected and Valid dates (EDTF dates or ranges)."""
+    """Return TemporalIntervals from Collected dates and ranges and from Valid ranges (EDTF)."""
     intervals = []
     for el in root.findall(f".//{NS}dates/{NS}date"):
         date_type = el.get("dateType")
         if date_type not in ("Collected", "Valid") or not el.text:
             continue
         start, sep, end = el.text.partition("/")
+        # a single Valid date is often the publication or validation date
+        if date_type == "Valid" and not sep:
+            continue
         interval = {"@type": "TemporalInterval"}
         if start_date := _iso_date(start):
             interval["startDate"] = start_date
@@ -161,6 +176,15 @@ def _spatial_coverage(root):
         if len(place) > 1:
             places.append(place)
     return places
+
+
+def _is_publication(general, id_type, value):
+    """True for a work typed as a publication, or an untyped non-Zenodo DOI, PMID or arXiv id."""
+    if general:
+        return general in PUBLICATION_TYPES
+    if id_type == "DOI":
+        return not DOI_PREFIX.sub("", value).lower().startswith("10.5281/zenodo.")
+    return id_type in ("PMID", "arXiv")
 
 
 def _related_work(id_type, value, field, work_type):
@@ -356,15 +380,22 @@ def build_doc(content, record_id, types, missing_types):
         elif right_uri:
             output["license"] = right_uri
 
-    # citation, citedBy, isBasedOn, isBasisFor, hasPart, isPartOf
+    # citation, citedBy, isBasedOn, isBasisFor, hasPart
     related = {}
     pmids = []
     for rel in root.findall(f".//{NS}relatedIdentifier"):
         value = (rel.text or "").strip()
-        if rel.get("relationType") not in RELATIONS or not value or "https://zenodo.org/communities/" in value:
+        if rel.get("relationType") not in RELATIONS or not value:
             continue
-        field, work_type = RELATIONS[rel.get("relationType")]
+        field = RELATIONS[rel.get("relationType")]
         id_type = rel.get("relatedIdentifierType")
+        general = rel.get("resourceTypeGeneral")
+        if field == "citation" and not _is_publication(general, id_type, value):
+            continue
+        if general:
+            work_type = "ScholarlyArticle" if general in PUBLICATION_TYPES else "CreativeWork"
+        else:
+            work_type = "ScholarlyArticle" if field in ("citation", "citedBy") else "CreativeWork"
         # the citations stage turns `pmids` into full citations
         if field == "citation" and id_type == "PMID" and value.isdigit():
             pmids.append(value)
