@@ -210,10 +210,8 @@ def parse():
                         category_list.append(label)
                 output["keywords"] = category_list
 
-            # publish_date is the latest version's; datePublished takes the first version's.
             if publish_date := metadata.get("publish_date"):
-                version_dates = [v["publish_date"] for v in metadata.get("versions") or [] if v.get("publish_date")]
-                output["datePublished"] = parser.parse(min(version_dates, default=publish_date)).strftime("%Y-%m-%d")
+                output["datePublished"] = parser.parse(publish_date).strftime("%Y-%m-%d")
 
             # Same text as the landing page's citation (JSON-LD citation.text).
             credit_names = [
@@ -229,44 +227,31 @@ def parse():
                     f"Mendeley Data, v{dataset_version}, http://doi.org/{doi_id}"
                 )
 
-            is_based_on = []
             is_related_to = []
-            cited_by = []
             if related_links := metadata.get("related_links"):
                 for link in related_links:
                     link_url = link.get("href") or link.get("url")
-                    # Links to the dataset's own draft only open with a share token.
+                    # Links to the dataset's own draft redirect to the Mendeley sign-in page.
                     if link_url and f"/datasets/{mendeley_id}/draft" in link_url:
                         continue
                     # A related link is not necessarily an article, and Mendeley's
                     # own link type ("html", "pdf", ...) is not a schema @type, so
                     # keep it in additionalType.
                     link_obj = {"@type": "CreativeWork"}
-                    link_type = link.get("type")
-                    if link_type:
+                    if link_type := link.get("type"):
                         link_obj["additionalType"] = link_type
                     if link_url:
                         link_obj["url"] = link_url
-                    rel = link.get("rel")
-                    if rel == "derived_from":
-                        # isBasedOn.additionalType is mapped as a DefinedTerm object.
-                        if link_type:
-                            link_obj["additionalType"] = {"@type": "DefinedTerm", "name": link_type}
-                        is_based_on.append(link_obj)
-                    elif rel == "related_to":
+                    # derived_from and source_of stay in citation: the landing page and
+                    # Mendeley's DataCite export state their direction oppositely.
+                    if link.get("rel") == "related_to":
                         is_related_to.append(link_obj)
-                    elif rel == "source_of":
-                        cited_by.append(link_obj)
                     else:
                         citation_list.append(link_obj)
             if citation_list:
                 output["citation"] = citation_list
-            if is_based_on:
-                output["isBasedOn"] = is_based_on
             if is_related_to:
                 output["isRelatedTo"] = is_related_to
-            if cited_by:
-                output["citedBy"] = cited_by
 
             if created_on := metadata.get("created_on"):
                 output["dateCreated"] = parser.parse(created_on).strftime("%Y-%m-%d")
@@ -274,13 +259,12 @@ def parse():
             if modified_on := metadata.get("modified_on"):
                 output["dateModified"] = parser.parse(modified_on).strftime("%Y-%m-%d")
 
-            # The API flags only embargoed and confidential datasets.
+            # The API flags only embargoed and confidential datasets. embargo_date stays set after
+            # the embargo ends. Confidential datasets (files by request to the author) get no value.
             embargo_date = metadata.get("embargo_date")
             if embargo_date and parser.parse(embargo_date).date() >= datetime.now(timezone.utc).date():
                 output["conditionsOfAccess"] = "Embargoed"
-            elif metadata.get("confidential"):
-                output["conditionsOfAccess"] = "Restricted"
-            else:
+            elif not metadata.get("confidential"):
                 output["conditionsOfAccess"] = "Open"
                 output["isAccessibleForFree"] = True
 
