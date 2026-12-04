@@ -364,9 +364,7 @@ def parse_sample(sample):
             if is_null(value):
                 continue
 
-            if key in ("biomaterial_provider", "animal_provider"):
-                insert_value(output, "collector", {"@type": "Organization", "name": value})
-            elif key in ("host", "host species"):
+            if key in ("host", "host species"):
                 clean_value, host_taxid = _split_taxonomy_id_bracket(value)
                 host_entry = {"@type": "DefinedTerm", "name": clean_value}
                 if host_taxid:
@@ -405,9 +403,9 @@ def parse_sample(sample):
                     insert_value(output, "dateCollected", value)
                 except (ValueError, TypeError):
                     logger.info(f"Failed to parse dateCollected: {value} for sample {_id}")
-            elif key in ("oxygenation_status_of_sample", "sample_storage_type"):
+            elif key == "oxygenation_status_of_sample":
                 insert_value(output, "sampleState", value)
-            elif key in ("sample_processing_method", "sample_preservation_medium"):
+            elif key == "sample_processing_method":
                 insert_value(output, "sampleProcess", value)
             elif key == "developmental_stage":
                 insert_value(output, "developmentalStage", {"@type": "DefinedTerm", "name": value})
@@ -514,7 +512,7 @@ def parse_sample(sample):
                 insert_value(output, "associatedPhenotype", parse_height(value))
             elif key == "phenotype":
                 insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": value})
-            elif key in ("age_at_surgery", "age_at_diagnosis"):
+            elif key == "age_at_surgery":
                 if age := find_age(value):
                     insert_value(
                         output,
