@@ -39,7 +39,7 @@ def _coerce_species_names(value):
     """Yield species name strings from OmicsDI's mixed shapes.
 
     The field arrives as a list, a string, or a string-ified list like
-    "['Homo sapiens']" depending on the upstream serializer. Normalize them
+    "['Homo sapiens']" (also as a list item, e.g. NODE) depending on the upstream serializer. Normalize them
     all to a plain iterable of stripped strings.
     """
     if value is None:
@@ -47,7 +47,7 @@ def _coerce_species_names(value):
     if isinstance(value, list):
         for v in value:
             if v:
-                yield str(v).strip()
+                yield from _coerce_species_names(v)
         return
     if isinstance(value, str):
         v = value.strip()
@@ -73,7 +73,41 @@ def _variable_measured_entry(value):
     name = str(value).strip()
     if not name or name.casefold() == "unknown":
         return None
-    return {"name": name}
+    return {"@type": "DefinedTerm", "name": name}
+
+
+# Placeholder values OmicsDI sends in keyword, tissue and disease lists.
+_PLACEHOLDERS = frozenset(
+    {"", "-", "n/a", "na", "none", "not applicable", "not available", "not provided", "not specified", "unknown"}
+)
+
+# cross_references keys holding PubMed ids, matched case-insensitively.
+_PUBMED_KEYS = frozenset({"pubmed", "pubmed_id", "pub_med", "pmid"})
+
+# ProteomeXchange supplies `sample` for these domains' records, and OmicsDI wins the build merge.
+_PROTEOMEXCHANGE_DOMAINS = frozenset({"pride", "jpost", "panorama"})
+
+# A MetaboLights contact name may end in an initial or start with a title, e.g. "Jose M. Carazo".
+_NAME_ABBREVIATION = re.compile(r"(?:^|\s)(?:[A-Z]{1,2}|Dr|Prof|Mr|Mrs|Ms)$")
+
+
+def _is_placeholder(value):
+    return not isinstance(value, str) or value.strip().casefold() in _PLACEHOLDERS
+
+
+def _split_metabolights_contact(value):
+    """Return (name, affiliation) from "Name. Affiliation. Address. e-mail phone."; drops address and e-mail."""
+    parts = [part.strip() for part in str(value).split(". ")]
+    name = parts.pop(0)
+    while parts and _NAME_ABBREVIATION.search(name):
+        name = f"{name}. {parts.pop(0)}"
+    name = name.rstrip(".").strip()
+    affiliation = parts[0].rstrip(".;").strip() if parts else ""
+    if "@" in name:
+        name = ""
+    if "@" in affiliation:
+        affiliation = ""
+    return name, affiliation
 
 
 def parse(record, dataset_name, _id, url):
@@ -92,7 +126,7 @@ def parse(record, dataset_name, _id, url):
         },
         "distribution": {
             "@type": "DataDownload",
-            "encodingFormat": "XML",
+            "encodingFormat": "application/json",
             "contentUrl": f"https://www.omicsdi.org/ws/dataset/{dataset_name}/{_id}",
         },
     }
@@ -121,6 +155,18 @@ def parse(record, dataset_name, _id, url):
 
     if name := record.get("name"):
         output["name"] = name
+
+    if dataset_name == "ega":
+        output["conditionsOfAccess"] = "Restricted"
+
+    view_count = (record.get("scores") or {}).get("viewCount")
+    if isinstance(view_count, int) and view_count > 0:
+        output["interactionStatistic"] = {
+            "@type": "InteractionCounter",
+            "name": "OmicsDI views",
+            "userInteractionCount": view_count,
+            "interactionType": {"@type": "Action", "name": "View", "url": "https://schema.org/ViewAction"},
+        }
 
     if dates := record.get("dates"):
         date_fields = {
@@ -167,18 +213,20 @@ def parse(record, dataset_name, _id, url):
         # Iterate over the keys and update `keywords_set`
         for key in keyword_keys:
             if keywords := additional.get(key):
-                keywords_set.update(keywords)
+                keywords_set.update(keyword.strip() for keyword in keywords if not _is_placeholder(keyword))
 
         def parse_authors(author_names, affiliation=None, orcid=None):
             authors = []
             for i, author_name in enumerate(author_names):
+                if _is_placeholder(author_name):
+                    continue
                 author = {"@type": "Person"}
                 author["name"] = author_name
+                affiliation_name = None
                 if affiliation:
-                    author["affiliation"] = {
-                        "@type": "Organization",
-                        "name": (affiliation[i] if len(affiliation) == len(author_names) else affiliation[0])
-                    }
+                    affiliation_name = affiliation[i] if len(affiliation) == len(author_names) else affiliation[0]
+                if affiliation_name and affiliation_name.strip():
+                    author["affiliation"] = {"@type": "Organization", "name": affiliation_name}
                 if orcid:
                     author["identifier"] = (
                         f"https://orcid.org/{orcid[i]}"
@@ -211,7 +259,12 @@ def parse(record, dataset_name, _id, url):
 
         if not authors:
             if author_names := additional.get("author"):
-                authors.extend(parse_authors(author_names))
+                if dataset_name == "metabolights_dataset":
+                    for contact in author_names:
+                        name, affiliation = _split_metabolights_contact(contact)
+                        authors.extend(parse_authors([name], [affiliation] if affiliation else None))
+                else:
+                    authors.extend(parse_authors(author_names))
 
         # List of keys to check in `additional`
         mt_keys = [
@@ -285,7 +338,7 @@ def parse(record, dataset_name, _id, url):
         # Iterate over the lookup dictionary
         for key, value in protocols.items():
             if additional.get(key):  # Check if the key exists in `additional`
-                mt.append(value)
+                mt.append({"@type": "DefinedTerm", **value})
 
         # Define a lookup dictionary for prefixes
         imaging_protocols = {
@@ -302,7 +355,7 @@ def parse(record, dataset_name, _id, url):
         # Iterate over the lookup dictionary
         for prefix, value in imaging_protocols.items():
             if any(key.startswith(prefix) and additional.get(key) for key in additional.keys()):
-                mt.append(value)
+                mt.append({"@type": "DefinedTerm", **value})
                 break
 
         if sameAs := additional.get("full_dataset_link"):
@@ -374,8 +427,23 @@ def parse(record, dataset_name, _id, url):
         for key in ["condition", "disease"]:
             if hc_names := additional.get(key):
                 for hc_name in hc_names:
-                    if hc_name:
+                    # "normal" marks Expression Atlas control groups.
+                    if not _is_placeholder(hc_name) and hc_name.strip().casefold() != "normal":
                         hc.append({"@type": "DefinedTerm", "name": hc_name})
+
+        if dataset_name not in _PROTEOMEXCHANGE_DOMAINS:
+            sample_element = {"@type": "Sample"}
+            for key, sample_field in (("tissue", "anatomicalStructure"), ("cell_type", "cellType")):
+                sample_names = {}
+                for sample_name in _coerce_species_names(additional.get(key)):
+                    if not _is_placeholder(sample_name):
+                        sample_names.setdefault(sample_name.casefold(), sample_name)
+                if sample_names:
+                    sample_element[sample_field] = [
+                        {"@type": "DefinedTerm", "name": sample_name} for sample_name in sample_names.values()
+                    ]
+            if len(sample_element) > 1:
+                output["sample"] = {"@type": "SampleCollection", "aggregateElement": sample_element}
 
         if description := additional.get("description"):
             if output.get("description"):
@@ -390,19 +458,22 @@ def parse(record, dataset_name, _id, url):
         if doi := additional.get("doi"):
             output["doi"] = doi
 
-        if funder_names := additional.get("funding"):
-            if identifiers := additional.get("funding_grand_id"):
-                if len(identifiers) == len(funder_names):
-                    pass
-                else:
-                    identifiers = None
-            else:
-                identifiers = None
-
-            for i, funder_name in enumerate(funder_names):
-                funding = {"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": funder_name}}
-                if identifiers:
-                    funding["identifier"] = identifiers[i]
+        funder_names = additional.get("funding") or []
+        grant_ids = additional.get("funding_grant_id") or []
+        if len(grant_ids) == len(funder_names):
+            grants = list(zip(funder_names, grant_ids))
+        elif len(funder_names) == 1 and grant_ids:
+            grants = [(funder_names[0], grant_id) for grant_id in grant_ids]
+        else:
+            grants = [(funder_name, None) for funder_name in funder_names]
+            grants += [(None, grant_id) for grant_id in grant_ids]
+        for funder_name, grant_id in grants:
+            funding = {"@type": "MonetaryGrant"}
+            if funder_name:
+                funding["funder"] = {"@type": "Organization", "name": funder_name}
+            if grant_id:
+                funding["identifier"] = grant_id
+            if len(funding) > 1:
                 funding_list.append(funding)
 
         if locations := additional.get("location"):
@@ -431,11 +502,36 @@ def parse(record, dataset_name, _id, url):
                 logger.error(f"Error parsing date for study_start_year: {e}")
 
     if cross_references := record.get("cross_references"):
-        if pmids := cross_references.get("pubmed"):
-            output["pmids"] = ",".join(pmids)
+        xref_pmids = []
+        xref_dois = []
+        taxon_ids = {term.get("identifier") for term in species + ia}
+        for key, values in cross_references.items():
+            key = key.casefold()
+            for value in values if isinstance(values, list) else [values]:
+                value = str(value).strip()
+                if key in _PUBMED_KEYS:
+                    # NODE also lists DOIs here.
+                    if value.isdigit():
+                        xref_pmids.append(value)
+                    elif value.startswith("10."):
+                        xref_dois.append(value)
+                elif key == "doi" and value.startswith("10."):
+                    xref_dois.append(value)
+                elif key == "taxonomy" and value.isdigit() and value not in taxon_ids:
+                    taxon_ids.add(value)
+                    species.append({"@type": "DefinedTerm", "identifier": value})
 
-        if doi := cross_references.get("doi"):
-            is_related_to.append({"@type": "CreativeWork", "doi": doi})
+        if xref_pmids:
+            output["pmids"] = ",".join(dict.fromkeys(xref_pmids))
+
+        citation_dois = {str(work.get("doi")).casefold() for work in citations if work.get("doi")}
+        for xref_doi in dict.fromkeys(xref_dois):
+            # The record's own DOI ends in its accession, e.g. 10.6019/EMPIAR-10514.
+            if xref_doi.casefold().endswith(f"/{_id}".casefold()):
+                output.setdefault("doi", xref_doi)
+            elif xref_doi.casefold() not in citation_dois:
+                citation_dois.add(xref_doi.casefold())
+                citations.append({"@type": "ScholarlyArticle", "doi": xref_doi})
 
         is_related_to_keys = [
             "Chinese Clinical Trial Register",
