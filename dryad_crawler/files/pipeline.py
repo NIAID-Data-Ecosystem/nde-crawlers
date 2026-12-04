@@ -19,6 +19,21 @@ __all__ = [
     "DryadItemProcessorPipeline",
 ]
 
+# API relatedWorks relationship -> (NDE property, @type). primary_article is the JSON-LD citation.
+RELATED_WORKS = {
+    "article": ("citedBy", "ScholarlyArticle"),
+    "preprint": ("citedBy", "ScholarlyArticle"),
+    "software": ("isBasedOn", "CreativeWork"),
+    "dataset": ("isRelatedTo", "CreativeWork"),
+    "supplemental_information": ("hasPart", "CreativeWork"),
+}
+
+# API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.
+METRICS = {
+    "views": ("Views", "View", "https://schema.org/ViewAction"),
+    "downloads": ("Downloads", "Download", "https://schema.org/DownloadAction"),
+}
+
 
 class DryadItemProcessorPipeline:
     def format_date(self, date_string):
@@ -35,8 +50,22 @@ class DryadItemProcessorPipeline:
             return datetime.datetime.fromisoformat(date_only).date().isoformat()
         return None
 
+    def related_work(self, work, schema_type):
+        """The object for one API relatedWorks entry, or None without an identifier."""
+        identifier = (work.get("identifier") or "").strip()
+        if not identifier:
+            return None
+        entry = {"@type": schema_type}
+        if identifier.startswith("http"):
+            entry["url"] = identifier
+        if (work.get("identifierType") or "").casefold() == "doi":
+            entry["identifier"] = re.sub(r"^https?://(dx\.)?doi\.org/", "", identifier, flags=re.IGNORECASE)
+        elif "url" not in entry:
+            entry["identifier"] = identifier
+        return entry
+
     def process_item(self, item: dict, spider):
-        last_part = item["@id"].split("/")[-1]
+        last_part = item.pop("@id").split("/")[-1]
         if "dryad." in last_part:
             last_part = last_part.replace("dryad.", "")
         url = item.pop("url")
@@ -62,9 +91,9 @@ class DryadItemProcessorPipeline:
                 description = description + "\nMethods\n" + methods
             output["description"] = description
 
-        if has_part := item.pop("usageNotes", None):
-            clean_text = remove_tags(has_part).strip()
-            output["hasPart"] = {"@type": "CreativeWork", "name": clean_text}
+        if usage_notes := item.pop("usageNotes", None):
+            if clean_text := remove_tags(usage_notes).strip():
+                output["usageInfo"] = {"@type": "CreativeWork", "name": "Usage notes", "description": clean_text}
 
         if identifier := item.pop("identifier", None):
             output["identifier"] = identifier
@@ -107,49 +136,37 @@ class DryadItemProcessorPipeline:
                 distribution["hasPart"] = content_url
             else:
                 pass
+            # total size of the dataset's files, in bytes
+            if content_size := item.pop("storageSize", None):
+                distribution["contentSize"] = content_size
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
 
-        # There are 2 different cases and 4 different time format
-        """
-            Case 1: No list (contains one of the formats)
-            Case 2: List (we assume it contains format 1 and  at least one format 2-4)
-            Format 1: Y (2019)
-            Format 2: Y-M-D (2018-12-13)
-            Format 3: Python datetime (2015-10-16T00:00:00+00:00)
-            Format 4: Military datetime (2015-10-16T00:00:00Z)
-        """
-        if temp_cov := item.pop("temporalCoverage", None):
-            if isinstance(temp_cov, list):
-                for tc in temp_cov:
-                    # we assume there will be a format 2-4 in a list
-                    if date := self.format_date(tc):
-                        output["temporalCoverage"] = {"@type": "TemporalInterval", "endDate": date}
-            else:
-                # we cannot assume format 2-4 is in the no list
-                if date := self.format_date(temp_cov):
-                    pass
-                else:
-                    date = datetime.datetime.strptime(temp_cov, "%Y").date().isoformat()
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "endDate": date}
-
-            if not output.get("temporalCoverage"):
-                logger.info("No temporal coverage: " + " ".join(temp_cov))
-                logger.info("ID is %s", output["_id"])
-
-        if spatial_covs := item.pop("spatialCoverage", None):
-            if isinstance(spatial_covs, list):
-                sc = []
-                for spatial_cov in spatial_covs:
-                    if isinstance(spatial_cov, str):
-                        sc.append({"@type": "AdministrativeArea", "name": spatial_cov})
-                output["spatialCoverage"] = sc
-            else:
-                if isinstance(spatial_covs, str):
-                    output["spatialCoverage"] = {"@type": "AdministrativeArea", "name": spatial_covs}
+        # API locations: place names and points; bounding boxes have no NDE property
+        spatial_coverage = []
+        for location in item.pop("locations", None) or []:
+            area = {"@type": "AdministrativeArea"}
+            if place := location.get("place"):
+                area["name"] = place
+            point = location.get("point") or {}
+            if point.get("latitude") is not None and point.get("longitude") is not None:
+                area["geo"] = {
+                    "@type": "GeoCoordinates",
+                    "latitude": point["latitude"],
+                    "longitude": point["longitude"],
+                }
+            if len(area) > 1:
+                spatial_coverage.append(area)
+        if spatial_coverage:
+            output["spatialCoverage"] = spatial_coverage
 
         if citation := item.pop("citation", None):
             output["citation"] = {"@type": "CreativeWork", "url": citation}
+
+        for work in item.pop("relatedWorks", None) or []:
+            field, schema_type = RELATED_WORKS.get(work.get("relationship"), (None, None))
+            if field and (entry := self.related_work(work, schema_type)):
+                output.setdefault(field, []).append(entry)
 
         if license_obj := item.pop("license", None):
             output["license"] = license_obj
@@ -157,6 +174,24 @@ class DryadItemProcessorPipeline:
         if date_pub := item.pop("publicationDate", None):
             date_pub = datetime.datetime.fromisoformat(date_pub).date().isoformat()
             output["datePublished"] = date_pub
+
+        if date_mod := self.format_date(item.pop("lastModificationDate", None) or ""):
+            output["dateModified"] = date_mod
+
+        metrics = item.pop("metrics", None) or {}
+        counters = []
+        for key, (name, action, action_url) in METRICS.items():
+            if count := metrics.get(key):
+                counters.append(
+                    {
+                        "@type": "InteractionCounter",
+                        "name": name,
+                        "userInteractionCount": count,
+                        "interactionType": {"@type": "Action", "name": action, "url": action_url},
+                    }
+                )
+        if counters:
+            output["interactionStatistic"] = counters
 
         if is_accessible := item.pop("isAccessibleForFree", None):
             output["isAccessibleForFree"] = is_accessible
@@ -209,19 +244,20 @@ class DryadItemProcessorPipeline:
         item.pop("title", None)
         # provided in json+ld as creators
         item.pop("authors", None)
-        item.pop("relatedWorks", None)
         item.pop("versionNumber", None)
         item.pop("versionStatus", None)
         item.pop("versionChanges", None)
-        item.pop("lastModificationDate", None)
         item.pop("sharingLink", None)
         item.pop("userId", None)
         item.pop("changedFields", None)
         item.pop("license", None)
-        # already in spatialCoverage
-        item.pop("locations", None)
+        # JSON-LD copy of API locations
+        item.pop("spatialCoverage", None)
+        # JSON-LD list of DataCite system dates (created, issued, ...), not coverage
+        item.pop("temporalCoverage", None)
         item.pop("_links", None)
         item.pop("fieldOfScience", None)
+        item.pop("hsiStatement", None)
         callback_url = item.pop("callback_url", None)
 
         if item:
