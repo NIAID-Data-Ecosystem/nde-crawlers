@@ -82,7 +82,7 @@ _PLACEHOLDERS = frozenset(
 )
 
 # cross_references keys holding PubMed ids, matched case-insensitively.
-_PUBMED_KEYS = frozenset({"pubmed", "pubmed_id", "pub_med", "pmid"})
+_PUBMED_KEYS = frozenset({"pubmed", "pubmed_id"})
 
 # ProteomeXchange supplies `sample` for these domains' records, and OmicsDI wins the build merge.
 _PROTEOMEXCHANGE_DOMAINS = frozenset({"pride", "jpost", "panorama"})
@@ -432,18 +432,18 @@ def parse(record, dataset_name, _id, url):
                         hc.append({"@type": "DefinedTerm", "name": hc_name})
 
         if dataset_name not in _PROTEOMEXCHANGE_DOMAINS:
-            sample_element = {"@type": "Sample"}
-            for key, sample_field in (("tissue", "anatomicalStructure"), ("cell_type", "cellType")):
-                sample_names = {}
-                for sample_name in _coerce_species_names(additional.get(key)):
-                    if not _is_placeholder(sample_name):
-                        sample_names.setdefault(sample_name.casefold(), sample_name)
-                if sample_names:
-                    sample_element[sample_field] = [
-                        {"@type": "DefinedTerm", "name": sample_name} for sample_name in sample_names.values()
-                    ]
-            if len(sample_element) > 1:
-                output["sample"] = {"@type": "SampleCollection", "aggregateElement": sample_element}
+            tissues = {}
+            for tissue in _coerce_species_names(additional.get("tissue")):
+                if not _is_placeholder(tissue):
+                    tissues.setdefault(tissue.casefold(), tissue)
+            if tissues:
+                output["sample"] = {
+                    "@type": "SampleCollection",
+                    "aggregateElement": {
+                        "@type": "Sample",
+                        "anatomicalStructure": [{"@type": "DefinedTerm", "name": label} for label in tissues.values()],
+                    },
+                }
 
         if description := additional.get("description"):
             if output.get("description"):
@@ -460,11 +460,10 @@ def parse(record, dataset_name, _id, url):
 
         funder_names = additional.get("funding") or []
         grant_ids = additional.get("funding_grant_id") or []
-        if len(grant_ids) == len(funder_names):
-            grants = list(zip(funder_names, grant_ids))
-        elif len(funder_names) == 1 and grant_ids:
-            grants = [(funder_names[0], grant_id) for grant_id in grant_ids]
+        if len(funder_names) == 1 and len(grant_ids) == 1:
+            grants = [(funder_names[0], grant_ids[0])]
         else:
+            # The two lists are not in the same order, e.g. S-SCDT-EMBOJ-2021-108397.
             grants = [(funder_name, None) for funder_name in funder_names]
             grants += [(None, grant_id) for grant_id in grant_ids]
         for funder_name, grant_id in grants:
