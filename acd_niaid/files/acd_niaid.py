@@ -33,7 +33,7 @@ _ISO_DATE = re.compile(r"(\d{4}(?:-\d{2}){0,2})(?:T.*)?")
 # grant_information: "<grant title> (<grant number>)".
 _GRANT = re.compile(r"(?P<name>.*?)\s*\((?P<identifier>[^()]*\d[^()]*)\)")
 
-_CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov"
+_CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov/"
 
 _ACTT_STUDY = {
     "name": "Adaptive COVID-19 Treatment Trial",
@@ -210,11 +210,6 @@ def parse():
                 result["citation"] = [{"@type": "ScholarlyArticle", "doi": doi, "url": citation_url}]
             else:
                 result["citation"] = [{"@type": "ScholarlyArticle", "url": citation_url}]
-
-        # external_url is the study's own page in ImmPort.
-        external_url = (study.get("external_url") or "").strip()
-        if external_url and validators.url(external_url):
-            result["sameAs"] = external_url
 
         result["conditionsOfAccess"] = "Restricted" if study.get("data_available_for_request") else "Closed"
 
