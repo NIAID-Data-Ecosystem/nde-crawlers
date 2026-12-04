@@ -10,7 +10,7 @@ from urllib3.util import Retry
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
-from sample import add_aggregate_element, get_samples, insert_value, parse_sample
+from sample import add_aggregate_element, add_project_terms, get_samples, insert_value, parse_sample
 
 # Every NODE endpoint answers 200 with {"msg", "code", "data"}, including for an
 # unknown project (data is just empty). A transient backend error still answers
@@ -20,6 +20,19 @@ from sample import add_aggregate_element, get_samples, insert_value, parse_sampl
 API_TIMEOUT = 120
 API_RETRIES = 4
 API_BACKOFF = 15
+
+
+def author_key(author):
+    """A Person's names and affiliation, case-folded."""
+    names = (author.get("givenName"), author.get("familyName"), (author.get("affiliation") or {}).get("name"))
+    return tuple(str(name or "").casefold() for name in names)
+
+
+def add_author(output, author):
+    """Add a Person to output's authors unless one that differs only in letter case is there."""
+    authors = output.get("author", [])
+    if author_key(author) not in {author_key(a) for a in (authors if isinstance(authors, list) else [authors])}:
+        insert_value(output, "author", author)
 
 
 def make_session_with_retries(total=3, backoff_factor=1, status_forcelist=(429,500,502,503,504), allow_post=True, pool_maxsize=10):
@@ -184,6 +197,8 @@ def parse():
                             output["pmids"] = pmid
                         else:
                             output["pmids"] += f", {pmid}"
+                    elif doi := publish.get("doi"):
+                        insert_value(output, "citation", {"@type": "ScholarlyArticle", "doi": doi})
 
             author = {}
             if given_name := author_info.get("firstName"):
@@ -194,7 +209,7 @@ def parse():
                 insert_value(author, "affiliation", {"@type": "Organization", "name": name})
             if author:
                 author["@type"] = "Person"
-                insert_value(output, "author", author)
+                add_author(output, author)
 
             table_info = api_data(
                 session, f"https://www.biosino.org/node/api/app/project/getExpAndSampleTable/{project_id}"
@@ -212,6 +227,7 @@ def parse():
                 "aggregateElement": {},
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
+            dates_published = []
             for sample in get_samples(get_list_page, table_info, project_id):
                 parsed_sample = parse_sample(sample)
                 if parsed_sample:
@@ -222,6 +238,10 @@ def parse():
                     }
                     if output.get("name"):
                         parsed_sample["isBasisFor"]["name"] = output["name"]
+                    parsed_sample["creditText"] = output["creditText"]
+                    # Open means every file of the project is public; Restricted says nothing about this sample's.
+                    if output["conditionsOfAccess"] == "Open":
+                        parsed_sample["conditionsOfAccess"] = "Open"
 
                     yield parsed_sample
 
@@ -235,9 +255,14 @@ def parse():
                     )
                     s["numberOfItems"]["value"] += 1
                     add_aggregate_element(s["aggregateElement"], parsed_sample)
+                    add_project_terms(output, parsed_sample)
+                    if date_published := parsed_sample.get("datePublished"):
+                        dates_published.append(date_published)
 
             if s.get("itemListElement"):
                 output["sample"] = s
+            if dates_published:
+                output["datePublished"] = min(dates_published)
 
             if table_info.get("expTables"):
                 for exp_table in table_info["expTables"]:
@@ -271,6 +296,9 @@ def parse():
                         if page > 1:
                             exp_table_data = get_experiment_page(page)
                         for exp in exp_table_data.get("content", []):
+                            if exp_type := exp.get("expType"):
+                                insert_value(output, "keywords", exp_type)
+
                             if date_created := exp.get("createDate"):
                                 try:
                                     date_created = dateutil.parser.parse(date_created).date().isoformat()
@@ -295,7 +323,7 @@ def parse():
                                     insert_value(author, "affiliation", {"@type": "Organization", "name": name})
                                 if author:
                                     author["@type"] = "Person"
-                                    insert_value(output, "author", author)
+                                    add_author(output, author)
 
                             if attributes := exp.get("attributes"):
                                 if name := attributes.get("library_selection"):
