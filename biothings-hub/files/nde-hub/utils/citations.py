@@ -2,7 +2,8 @@
 
 Runs whenever a batch of records carries `pmids`, `pmcs` or a `citation.doi`:
 
-  * `pmcs` and `citation.doi` are converted to PMIDs,
+  * `pmcs` and `citation.doi` are converted to PMIDs with the `article_ids`
+    source's collections,
   * PMIDs are batch-queried against NCBI E-utilities for citation + funding
     metadata (cached, so repeat runs skip NCBI entirely),
   * species and diseases PubTator annotated on those PMIDs are added to the
@@ -12,7 +13,6 @@ Runs whenever a batch of records carries `pmids`, `pmcs` or a `citation.doi`:
 Helpful links used to write this module:
 https://biopython.org/docs/1.76/api/Bio.Entrez.html
 https://www.nlm.nih.gov/bsd/mms/medlineelements.html
-https://www.ncbi.nlm.nih.gov/pmc/tools/id-converter-api/
 """
 
 import json
@@ -23,11 +23,10 @@ from datetime import datetime
 from itertools import batched
 from typing import Dict, Iterable, Optional
 
-import requests
 from Bio import Entrez, Medline
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
-from . import lookups
+from . import article_ids, lookups
 from .cache import Cache
 from .common import as_list, dict_entries, retry
 from .funding import standardize_funder
@@ -42,8 +41,6 @@ from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, q
 
 # PMID -> its E-utilities citation and funding
 PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
-# DOI as written -> PMID; a miss is a DOI PubMed has no paper for
-DOI_PMIDS = Cache("doi_pmid", normalize=False)
 # MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
 MESH_NAMES = Cache("mesh_names", normalize=False)
 _TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
@@ -73,9 +70,6 @@ _PUBTATOR_WAIT = 10
 
 # NCBI rejects an entire request if any id in it is malformed.
 _VALID_PMID_RE = re.compile(r"^[1-9]\d{0,8}$")
-
-# The PMC id converter accepts a couple hundred ids per request.
-_PMC_CHUNK_SIZE = 200
 
 # MeSH ids per ESearch + ESummary pair.
 _MESH_CHUNK_SIZE = 200
@@ -479,58 +473,6 @@ def update_record_species(rec, species_data):
 
 
 # ---------------------------------------------------------------------------
-# Identifier conversion
-# ---------------------------------------------------------------------------
-@retry(7, 5)
-def _convert_pmc_chunk(pmc_ids, pmc_pmid):
-    base_url = (
-        "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/?tool=my_tool&email=my_email@example.com&format=json&"
-    )
-    request = requests.get(base_url + "ids=" + ",".join(pmc_ids)).json()
-    for record in request.get("records"):
-        if pmid := record.get("pmid"):
-            pmc_pmid[record.get("pmcid")] = str(pmid)
-    time.sleep(0.5)
-
-
-def _convert_pmcs(pmc_ids):
-    """Convert PMC ids to PMIDs, a couple hundred at a time."""
-    pmc_pmid = {}
-    for chunk in batched(sorted(set(pmc_ids)), _PMC_CHUNK_SIZE):
-        _convert_pmc_chunk(chunk, pmc_pmid)
-    return pmc_pmid
-
-
-@retry(7, 5)
-def _convert_doi(doi, doi_pmid):
-    """Resolve a DOI to a PMID via ESearch, caching the answer (including misses)."""
-    if doi in doi_pmid:
-        return
-
-    api_key = GEO_API_KEY
-    Entrez.email = GEO_EMAIL
-    if api_key:
-        Entrez.api_key = api_key
-
-    if (pmid := DOI_PMIDS.get(doi)) is not None or DOI_PMIDS.misses([doi]):
-        doi_pmid[doi] = pmid  # None if previously resolved to nothing
-        return
-
-    handle = Entrez.esearch(db="pubmed", term=f"{doi}[DOI]", retmode="json")
-    data = json.loads(handle.read())
-    handle.close()
-    pmids = data.get("esearchresult", {}).get("idlist", [])
-    result_pmid = pmids[0] if pmids else None
-    doi_pmid[doi] = result_pmid
-
-    if result_pmid:
-        DOI_PMIDS.put(doi, result_pmid)
-    else:
-        DOI_PMIDS.miss_many([doi])
-    time.sleep(0.05 if api_key else 0.35)
-
-
-# ---------------------------------------------------------------------------
 # E-utilities
 # ---------------------------------------------------------------------------
 def _get_pub_date(date: str):
@@ -741,17 +683,17 @@ def _attach_funding(rec, funding):
 
 
 def _collect_pmids(docs):
-    """Resolve every doc's pmcs / citation DOIs into its `pmids` field."""
-    pmc_ids = []
-    doi_pmid = {}
+    """Resolve every doc's pmcs / citation DOIs into its `pmids` field, from the article_ids collections."""
+    pmc_ids, dois = set(), set()
     for doc in docs:
         if pmcs := doc.get("pmcs"):
-            pmc_ids += [pmc.strip() for pmc in pmcs.split(",")]
+            pmc_ids.update(pmc.strip() for pmc in pmcs.split(","))
         for citation in dict_entries(doc, "citation"):
-            if doi := citation.get("doi"):
-                _convert_doi(doi, doi_pmid)
+            if doi := article_ids.normalize_doi(citation.get("doi")):
+                dois.add(doi)
 
-    pmc_pmid = _convert_pmcs(pmc_ids) if pmc_ids else {}
+    pmc_pmid = article_ids.pmids_for_pmcids(pmc_ids - {""})
+    doi_pmid = {doi: ids["pmid"] for doi, ids in article_ids.ids_for_dois(dois).items()}
 
     pmid_list = set()
     for doc in docs:
@@ -761,7 +703,7 @@ def _collect_pmids(docs):
             else:
                 logger.debug("There is an issue with this PMCID. PMCID: %s, rec_id: %s", pmc, doc["_id"])
         for citation in dict_entries(doc, "citation"):
-            if pmid := doi_pmid.get(citation.get("doi")):
+            if pmid := doi_pmid.get(article_ids.normalize_doi(citation.get("doi"))):
                 doc["pmids"] = doc.get("pmids") + "," + pmid if doc.get("pmids") else pmid
         if pmids := doc.get("pmids"):
             pmid_list.update(pmid.strip() for pmid in pmids.split(","))
