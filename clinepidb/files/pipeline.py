@@ -45,7 +45,6 @@ WDK_ATTRIBUTES = [
     "Age",
     "short_attribution",
     "policy_url",
-    "bulk_download_url",
 ]
 WDK_TABLES = [
     "StudyCharacteristicTable",
@@ -334,10 +333,7 @@ def record_generator():
                 record["keywords"] = keywords
             countries = [re.sub(r"^and\s+", "", country) for country in _split_csv(record["attributes"].pop("Country"))]
             if countries:
-                record["spatialCoverage"] = [
-                    {"@type": "AdministrativeArea", "name": country, "administrativeType": "country"}
-                    for country in countries
-                ]
+                record["spatialCoverage"] = [{"@type": "AdministrativeArea", "name": country} for country in countries]
 
             ##version_date =  record['attributes'].pop('eupath_release').split(",")[0]
             # iso_version_date = datetime.datetime.strptime(version_date, "%Y-%m-%d").date().isoformat()
@@ -500,16 +496,15 @@ def record_generator():
                 [datetime.datetime.strptime(date, "%Y-%m-%d").date().isoformat() for date in distr_dic]
             )
             if release_dates:
-                # first release (Version 1) and latest release
-                record["datePublished"] = release_dates[0]
+                # Version 1 is the first site release listing the study; Prerelease data are still unreleased
+                if (record["attributes"].get("study_access") or "").lower() != "prerelease":
+                    record["datePublished"] = release_dates[0]
                 recent_date = release_dates[-1]
                 record["distribution"] = {
                     "@type": "DataDownload",
                     "dateModified": recent_date,
                     "name": distr_dic[recent_date].pop("dataset_name"),
                 }
-                if download_url := (record["attributes"].get("bulk_download_url") or {}).get("url"):
-                    record["distribution"]["contentUrl"] = "https://clinepidb.org" + download_url
 
         with _logged(record["identifier"], "Contacts"):
             # tables.Contacts -- multiple
