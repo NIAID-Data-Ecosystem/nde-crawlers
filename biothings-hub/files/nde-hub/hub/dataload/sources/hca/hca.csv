@@ -16,12 +16,11 @@ accession,"identifier, sameAs"
 accessible,"isAccessibleForFree, conditionsOfAccess"
 dataUseRestriction,usageInfo.name
 duosId,usageInfo.url
-effectiveOrgan,"keywords, sample.aggregateElement.anatomicalStructure"
+effectiveOrgan,keywords
 organ,"keywords, sample.aggregateElement.anatomicalStructure"
 organPart,"keywords, sample.aggregateElement.anatomicalStructure"
 disease,healthCondition.name
 genusSpecies,species
-donorCount,sample.numberOfItems
 biologicalSex,sample.aggregateElement.sex
 developmentStage,sample.aggregateElement.developmentalStage
 selectedCellType,sample.aggregateElement.cellType

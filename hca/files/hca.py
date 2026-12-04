@@ -67,6 +67,9 @@ def get_same_as(accession):
         return f"https://www.ebi.ac.uk/ena/browser/view/{accession}"
     elif accession.startswith(("GSE", "GSM", "GDS")):
         return f"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={accession}"
+    elif accession.startswith(("E-GEOD-")):
+        # GEO imports were removed from ArrayExpress/BioStudies; their pages no longer exist
+        return None
     elif accession.startswith(("E-")):
         return f"https://www.ebi.ac.uk/arrayexpress/experiments/{accession}"
     elif accession.startswith(("PRJEB")):
@@ -181,7 +184,10 @@ def parse():
                             is_based_on.append({"@type": "ComputationalTool", "codeRepository": link})
                         output["isBasedOn"] = is_based_on
 
-                if project_shortname := project.get("projectShortname"):
+                # skip labels generated from the title (spaces removed, cut at 50 characters)
+                project_shortname = project.get("projectShortname")
+                squashed_title = "".join((project.get("projectTitle") or "").split())
+                if project_shortname and not squashed_title.startswith(project_shortname):
                     output["alternateName"] = project_shortname
 
                 if accessions := project.get("accessions"):
@@ -240,11 +246,18 @@ def parse():
                     output["healthCondition"] = health_conditions
                 if len(keywords):
                     output["keywords"] = list(set(keywords))
-                    aggregate_element["anatomicalStructure"] = [
-                        {"@type": "DefinedTerm", "name": organ} for organ in dict.fromkeys(keywords)
-                    ]
 
-            donor_count = 0
+            # collection sites only; effectiveOrgan of an organoid or cell line is the organ it models
+            anatomical_structures = []
+            for specimen in metadata.get("specimens") or []:
+                for organ in (specimen.get("organ") or []) + (specimen.get("organPart") or []):
+                    if organ is not None and organ not in anatomical_structures:
+                        anatomical_structures.append(organ)
+            if len(anatomical_structures):
+                aggregate_element["anatomicalStructure"] = [
+                    {"@type": "DefinedTerm", "name": organ} for organ in anatomical_structures
+                ]
+
             if donor_organisms := metadata.get("donorOrganisms"):
                 species_list = []
                 sexes = []
@@ -255,12 +268,11 @@ def parse():
                         if single_species is not None and term not in species_list:
                             species_list.append(term)
                     for sex in donor_organism.get("biologicalSex") or []:
-                        if sex is not None and sex not in sexes:
+                        if sex not in (None, "unknown") and sex not in sexes:
                             sexes.append(sex)
                     for stage in donor_organism.get("developmentStage") or []:
                         if stage is not None and stage not in stages:
                             stages.append(stage)
-                    donor_count += donor_organism.get("donorCount") or 0
                 if len(species_list):
                     output["species"] = species_list
                 if len(sexes):
@@ -280,17 +292,8 @@ def parse():
                     {"@type": "DefinedTerm", "name": cell_type} for cell_type in cell_types
                 ]
 
-            sample_collection = {"@type": "SampleCollection"}
-            if donor_count:
-                sample_collection["numberOfItems"] = {
-                    "@type": "QuantitativeValue",
-                    "value": donor_count,
-                    "unitText": "donor",
-                }
             if len(aggregate_element) > 1:
-                sample_collection["aggregateElement"] = aggregate_element
-            if len(sample_collection) > 1:
-                output["sample"] = sample_collection
+                output["sample"] = {"@type": "SampleCollection", "aggregateElement": aggregate_element}
 
             techniques = []
             for protocol in metadata.get("protocols") or []:
