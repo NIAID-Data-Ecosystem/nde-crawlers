@@ -5,7 +5,7 @@ import os
 
 import regex as re
 import requests
-from download_files import download
+from download_files import download, strip_inline_images
 from lxml import html
 
 logging.basicConfig(level=logging.INFO)
@@ -74,11 +74,6 @@ def _normalize_unit(unit_text: str | None) -> str | None:
     return UNIT_MAP.get(unit_text.lower())
 
 
-def _extract_unit(text: str) -> str | None:
-    m = re.search(rf"\b({UNIT_RE})\b", text.lower())
-    return _normalize_unit(m.group(1)) if m else None
-
-
 def parse_age_string(age_text: str) -> dict:
     """
     Parse age text into {"minValue": int?, "maxValue": int?, "unitText": "year|month|day"?}
@@ -87,14 +82,17 @@ def parse_age_string(age_text: str) -> dict:
     result: dict = {}
 
     # 1) Range: "0-20 years", "2 - 36 months", "45 to 80 year"
-    m = re.search(
+    # Skips calendar years ("1986 - 2005") and page ranges ("41:279-86").
+    for m in re.finditer(
         rf"\b(?:age(?:d|s)?(?:\s+of)?)?\s*(\d+)\s*(?:[-–—]|to)\s*(\d+)\s*({UNIT_RE})?\b",
         s,
-    )
-    if m:
-        result["minValue"] = int(m.group(1))
-        result["maxValue"] = int(m.group(2))
-        unit = _normalize_unit(m.group(3)) or _extract_unit(s)
+    ):
+        min_value, max_value = int(m.group(1)), int(m.group(2))
+        if min_value > max_value or max_value >= 1000:
+            continue
+        result["minValue"] = min_value
+        result["maxValue"] = max_value
+        unit = _normalize_unit(m.group(3))
         if unit:
             result["unitText"] = unit
         return result
@@ -113,7 +111,7 @@ def parse_age_string(age_text: str) -> dict:
         num = m.group(1) or m.group(3)
         unit = m.group(2) or m.group(4)
         result["maxValue"] = int(num)
-        unit = _normalize_unit(unit) or _extract_unit(s)
+        unit = _normalize_unit(unit)
         if unit:
             result["unitText"] = unit
         return result
@@ -133,7 +131,7 @@ def parse_age_string(age_text: str) -> dict:
         num = m.group(1) or m.group(3)
         unit = m.group(2) or m.group(4) or m.group(5)
         result["minValue"] = int(num)
-        unit = _normalize_unit(unit) or _extract_unit(s)
+        unit = _normalize_unit(unit)
         if unit:
             result["unitText"] = unit
         return result
@@ -407,17 +405,17 @@ def parse():
             xml_file_path = os.path.join(xml_dir, output["_id"] + ".xml")
             # Parse the XML file
             with open(xml_file_path, "rb") as xml_file:
-                root = html.fromstring(xml_file.read())
+                root = html.fromstring(strip_inline_images(xml_file.read()))
 
-            # Find the description elements
-            for description in root.xpath("//description"):
-                output["description"] = output.get("description", "") + description.text_content()
-
-            for description in root.xpath("//studyinex"):
-                output["description"] = output.get("description", "") + description.text_content()
-
-            for description in root.xpath("//studyhistory"):
-                output["description"] = output.get("description", "") + description.text_content()
+            # Study-level text only: documents and analyses carry their own <Description>.
+            # The HTML parser keeps each CDATA end marker as text.
+            descriptions = []
+            for tag in ("description", "studyinex", "studyhistory"):
+                for element in root.xpath(f"studies/study/configuration/{tag}"):
+                    if text := element.text_content().replace("]]>", "").strip():
+                        descriptions.append(text)
+            if descriptions:
+                output["description"] = "\n".join(descriptions)
 
             health_conditions = []
             if diseases := configuration.get("diseases", {}).get("disease"):
@@ -464,7 +462,7 @@ def parse():
                 output["measurementTechnique"] = measurement_techniques
 
             is_related_to = []
-            if study_urls := configuration.get("studyurls", {}).get("studyurl"):
+            if study_urls := configuration.get("studyurls", {}).get("url"):
                 if not isinstance(study_urls, list):
                     study_urls = [study_urls]
                 for study_url in study_urls:

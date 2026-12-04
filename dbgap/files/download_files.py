@@ -18,6 +18,14 @@ logger = logging.getLogger("nde-logger")
 ftp_url = "ftp.ncbi.nlm.nih.gov"
 root_directory = "/dbgap/studies"
 
+# Inline base64 <img> in a CDATA description. A truncated payload has no closing quote, so the
+# lenient HTML parser reads the rest of the file into the attribute (phs002203, phs002978).
+INLINE_IMAGE_RE = re.compile(rb'<img\b[^>]*?\ssrc="data:image/[\w.+-]+;base64,[A-Za-z0-9+/=\s]*(?:"[^>]*>)?', re.I)
+
+
+def strip_inline_images(raw):
+    return INLINE_IMAGE_RE.sub(b"", raw)
+
 
 def retry(retry_num, retry_sleep_sec):
     """
@@ -107,7 +115,7 @@ def write_json(ftp, download_dir, json_dir, phs, highest_version_dir):
 
     if os.path.exists(local_filepath):
         with open(local_filepath, "rb") as xml_file:
-            root = html.fromstring(xml_file.read())
+            root = html.fromstring(strip_inline_images(xml_file.read()))
             try:
                 parsed_xml = xmltodict.parse(etree.tostring(root))
             except ExpatError as e:
