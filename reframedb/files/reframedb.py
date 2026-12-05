@@ -19,6 +19,27 @@ CREDIT_TEXT = (
     " doi:10.1073/pnas.1810137115"
 )
 
+# The site's terms of use for the licensed compound data its assays report.
+USAGE_INFO = {"@type": "CreativeWork", "name": "REFRAMEdb terms of use", "url": "https://reframedb.org/about#terms"}
+
+# The assay fields after the summary in the description, as (heading, field).
+DESCRIPTION_SECTIONS = (
+    ("Indication", "indication"),
+    ("Purpose", "purpose"),
+    ("Protocol", "protocol"),
+    ("Readout", "readout"),
+    ("Detection Method", "detection_method"),
+    ("Detection Reagents", "detection_reagents"),
+    ("Components", "components"),
+    ("Drug Concentration", "drug_conc"),
+)
+
+# The assay list's screened-compound counts, as (field, what the count is).
+SCREENED_COUNTS = (
+    ("primary_screened", "compounds in the primary screen"),
+    ("dr_screened", "compounds in dose response"),
+)
+
 # Field values that say nothing about the assay.
 PLACEHOLDERS = {
     "",
@@ -212,6 +233,24 @@ def map_related_assays(metadata, titles):
     return output
 
 
+def map_screened_compounds(assay):
+    """The compounds an assay screened, from its assay list entry, as a Sample.
+
+    primary_screened is a count, or "secondary" / "not available" for an assay
+    without a primary screen; 0 means none screened yet.
+    """
+    quantities = []
+    for field, label in SCREENED_COUNTS:
+        count = str(assay.get(field) or "").strip()
+        if count.isdigit() and int(count) > 0:
+            quantities.append(
+                {"@type": "QuantitativeValue", "value": int(count), "unitText": "compounds", "name": label}
+            )
+    if not quantities:
+        return None
+    return {"@type": "Sample", "sampleQuantity": quantities}
+
+
 def parse_publish_date(value):
     """REFRAMEdb's publish_date ("10/5/2022") as an ISO date, or None."""
     try:
@@ -228,6 +267,8 @@ def parse():
 
     # save the id of each assay to request later w/ full details, and its title for links between assays
     titles = {assay["assay_id"]: assay.get("title") for assay in assays}
+    # The list also carries the screened-compound counts, which assay_details leaves out.
+    listing = {assay["assay_id"]: assay for assay in assays}
 
     count = 0
     for id in titles:
@@ -265,25 +306,22 @@ def parse():
         if authors := metadata.get("authors"):
             if author_list := map_authors(authors):
                 output["author"] = author_list
-        if summary := metadata.get("summary"):
-            output["description"] = summary
-        if purpose := metadata.get("purpose"):
-            output["description"] += "\nPurpose\n" + purpose
-        if protocol := metadata.get("protocol"):
-            output["description"] += "\nProtocol\n" + protocol
-        if readout := metadata.get("readout"):
-            output["description"] += "\nReadout\n" + readout
-        if detection_method := metadata.get("detection_method"):
-            output["description"] += "\nDetection Method\n" + detection_method
-        if detection_reagents := metadata.get("detection_reagents"):
-            output["description"] += "\nDetection Reagents\n" + detection_reagents
-        if components := metadata.get("components"):
-            output["description"] += "\nComponents\n" + components
-        if drug_conc := metadata.get("drug_conc"):
-            output["description"] += "\nDrug Concetration\n" + drug_conc
         indication = " ".join(str(metadata.get("indication") or "").split()).rstrip(".")
-        if indication.casefold() not in PLACEHOLDERS:
+        if indication.casefold() in PLACEHOLDERS:
+            indication = ""
+        # The description strings the assay's text fields together. The indication is
+        # among them so the hub's EXTRACT stage can mine its pathogens and diseases.
+        sections = [metadata.get("summary")]
+        for heading, field in DESCRIPTION_SECTIONS:
+            value = indication if field == "indication" else metadata.get(field)
+            if value:
+                sections.append(f"{heading}\n{value}")
+        if description := "\n".join(section for section in sections if section):
+            output["description"] = description
+        if indication:
             output["healthCondition"] = {"@type": "DefinedTerm", "name": indication}
+        if sample := map_screened_compounds(listing.get(id, {})):
+            output["sample"] = sample
         if assay_type := metadata.get("assay_type"):
             normalized_assay_type = assay_type.replace(";", ",")
             split_names = [name_part.replace(".", "").strip() for name_part in normalized_assay_type.split(",")]
@@ -304,6 +342,7 @@ def parse():
         # set conditionsOfAccess and isAccessibleForFree
         output["conditionsOfAccess"] = "Restricted"
         output["isAccessibleForFree"] = True
+        output["usageInfo"] = dict(USAGE_INFO)
 
         yield output
 
