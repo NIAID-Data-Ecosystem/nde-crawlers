@@ -95,12 +95,17 @@ def _resolve_parents(type_name: str) -> frozenset:
         parent_paths = class_info.get("parent_classes") or []
         if isinstance(parent_paths, str):
             parent_paths = [parent_paths]
+        # An entry is a class or a path of classes, as a list or a comma-joined string.
         for path in parent_paths:
-            if not isinstance(path, str):
+            if isinstance(path, str):
+                path = path.split(",")
+            if not isinstance(path, (list, tuple)):
                 continue
-            for parent in path.split(","):
-                if local_name := _local_type_name(parent.strip()):
+            for parent in path:
+                if isinstance(parent, str) and (local_name := _local_type_name(parent.strip())):
                     parents.add(local_name)
+        if parent_paths and not parents:
+            logger.warning("DDE class %s has parent_classes in an unknown shape: %r", curie, parent_paths)
         return frozenset(parents)
 
     return frozenset()
