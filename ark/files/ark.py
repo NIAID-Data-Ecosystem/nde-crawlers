@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import calendar
 import datetime
 import logging
 import re
@@ -214,6 +215,17 @@ def ms_timestamp_to_date(value: Any) -> Optional[str]:
         return datetime.datetime.fromtimestamp(int(value) / 1000).strftime("%Y-%m-%d")
     except Exception:
         return None
+
+
+def ark_release_date(value: Any) -> Optional[str]:
+    """The last day of the month an ARK release ("2024.06.R1") names, e.g. "2024-06-30"."""
+    match = re.fullmatch(r"\s*(\d{4})\.(\d{1,2})\.R\d+\s*", str(value or ""))
+    if not match:
+        return None
+    year, month = int(match.group(1)), int(match.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return datetime.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
 
 
 def format_size(size_bytes: Any) -> Optional[str]:
@@ -516,6 +528,12 @@ def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Di
     if date_modified:
         doc["dateModified"] = date_modified
 
+    # ARKRelease names the portal release a dataset first came out in ("2024.06.R1").
+    # It is month-precise, so it is dated the last day of that month. Older datasets
+    # carry a version ("1.0", "2.0") instead, which is not a date.
+    if release_date := ark_release_date(row.get("ARKRelease")):
+        doc["datePublished"] = release_date
+
     # Add program as author (Organization type)
     program = row.get("program")
     if program and not pd.isna(program) and str(program).strip():
@@ -530,6 +548,10 @@ def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Di
         mapped = CONDITIONS_OF_ACCESS.get(str(status).lower())
         if mapped:
             doc["conditionsOfAccess"] = mapped
+        # A redacted dataset has been withdrawn, e.g. syn63912719, superseded by
+        # separate RA and SLE datasets.
+        if str(status).lower() == "redacted":
+            doc["creativeWorkStatus"] = "Retired"
 
     # Keywords
     keywords: List[str] = []
@@ -561,6 +583,10 @@ def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Di
                     measurement_values.append(str(item).strip())
         elif not pd.isna(data_type) and str(data_type).strip():
             measurement_values.append(str(data_type).strip())
+
+    # The library preparation kit ("10x Chromium 3 GEX", "CEL-Seq2"), as given. The
+    # hub's measurement-technique lookup can map the frequent ones later.
+    measurement_values.extend(row_values(row, "libraryPrepMethod"))
 
     # Remove duplicates while preserving order
     measurement = list(dict.fromkeys(measurement_values))
