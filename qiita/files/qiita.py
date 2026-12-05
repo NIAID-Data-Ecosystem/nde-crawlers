@@ -22,6 +22,37 @@ DOI = re.compile(r"10\.\d{4,9}/[^\s;,]+")
 PMID = re.compile(r"\d{1,9}")
 PMCID = re.compile(r"PMC\d+", re.IGNORECASE)
 
+# The sample-information columns used for species, places, dates and the sample aggregate.
+SAMPLE_COLUMNS = (
+    "host_scientific_name",
+    "geo_loc_name",
+    "country",
+    "collection_timestamp",
+    "sample_type",
+    "host_body_site",
+    "host_sex",
+    "sex",
+)
+# Qiita's (EBI's) missing-value terms; Qiita returns an unset value as "None".
+SAMPLE_PLACEHOLDERS = {
+    "",
+    "not applicable",
+    "not provided",
+    "not collected",
+    "missing",
+    "unknown",
+    "not determined",
+    "restricted access",
+    "none",
+    "na",
+    "n/a",
+}
+# Blanks and other controls are not samples of the study.
+CONTROL_SAMPLE = re.compile(r"\bblank\b|\bcontrol\b|\bmock\b", re.IGNORECASE)
+SEXES = {"female": "Female", "male": "Male"}
+# Multi-site studies list many places and sample types; keep a record readable.
+MAX_SAMPLE_TERMS = 50
+
 
 def get_public_study_url(study_id):
     return f"{BASE_URL}/public/?study_id={study_id}"
@@ -62,26 +93,126 @@ def retrieve_study_metadata():
 
 
 def retrieve_study_samples(study_id):
-    url = f"{BASE_URL}/study/description/sample_template/columns/?study_id={study_id}"
-    r = session.get(url)
+    """The study's sample information for SAMPLE_COLUMNS, as {column: [one value per sample]}.
 
-    result = []
+    One request lists the study's columns, then one per wanted column it has.
+    The no-login sample-information download holds every column and can be
+    hundreds of MB (American Gut), so it is not used.
+    """
+    url = f"{BASE_URL}/study/description/sample_template/columns/"
+    response = session.get(url, params={"study_id": study_id}, timeout=120)
+    response.raise_for_status()
+    columns = set(response.json().get("values") or [])
+    samples = {}
+    for column in SAMPLE_COLUMNS:
+        if column in columns:
+            response = session.get(url, params={"study_id": study_id, "column": column}, timeout=300)
+            response.raise_for_status()
+            samples[column] = response.json().get("values") or []
+    return samples
 
-    for column_name in r.json()["values"]:
-        url = f"{BASE_URL}/study/description/sample_template/columns/?study_id={study_id}&column={column_name}"
-        r = session.get(url)
 
-        sample_dict = {"name": column_name, "values": []}
+def _sample_values(samples, *columns):
+    """The distinct real values of the first of `columns` a study has, without placeholders."""
+    for column in columns:
+        if values := samples.get(column):
+            cleaned = (" ".join(str(value).split()) for value in values if value is not None)
+            return list(dict.fromkeys(value for value in cleaned if value.casefold() not in SAMPLE_PLACEHOLDERS))
+    return []
 
-        for value in r.json()["values"]:
-            count = r.json()["values"].count(value)
-            value_dict = {"@type": "DefinedTerm", "name": value, "count": count}
-            if value_dict not in sample_dict["values"]:
-                sample_dict["values"].append(value_dict)
 
-        result.append(sample_dict)
+def _collection_period(value):
+    """The first and last day a collection_timestamp covers ("2016-06-22 00:00", "8/15/18", "2016"), or None."""
+    text = str(value).strip().split(" ")[0]
+    for fmt, unit in (
+        ("%Y-%m-%d", "day"),
+        ("%m/%d/%y", "day"),
+        ("%m/%d/%Y", "day"),
+        ("%Y-%m", "month"),
+        ("%Y", "year"),
+    ):
+        try:
+            start = datetime.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+        if unit == "day":
+            return start, start
+        if unit == "month":
+            next_month = (start.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
+            return start, next_month - datetime.timedelta(days=1)
+        return start, start.replace(month=12, day=31)
+    return None
 
-    return result
+
+def map_samples(samples):
+    """Study-level fields from the study's sample information.
+
+    Hosts become species, the countries of geo_loc_name (or the older country
+    column) spatialCoverage, the collection timestamps temporalCoverage, and the
+    sample types, body sites and sexes the sample aggregate. Placeholders,
+    metagenome "hosts", blank and control sample types and future dates are
+    left out. Qiita returns each column's values without sample ids and in no
+    guaranteed order, so each column is summarized on its own: a blank's
+    collection date, for example, can't be told apart from a sample's.
+    """
+    output = {}
+
+    # Hosts by name; the hub's terms stage resolves them to taxa.
+    hosts = {}
+    for name in _sample_values(samples, "host_scientific_name"):
+        if "metagenome" not in name.casefold():
+            hosts.setdefault(name.casefold(), {"@type": "DefinedTerm", "name": name})
+    if hosts:
+        output["species"] = list(hosts.values())[:MAX_SAMPLE_TERMS]
+
+    countries = {}
+    for place in _sample_values(samples, "geo_loc_name") or _sample_values(samples, "country"):
+        country = place.removeprefix("GAZ:").split(":")[0].strip()
+        if country and country.casefold() not in SAMPLE_PLACEHOLDERS:
+            countries.setdefault(country.casefold(), country)
+    if countries:
+        output["spatialCoverage"] = [
+            {
+                "@type": "AdministrativeArea",
+                "name": country,
+                "administrativeType": "country",
+                "locationType": "collection",
+            }
+            for country in list(countries.values())[:MAX_SAMPLE_TERMS]
+        ]
+
+    today = datetime.date.today()
+    periods = [
+        period for value in _sample_values(samples, "collection_timestamp") if (period := _collection_period(value))
+    ]
+    periods = [(start, end) for start, end in periods if 1900 <= start.year and end <= today]
+    if periods:
+        output["temporalCoverage"] = {
+            "@type": "TemporalInterval",
+            "startDate": min(start for start, _ in periods).isoformat(),
+            "endDate": max(end for _, end in periods).isoformat(),
+        }
+
+    aggregate = {"@type": "Sample"}
+    sample_types = [value for value in _sample_values(samples, "sample_type") if not CONTROL_SAMPLE.search(value)]
+    if sample_types:
+        aggregate["sampleType"] = [{"@type": "DefinedTerm", "name": value} for value in sample_types[:MAX_SAMPLE_TERMS]]
+    body_sites = {}
+    for value in _sample_values(samples, "host_body_site"):
+        site = re.sub(r"^uberon:", "", value, flags=re.IGNORECASE).strip()
+        if site and site.casefold() not in SAMPLE_PLACEHOLDERS:
+            body_sites.setdefault(site.casefold(), site)
+    if body_sites:
+        aggregate["anatomicalStructure"] = [
+            {"@type": "DefinedTerm", "name": site} for site in list(body_sites.values())[:MAX_SAMPLE_TERMS]
+        ]
+    if sexes := sorted(
+        {SEXES[value.casefold()] for value in _sample_values(samples, "host_sex", "sex") if value.casefold() in SEXES}
+    ):
+        aggregate["sex"] = sexes
+    if len(aggregate) > 1:
+        output["aggregateElement"] = aggregate
+    return output
 
 
 def _link_texts(value):
@@ -144,8 +275,8 @@ def map_downloads(study_id, study):
     return distribution
 
 
-def map_study(study):
-    """Map one study of the listing to an NDE Dataset."""
+def map_study(study, samples=None):
+    """Map one study of the listing, and its sample information if fetched, to an NDE Dataset."""
     output = {
         "includedInDataCatalog": {
             "@type": "DataCatalog",
@@ -170,10 +301,6 @@ def map_study(study):
         output["includedInDataCatalog"]["archivedAt"] = study_url
         output["_id"] = f"qiita_{study_id}"
         output["identifier"] = [str(study_id)]
-
-        # TODO use helper to import sample metadata to proper mapping
-        # study_samples = retrieve_study_samples(study_id)
-        # output['material'] = study_samples
 
         if distribution := map_downloads(study_id, study):
             output["distribution"] = distribution
@@ -213,11 +340,15 @@ def map_study(study):
     if data_types := sorted({t.strip() for t in study.get("preparation_data_types") or [] if t and t.strip()}):
         output["measurementTechnique"] = [{"@type": "DefinedTerm", "name": data_type} for data_type in data_types]
 
+    sample_fields = map_samples(samples or {})
     if number_samples := study.get("number_samples_collected"):
         output["sample"] = {
             "@type": "SampleCollection",
             "numberOfItems": {"@type": "QuantitativeValue", "value": number_samples, "unitText": "sample"},
         }
+    if aggregate := sample_fields.pop("aggregateElement", None):
+        output.setdefault("sample", {"@type": "SampleCollection"})["aggregateElement"] = aggregate
+    output.update(sample_fields)
 
     return output
 
@@ -232,4 +363,12 @@ def parse():
         if count % 50 == 0:
             logger.info("Parsed %s studies", count)
 
-        yield map_study(study)
+        # A study whose sample information can't be read still gets its record.
+        samples = None
+        if study.get("study_id") and study.get("number_samples_collected"):
+            try:
+                samples = retrieve_study_samples(study["study_id"])
+            except (requests.exceptions.RequestException, ValueError) as error:
+                logger.warning("No sample information for study %s: %s", study["study_id"], error)
+
+        yield map_study(study, samples)
