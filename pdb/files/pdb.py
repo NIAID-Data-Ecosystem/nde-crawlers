@@ -27,6 +27,39 @@ RELATED_DATABASES = {
 }
 # External references that are related entries, not the same entry, by their database.
 RELATED_REFERENCE_TYPES = {"EM DATA RESOURCE": "EMDB", "BMRB": "BMRB"}
+# External references to the raw data a structure was solved from, by their
+# repository: IRRMC (proteindiffraction.org) DOIs and SBGrid Data Bank DOIs.
+RAW_DATA_REFERENCES = {
+    "PROTEIN DIFFRACTION": (
+        "Raw diffraction data",
+        {
+            "@type": "DataCatalog",
+            "name": "Integrated Resource for Reproducibility in Macromolecular Crystallography (IRRMC)",
+            "url": "https://proteindiffraction.org/",
+        },
+    ),
+    "SB GRID": (
+        "Raw experimental data",
+        {"@type": "DataCatalog", "name": "SBGrid Data Bank", "url": "https://data.sbgrid.org/"},
+    ),
+}
+
+# The physical state of the sample by experimental method, per Ginger's rules.
+SAMPLE_STATES = {
+    "X-RAY DIFFRACTION": ("crystalline",),
+    "NEUTRON DIFFRACTION": ("crystalline",),
+    "ELECTRON CRYSTALLOGRAPHY": ("crystalline", "vitrified"),
+    "SOLUTION NMR": ("solution",),
+}
+# What an EM specimen's preparation flags say was done to it.
+EM_SPECIMEN_PROCESSES = (
+    ("vitrification_applied", "vitrification"),
+    ("staining_applied", "negative staining"),
+    ("embedding_applied", "embedding"),
+    ("shadowing_applied", "shadowing"),
+)
+# em_experiment.aggregation_state values, as written in a sentence.
+AGGREGATION_STATES = {"2D ARRAY": "2D array", "3D ARRAY": "3D array"}
 
 # NIAID's Structural Genomics Centers for Infectious Diseases.
 NIAID_SG_CENTERS = {"SSGCID", "CSGID", "CSBID"}
@@ -373,6 +406,15 @@ def getPDBmetadata(id, organisms):
         ]
         if raw_data.get("struct_keywords"):
             md["keywords"] = getKeywords(raw_data)
+        # Integrative structures have no exptl block. Integrative modeling is an
+        # analysis technique rather than a measurement, so it is a keyword.
+        method = raw_data.get("rcsb_entry_info", {}).get("experimental_method")
+        if not raw_data.get("exptl") and method == "Integrative":
+            md["keywords"] = [*md.get("keywords", []), "Integrative modeling"]
+        if credit_text := getCreditText(raw_data, pdb_database, md["doi"]):
+            md["creditText"] = credit_text
+        if sample := getSample(raw_data):
+            md["sample"] = sample
         md["url"] = url
         md["curatedBy"] = {
             "@type": "Organization",
@@ -381,15 +423,19 @@ def getPDBmetadata(id, organisms):
             "versionDate": today,
         }
         # EMDB maps and BMRB entries are related entries, not the same entry, so
-        # they go to isRelatedTo; the other external references stay sameAs.
+        # they go to isRelatedTo; raw diffraction data the structure is based on
+        # goes to isBasedOn; the other external references stay sameAs.
         if same_as := [
             ref["link"]
             for ref in raw_data.get("rcsb_external_references", [])
-            if ref.get("link") and ref.get("type") not in RELATED_REFERENCE_TYPES
+            if ref.get("link")
+            and ref.get("type") not in RELATED_REFERENCE_TYPES
+            and ref.get("type") not in RAW_DATA_REFERENCES
         ]:
             md["sameAs"] = same_as
-        if initial_models := getInitialModels(raw_data):
-            md["isBasedOn"] = initial_models
+        initial_models = getInitialModels(raw_data)
+        if is_based_on := initial_models + getRawData(raw_data):
+            md["isBasedOn"] = is_based_on
         # An initial model is usually also listed as a related entry.
         based_on = {model["identifier"] for model in initial_models}
         if related := [entry for entry in getRelatedEntries(raw_data) if entry["identifier"] not in based_on]:
@@ -561,6 +607,111 @@ def getFunding(funding):
         return obj
     else:
         return None
+
+
+def getRawData(raw_data):
+    """The raw data the structure was solved from (IRRMC and SBGrid DOIs), as isBasedOn entries."""
+    entries = []
+    for reference in raw_data.get("rcsb_external_references", []):
+        if reference.get("type") not in RAW_DATA_REFERENCES or not (link := reference.get("link")):
+            continue
+        name, catalog = RAW_DATA_REFERENCES[reference["type"]]
+        entry = {"@type": "CreativeWork", "name": name, "url": link, "includedInDataCatalog": dict(catalog)}
+        if identifier := str(reference.get("id") or "").strip():
+            entry["identifier"] = identifier
+        entries.append(entry)
+    return entries
+
+
+def _initials_first(author):
+    """"Casasnovas, J.M." -> "J.M. Casasnovas"; an organization's name is left as it is."""
+    family, _, given = str(author).partition(", ")
+    return f"{given.strip()} {family.strip()}" if given.strip() else str(author).strip()
+
+
+def getCreditText(raw_data, pdb_database, entry_doi):
+    """How RCSB asks for the entry to be cited (https://www.rcsb.org/pages/policies#References).
+
+    With a published primary citation: "PDB ID: pdb_00001ema M. Ormo, ..., <title> (1996)
+    Science 273: 1392-1395 https://doi.org/<paper DOI>". Without one: "PDB ID:
+    pdb_00001ci0 | 1ci0 (deposited 1999-04-06) <deposition authors>, <title> (1999)
+    https://doi.org/<entry DOI>".
+    """
+    rcsb_id = raw_data["rcsb_id"]
+    extended_id = pdb_database.get("pdbx_database_accession") or f"pdb_0000{rcsb_id.lower()}"
+    primary = next((c for c in raw_data.get("citation", []) if c.get("id") == "primary"), {})
+    journal = str(primary.get("rcsb_journal_abbrev") or primary.get("journal_abbrev") or "").strip()
+    title = str(primary.get("title") or raw_data.get("struct", {}).get("title") or "").strip().rstrip(".")
+
+    if journal and journal.casefold() != "to be published" and primary.get("year"):
+        authors = ", ".join(_initials_first(author) for author in primary.get("rcsb_authors") or [])
+        reference = f"{journal} {primary['journal_volume']}" if primary.get("journal_volume") else journal
+        first, last = primary.get("page_first"), primary.get("page_last")
+        if first:
+            reference += f": {first}-{last}" if last and last != first else f": {first}"
+        text = f"PDB ID: {extended_id} {authors + ', ' if authors else ''}{title} ({primary['year']}) {reference}"
+        if (doi := str(primary.get("pdbx_database_id_DOI") or "").strip()).startswith("10."):
+            text += f" https://doi.org/{doi}"
+        return text
+
+    # Without a publication RCSB cites the entry's own title.
+    title = str(raw_data.get("struct", {}).get("title") or title).strip().rstrip(".")
+    deposited = str(raw_data.get("rcsb_accession_info", {}).get("deposit_date") or "")[:10]
+    if not deposited:
+        return None
+    authors = ", ".join(
+        _initials_first(author["name"]) for author in raw_data.get("audit_author", []) if author.get("name")
+    )
+    return (
+        f"PDB ID: {extended_id} | {rcsb_id.lower()} (deposited {deposited}) "
+        f"{authors + ', ' if authors else ''}{title} ({deposited[:4]}) https://doi.org/{entry_doi}"
+    )
+
+
+def getSample(raw_data):
+    """The specimen the structure was determined from, as a Sample.
+
+    sampleState follows the experimental method (crystalline, vitrified or in
+    solution); an EM specimen gives its concentration (mg/mL), aggregation state
+    and preparation; a crystal gives its growth method.
+    """
+    sample = {"@type": "Sample"}
+
+    states = [state for exptl in raw_data.get("exptl", []) for state in SAMPLE_STATES.get(exptl.get("method"), ())]
+    if raw_data.get("exptl_crystal"):
+        states.append("crystalline")
+    specimens = [specimen for specimen in raw_data.get("em_specimen") or [] if isinstance(specimen, dict)]
+    if any(str(specimen.get("vitrification_applied") or "").upper() == "YES" for specimen in specimens):
+        states.append("vitrified")
+    if states:
+        sample["sampleState"] = list(dict.fromkeys(states))
+
+    # em_specimen.concentration is in mg/mL.
+    quantities = [
+        {"@type": "QuantitativeValue", "value": specimen["concentration"], "unitText": "mg/mL"}
+        for specimen in specimens
+        if isinstance(specimen.get("concentration"), (int, float)) and specimen["concentration"] > 0
+    ]
+    if quantities:
+        sample["sampleQuantity"] = quantities[0] if len(quantities) == 1 else quantities
+
+    experiments = raw_data.get("em_experiment") or []
+    for experiment in experiments if isinstance(experiments, list) else [experiments]:
+        if state := str(experiment.get("aggregation_state") or "").strip():
+            sample["sampleType"] = {"@type": "DefinedTerm", "name": AGGREGATION_STATES.get(state, state.lower())}
+
+    # Specimen preparation: how the crystals were grown, or what was done to the EM specimen.
+    processes = [str(grow.get("method") or "").strip().lower() for grow in raw_data.get("exptl_crystal_grow") or []]
+    processes += [
+        process
+        for specimen in specimens
+        for flag, process in EM_SPECIMEN_PROCESSES
+        if str(specimen.get(flag) or "").upper() == "YES"
+    ]
+    if processes := list(dict.fromkeys(process for process in processes if process)):
+        sample["sampleProcess"] = processes
+
+    return sample if len(sample) > 1 else None
 
 
 def getKeywords(result):
