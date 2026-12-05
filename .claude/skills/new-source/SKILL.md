@@ -175,11 +175,11 @@ Three files:
 | `funding` | `funding` | Curated NIH grant from the funding cache; CrossRef funder names |
 | `terms` | `species`, `infectiousAgent` or `healthCondition` | Standardizes them, splits hosts from infectious agents |
 | `descriptions` | an eligible record type, a `description`, and missing taxonomy or `healthCondition` | Mines species + diseases out of the text via EXTRACT. Eligible types are `Dataset`, `DataCollection`, `ResourceCatalog`, or `Sample` with `additionalType: "BioSample"` |
-| `measurement_technique` | `measurementTechnique` **and** `/data/nde-hub/standardizers/measurement_technique_lookup/<source>.csv` | Maps repository techniques to ontology terms |
-| `nctid` | `nctid` **and** `/nvme/nde-hub/standardizers/nctid_lookup/nctid.csv` | measurementTechnique from the trial's study design |
+| `measurement_technique` | `measurementTechnique` **and** `/data/nde-hub/standardizers/measurement_technique_lookup/<source>.csv` | Maps repository techniques to ontology terms. The CSV is refreshed before each upload from the source's tab of the "mt mappings" sheet (`<source>_new` unless `MEASUREMENT_TECHNIQUE_TABS` in `utils/drive_lookups.py` says otherwise), so a new source's mappings go in a new tab there, not on su11 |
+| `nctid` | `nctid` **and** `/nvme/nde-hub/standardizers/nctid_lookup/nctid.csv` | measurementTechnique from the trial's study design (CSV refreshed from the "NCT combo mappings" sheet) |
 | `additional_type` | an `isBasedOn` or `hasPart` `additionalType` **and** `utils/additional_type_lookup/<source>.tsv` | Maps the repository's labels to ontology DefinedTerms; drops `DELETE` labels |
 | `topic_category` | `/data/nde-hub/topic_categories/<source>.json` | Adds curated EDAM topics |
-| `disambiguating_description` | `/data/nde-hub/disambiguating_descriptions/<source>.csv` | Adds the curated summary |
+| `disambiguating_description` | `/data/nde-hub/disambiguating_descriptions/<source>.csv` | Adds the curated summary (ImmPort's CSV is refreshed from the "GPT Summary Generation" sheet; the others are local only) |
 | `lineage` | always | `_meta.lineage` for the taxonomy browser |
 | `corrections` | always | Curated `sourceOrganization` corrections, matched by record `_id` or funding identifier |
 | `catalog_identifier` | `includedInDataCatalog` | Sets each catalog's `identifier` to its short ResourceCatalog identifier (e.g. `immport`) from `utils/catalog_identifier_lookup.tsv`, keyed by catalog `name`. A new catalog name needs a row there; the identifier comes from the RepoMetaCuration sheet |

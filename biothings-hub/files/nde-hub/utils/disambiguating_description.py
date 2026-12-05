@@ -1,7 +1,9 @@
 """Curated disambiguatingDescription summaries.
 
 Runs when the source has a CSV in `/data/nde-hub/disambiguating_descriptions/`
-mapping record ids to a processed summary.
+mapping record ids to a processed summary. ImmPort's is curated in the "GPT
+Summary Generation" Google Sheet and refreshed from it before each upload when
+the hub is configured for it (`drive_lookups.py`); the others are local only.
 """
 
 import csv
@@ -23,6 +25,11 @@ def load_descriptions(source):
         descriptions = {row["_id"].lower(): row["Processed Summary"] for row in csv.DictReader(file)}
     logger.info("Loaded %s disambiguating descriptions for %s", len(descriptions), source)
     return descriptions
+
+
+def reset_caches():
+    """Re-read the summary CSVs on the next upload."""
+    load_descriptions.cache_clear()
 
 
 def add_disambiguating_description(docs, source):
