@@ -1,3 +1,4 @@
+import copy
 import re
 from collections import defaultdict
 
@@ -5,6 +6,72 @@ import biothings.hub.databuild.builder as builder
 import biothings.utils.mongo as mongo
 from biothings.utils.dataload import merge_struct
 from pymongo import UpdateOne
+
+# An NIH project number, with or without its application type and support year
+# ("1U01HL150852-01" and "U01HL150852" are one grant).
+NIH_PROJECT_NUMBER = re.compile(r"[1-9]?([A-Z][0-9A-Z]{2}[A-Z]{2}\d{6})(?:-\d{2}[0-9A-Z]*)?")
+DEGREES = re.compile(r",\s*(?:ph\.?\s?d|m\.?d|m\.?p\.?h|m\.?sc?|dr\.?\s?p\.?h|sc\.?d|r\.?n|dvm|pharm\.?d)\b.*$", re.I)
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _name_key(name):
+    """A person or organization name without degrees, case or punctuation."""
+    name = DEGREES.sub("", str(name or "")).replace("&", "and")
+    return re.sub(r"[^a-z0-9]+", " ", name.casefold()).strip()
+
+
+def _author_key(author):
+    if not isinstance(author, dict):
+        return ("value", str(author))
+    name = author.get("name") or " ".join(str(author.get(part) or "") for part in ("givenName", "familyName"))
+    if key := _name_key(name):
+        return ("name", key)
+    return ("identifier", str(author.get("identifier") or ""))
+
+
+def _funding_key(grant):
+    if not isinstance(grant, dict):
+        return ("value", str(grant))
+    if identifier := re.sub(r"\s", "", str(grant.get("identifier") or "")).upper():
+        match = NIH_PROJECT_NUMBER.fullmatch(identifier)
+        return ("grant", match.group(1) if match else identifier)
+    funders = _as_list(grant.get("funder"))
+    return ("funder", tuple(sorted(_name_key(f.get("name")) for f in funders if isinstance(f, dict))))
+
+
+# The fields identifier_deduplication can combine instead of letting one record win.
+COMBINE_KEYS = {"author": _author_key, "funding": _funding_key}
+
+
+def combine_entries(first, second, key):
+    """The entries of two records' field, one per key, keeping the fuller of two that match."""
+    kept = {}
+    for entry in _as_list(first) + _as_list(second):
+        entry_key = key(entry)
+        if entry_key not in kept or (isinstance(entry, dict) and len(entry) > len(kept[entry_key])):
+            kept[entry_key] = entry
+    return list(kept.values())
+
+
+def merge_matched_docs(base_doc, provenance_doc, combine_fields=()):
+    """Merge two records of one dataset: catalogs are combined, a field only one record has is kept,
+    the base record wins the other fields, except `combine_fields`, whose entries are combined."""
+    before_merge = {field: copy.deepcopy(base_doc.get(field)) for field in combine_fields}
+    merged_doc = merge_struct(
+        base_doc,
+        provenance_doc,
+        aslistofdict="includedInDataCatalog",
+        include=["includedInDataCatalog"],
+    )
+    for field in combine_fields:
+        if combined := combine_entries(before_merge[field], provenance_doc.get(field), COMBINE_KEYS[field]):
+            merged_doc[field] = combined
+    return merged_doc
 
 
 class NDEDataBuilder(builder.DataBuilder):
@@ -163,6 +230,7 @@ class NDEDataBuilder(builder.DataBuilder):
         source_catalogs,
         prefer_matching_catalog_doc=False,
         keep_identifier_source_id=False,
+        combine_fields=(),
     ):
         """Given a source catalog (e.g., Data Discovery Engine (DDE)) and a list of primary source catalogs
         (e.g., NCBI Gene Expression Omnibus (NCBI GEO)), find and match the identifers from the source catalog
@@ -178,6 +246,8 @@ class NDEDataBuilder(builder.DataBuilder):
             keep_identifier_source_id (bool): When True, the merged record keeps the identifier-source catalog _id
                 and the matching records are deleted. Otherwise it keeps the matching source catalog _id and the
                 identifier-source record is deleted.
+            combine_fields (tuple): Fields (keys of COMBINE_KEYS: "author", "funding") whose entries from both
+                records are combined and deduplicated instead of one record's winning.
 
         Flag combinations (I = identifier-source record, M = matching source catalog record):
 
@@ -327,12 +397,7 @@ class NDEDataBuilder(builder.DataBuilder):
                 else:
                     base_doc = identifier_doc
                     provenance_doc = matching_doc
-                merged_doc = merge_struct(
-                    base_doc,
-                    provenance_doc,
-                    aslistofdict="includedInDataCatalog",
-                    include=["includedInDataCatalog"],
-                )
+                merged_doc = merge_matched_docs(base_doc, provenance_doc, combine_fields)
                 merged_doc["_id"] = merged_id
                 bulk_operations.append(
                     UpdateOne(
@@ -394,10 +459,13 @@ class NDEDataBuilder(builder.DataBuilder):
             prefer_matching_catalog_doc=True,
         )
 
+        # Vivli's record wins, but RADx's grants and investigators are kept beside Vivli's
+        # sponsor and organization author rather than dropped.
         self.identifier_deduplication(
             "Vivli",
             ["COVID Rapid Acceleration of Diagnostics (RADx) Data Hub"],
             keep_identifier_source_id=True,
+            combine_fields=("author", "funding"),
         )
 
         if "empiar" in source_names:
