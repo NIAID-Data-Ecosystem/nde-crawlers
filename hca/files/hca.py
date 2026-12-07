@@ -1,5 +1,6 @@
 import datetime
 import logging
+import math
 import re
 
 import requests
@@ -12,6 +13,23 @@ PROJECT_UUID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])"
 
 def format_uuid(value):
     return f"{value[:8]}-{value[8:12]}-{value[12:16]}-{value[16:20]}-{value[20:]}"
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def get_project_uuid(source):
@@ -305,14 +323,14 @@ def parse():
                     {"@type": "DefinedTerm", "name": technique} for technique in techniques
                 ]
 
-            # one DataDownload per file format summary; contentSize is the format's total in bytes
+            # one DataDownload per file format summary; totalSize is the format's total in bytes
             distribution = []
             for file_type_summary in metadata.get("fileTypeSummaries") or []:
                 data_download = {"@type": "DataDownload"}
                 if file_format := file_type_summary.get("format"):
                     data_download["encodingFormat"] = file_format.lstrip(".")
-                if (total_size := file_type_summary.get("totalSize")) is not None:
-                    data_download["contentSize"] = total_size
+                if content_size := format_size(file_type_summary.get("totalSize")):
+                    data_download["contentSize"] = content_size
                 if content_descriptions := [d for d in file_type_summary.get("contentDescription") or [] if d]:
                     data_download["description"] = ", ".join(content_descriptions)
                 if len(data_download) > 1:
