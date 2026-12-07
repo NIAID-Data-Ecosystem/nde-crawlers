@@ -155,8 +155,13 @@ def parse():
                         author_obj["identifier"] = (
                             orcid_id if orcid_id.startswith("http") else "https://orcid.org/" + orcid_id
                         )
-                    if institution_name := (contributor.get("institution") or {}).get("name"):
+                    institution = contributor.get("institution") or {}
+                    if institution_name := institution.get("name"):
                         author_obj["affiliation"] = {"@type": "Organization", "name": institution_name}
+                        if ror_id := (institution.get("ror_id") or "").strip():
+                            author_obj["affiliation"]["identifier"] = (
+                                ror_id if ror_id.startswith("http") else "https://ror.org/" + ror_id
+                            )
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
