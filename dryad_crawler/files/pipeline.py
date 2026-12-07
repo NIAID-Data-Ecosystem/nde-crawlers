@@ -203,12 +203,16 @@ class DryadItemProcessorPipeline:
             fds = []
             for funder in funding:
                 fd = {"@type": "MonetaryGrant"}
+                organization = {"@type": "Organization"}
                 if name := funder.get("organization"):
-                    fd["funder"] = {"@type": "Organization", "name": name}
-                if add_type := funder.get("identifierType"):
-                    fd["additionalType"] = add_type
-                if url := funder.get("identifier"):
-                    fd["url"] = url
+                    organization["name"] = name
+                # the funder's ROR id or Crossref Funder ID, per identifierType
+                if funder_id := funder.get("identifier"):
+                    organization["identifier"] = funder_id
+                if len(organization) > 1:
+                    fd["funder"] = organization
+                if (award_uri := funder.get("awardURI")) and award_uri.startswith("http"):
+                    fd["url"] = award_uri
                 if identifier := funder.get("awardNumber"):
                     fd["identifier"] = identifier
                 fds.append(fd)
