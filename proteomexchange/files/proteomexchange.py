@@ -47,6 +47,57 @@ PARENT_DATASETS = {
 # Newer records prefix the NCBI TaxID with its namespace ("NEWT:9606", "NCBITaxon:9606").
 TAXID_PREFIX = re.compile(r"^(NEWT|NCBITaxon|taxonomy):", re.IGNORECASE)
 
+# The dataset's SDRF (sample and data relationship format) tables, served with
+# resultType=extended, in order of preference. The AI-generated "agentic" table is never used.
+SDRF_SOURCES = ("curated", "repository")
+SDRF_SOURCE_NAME = "source name"
+SDRF_ORGANISM = "characteristics[organism]"
+SDRF_ORGANISM_PART = "characteristics[organism part]"
+SDRF_CELL_TYPE = "characteristics[cell type]"
+SDRF_DISEASE = "characteristics[disease]"
+SDRF_SEX = "characteristics[sex]"
+SDRF_DEVELOPMENTAL_STAGE = "characteristics[developmental stage]"
+SDRF_AGE = "characteristics[age]"
+SDRF_INSTRUMENT = "comment[instrument]"
+SDRF_ACQUISITION_METHOD = "comment[proteomics data acquisition method]"
+SDRF_DATA_FILE = "comment[data file]"
+# The columns the samples are built from; the cache keeps only these.
+SDRF_COLUMNS = (
+    SDRF_SOURCE_NAME,
+    SDRF_ORGANISM,
+    SDRF_ORGANISM_PART,
+    SDRF_CELL_TYPE,
+    SDRF_DISEASE,
+    SDRF_SEX,
+    SDRF_DEVELOPMENTAL_STAGE,
+    SDRF_AGE,
+    SDRF_INSTRUMENT,
+    SDRF_ACQUISITION_METHOD,
+    SDRF_DATA_FILE,
+)
+# SDRF values for "does not apply" or "was not recorded".
+SDRF_PLACEHOLDERS = {"", "not applicable", "not available", "n/a", "na", "none", "unknown", "not specified", "missing"}
+# The disease value of a sample from a healthy donor.
+HEALTHY = {"normal", "healthy"}
+# An ontology value in key=value form, as in "NT=Orbitrap Fusion;AC=MS:1002416".
+SDRF_ONTOLOGY_VALUE = re.compile(r"\s*(?:NT|AC)\s*=", re.IGNORECASE)
+SDRF_KEY_VALUE = re.compile(r"(?:^|;)\s*([A-Za-z]{2})\s*=\s*([^;]*)")
+# Ontologies whose terms resolve at purl.obolibrary.org, by their prefix's spelling there.
+OBO_PREFIXES = {
+    prefix.upper(): prefix
+    for prefix in ("BTO", "CL", "CLO", "DOID", "HsapDv", "MmusDv", "MONDO", "MS", "NCBITaxon", "PATO", "UBERON")
+}
+# An SDRF age ("58Y", "8W") or age range ("40Y-50Y"), with its unit as a UO term.
+SDRF_AGE_VALUE = re.compile(r"(\d+(?:\.\d+)?)\s*([YMWD])(?:\s*-\s*(\d+(?:\.\d+)?)\s*([YMWD]))?", re.IGNORECASE)
+AGE_UNITS = {
+    "Y": ("year", "UO:0000036"),
+    "M": ("month", "UO:0000035"),
+    "W": ("week", "UO:0000034"),
+    "D": ("day", "UO:0000033"),
+}
+# Characters a source name cannot keep in a Sample _id.
+ID_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
 
 def _get_session():
     """Create a requests session with retry logic and connection pooling."""
@@ -187,6 +238,272 @@ def _parse_citations_from_html(publication_html, dataset_doi=None):
                 dois.append(doi_match.group(1).strip())
     citations = [] if pmids else [{"@type": "ScholarlyArticle", "doi": doi} for doi in dois]
     return pmids, citations
+
+
+def _compact_sdrf(dataset):
+    """Replace an extended record's SDRF tables with the one the parser uses, cut to its columns.
+
+    The curated SDRF wins over the repository's; the agentic one is never kept. Rows that
+    repeat once the other columns are gone are kept once, so the cache stays small.
+    """
+    metadata = dataset.pop("sdrf_metadata", None) or {}
+    for source in SDRF_SOURCES:
+        entry = (metadata.get("sdrf_source") or {}).get(source) or {}
+        table = entry.get("sdrf_data") or {}
+        titles = [str(title).strip().lower() for title in table.get("titles") or []]
+        if SDRF_SOURCE_NAME not in titles or not table.get("rows"):
+            continue
+        columns = [index for index, title in enumerate(titles) if title in SDRF_COLUMNS]
+        rows = dict.fromkeys(
+            tuple(row[index] if index < len(row) else None for index in columns) for row in table["rows"]
+        )
+        dataset["sdrf"] = {
+            "source": source,
+            "url": entry.get("ui_url"),
+            "titles": [titles[index] for index in columns],
+            "rows": [list(row) for row in rows],
+        }
+        break
+    return dataset
+
+
+def _sdrf_value(value):
+    """An SDRF cell's text, or None for an empty cell or a placeholder ("not available")."""
+    text = " ".join(str(value).split()) if value is not None else ""
+    return None if text.casefold() in SDRF_PLACEHOLDERS else text
+
+
+def _sdrf_samples(dataset):
+    """The SDRF's samples by source name, each with its distinct values per column, in table order."""
+    sdrf = dataset.get("sdrf") or {}
+    titles = sdrf.get("titles") or []
+    samples = {}
+    for row in sdrf.get("rows") or []:
+        cells = list(zip(titles, row))
+        if not (name := next((_sdrf_value(value) for title, value in cells if title == SDRF_SOURCE_NAME), None)):
+            continue
+        sample = samples.setdefault(name, {})
+        for title, value in cells:
+            if title != SDRF_SOURCE_NAME and (value := _sdrf_value(value)) and value not in sample.get(title, []):
+                sample.setdefault(title, []).append(value)
+    return samples
+
+
+def _sdrf_term(value):
+    """An SDRF value as a DefinedTerm. An "NT=name;AC=accession" value keeps its accession."""
+    pairs = {}
+    if SDRF_ONTOLOGY_VALUE.match(value):
+        for key, text in SDRF_KEY_VALUE.findall(value):
+            if text.strip():
+                pairs.setdefault(key.upper(), text.strip())
+    if not (name := pairs.get("NT") if pairs else value):
+        return None
+    term = {"@type": "DefinedTerm", "name": name}
+    if accession := pairs.get("AC"):
+        prefix, _, local = accession.partition(":")
+        term["identifier"] = accession
+        term["inDefinedTermSet"] = prefix.upper()
+        if (obo_prefix := OBO_PREFIXES.get(prefix.upper())) and local:
+            term["url"] = f"http://purl.obolibrary.org/obo/{obo_prefix}_{local}"
+    return term
+
+
+def _term_key(term):
+    if term.get("@type") == "QuantitativeValue":
+        return ("value", term.get("unitText"), term.get("minValue"), term.get("maxValue"))
+    return ("term", str(term.get("identifier") or term.get("name")).casefold())
+
+
+def _unique_terms(terms):
+    """`terms` without None and without repeats (same accession, or same name when there is none)."""
+    unique = {}
+    for term in terms:
+        if term:
+            unique.setdefault(_term_key(term), term)
+    return list(unique.values())
+
+
+def _instrument_term(value):
+    """An SDRF instrument as the dataset's instruments are written: MS terms keep their accession."""
+    if not (term := _sdrf_term(value)):
+        return None
+    instrument = {"@type": "DefinedTerm", "name": term["name"]}
+    if str(term.get("identifier") or "").startswith("MS:"):
+        instrument["identifier"] = term["identifier"]
+        instrument["url"] = term["url"]
+    return instrument
+
+
+def _technique_term(value):
+    """An SDRF acquisition method, capitalized the same way whatever case the SDRF used."""
+    if term := _sdrf_term(value):
+        term["name"] = term["name"][:1].upper() + term["name"][1:]
+    return term
+
+
+def _age(value):
+    """An SDRF age ("58Y", "40Y-50Y") as a QuantitativeValue, or None when it has another form."""
+    if not (match := SDRF_AGE_VALUE.fullmatch(value.strip())):
+        return None
+    low, unit, high, high_unit = match.groups()
+    if high_unit and high_unit.upper() != unit.upper():
+        return None
+    unit_text, unit_code = AGE_UNITS[unit.upper()]
+    low, high = float(low), float(high or low)
+    return {
+        "@type": "QuantitativeValue",
+        "minValue": int(low) if low.is_integer() else low,
+        "maxValue": int(high) if high.is_integer() else high,
+        "unitText": unit_text,
+        "unitCode": unit_code,
+    }
+
+
+def _organism_key(name):
+    """An organism name without the common name PX adds in parentheses ("Homo sapiens (Human)")."""
+    return re.sub(r"\s*\([^()]*\)$", "", name).strip().casefold()
+
+
+def _species_term(value, dataset_species):
+    """An SDRF organism, with the NCBI TaxID the dataset gives that organism."""
+    term = _sdrf_term(value)
+    if term and not term.get("identifier"):
+        taxid = (dataset_species.get(_organism_key(term["name"])) or {}).get("identifier", "")
+        if taxid := TAXID_PREFIX.sub("", taxid):
+            term.update(identifier=f"NCBITAXON:{taxid}", inDefinedTermSet="NCBITAXON")
+    return term
+
+
+def _sample_fields(values, dataset_species):
+    """One SDRF sample's values as Sample fields."""
+    fields = {
+        "species": _unique_terms(_species_term(value, dataset_species) for value in values.get(SDRF_ORGANISM, [])),
+        "anatomicalStructure": _unique_terms(map(_sdrf_term, values.get(SDRF_ORGANISM_PART, []))),
+        "cellType": _unique_terms(map(_sdrf_term, values.get(SDRF_CELL_TYPE, []))),
+        "healthCondition": _unique_terms(
+            _sdrf_term(value) for value in values.get(SDRF_DISEASE, []) if value.casefold() not in HEALTHY
+        ),
+        "sex": _unique([value.lower() for value in values.get(SDRF_SEX, [])]),
+        "developmentalStage": _unique_terms(
+            [_sdrf_term(value) for value in values.get(SDRF_DEVELOPMENTAL_STAGE, [])]
+            + [_age(value) for value in values.get(SDRF_AGE, [])]
+        ),
+        "instrument": _unique_terms(map(_instrument_term, values.get(SDRF_INSTRUMENT, []))),
+        "measurementTechnique": _unique_terms(map(_technique_term, values.get(SDRF_ACQUISITION_METHOD, []))),
+    }
+    return {field: value for field, value in fields.items() if value}
+
+
+def _aggregate_ages(stages):
+    """Developmental stages with the ages of one unit folded into one range."""
+    ranges, aggregated = {}, []
+    for stage in stages:
+        if stage.get("@type") != "QuantitativeValue":
+            aggregated.append(stage)
+        elif (unit := stage["unitText"]) not in ranges:
+            ranges[unit] = dict(stage)
+        else:
+            ranges[unit]["minValue"] = min(ranges[unit]["minValue"], stage["minValue"])
+            ranges[unit]["maxValue"] = max(ranges[unit]["maxValue"], stage["maxValue"])
+    return aggregated + list(ranges.values())
+
+
+def _sample_collection(pxd_id, sample_fields, instruments):
+    """The dataset's samples: their number and the values they have between them.
+
+    `identifier` is what the samples' isBasisFor names, which the portal looks them up by.
+    """
+    aggregate = {"@type": "Sample", "additionalType": "ExperimentalRunSample"}
+    for field in ("anatomicalStructure", "cellType", "developmentalStage", "instrument"):
+        terms = (instruments if field == "instrument" else []) + [
+            term for fields in sample_fields for term in fields.get(field, [])
+        ]
+        if terms := _unique_terms(terms):
+            aggregate[field] = _aggregate_ages(terms) if field == "developmentalStage" else terms
+    if sexes := _unique([sex for fields in sample_fields for sex in fields.get("sex", [])]):
+        aggregate["sex"] = sexes
+    return {
+        "@type": "SampleCollection",
+        "identifier": pxd_id,
+        "numberOfItems": {"@type": "QuantitativeValue", "value": len(sample_fields), "unitText": "sample"},
+        "aggregateElement": aggregate,
+    }
+
+
+def _sample_records(dataset_doc, samples, sample_fields, techniques, files_by_name):
+    """One Sample record per SDRF source name, which isBasisFor points at its dataset."""
+    pxd_id = dataset_doc["_id"]
+    is_basis_for = {"@type": "Dataset", "identifier": pxd_id, "url": dataset_doc["url"]}
+    if dataset_doc.get("name"):
+        is_basis_for["name"] = dataset_doc["name"]
+    records, used_ids = [], set()
+    for (source_name, values), fields in zip(samples.items(), sample_fields):
+        # Source names are only unique within a dataset; the hub lowercases _ids.
+        slug = base = ID_UNSAFE.sub("_", source_name).strip("_")[:150] or "sample"
+        count = 1
+        while slug.casefold() in used_ids:
+            count += 1
+            slug = f"{base}_{count}"
+        used_ids.add(slug.casefold())
+        record = {
+            "_id": f"{pxd_id}_samples_{slug}",
+            "@type": "Sample",
+            "additionalType": "ExperimentalRunSample",
+            "identifier": f"{pxd_id}_sample_{slug}",
+            "name": f"{dataset_doc.get('name') or pxd_id} ({source_name})",
+            "url": dataset_doc["url"],
+            "isBasisFor": dict(is_basis_for),
+            "includedInDataCatalog": dict(dataset_doc["includedInDataCatalog"]),
+        }
+        for field in ("conditionsOfAccess", "license", "usageInfo", "datePublished", "dateModified"):
+            if field in dataset_doc:
+                record[field] = dataset_doc[field]
+        record.update(fields)
+        if "sex" in record and len(record["sex"]) == 1:
+            record["sex"] = record["sex"][0]
+        record["measurementTechnique"] = _unique_terms(
+            [dict(term) for term in techniques] + fields.get("measurementTechnique", [])
+        )
+        distribution = []
+        for file_name in values.get(SDRF_DATA_FILE, []):
+            download = {"@type": "DataDownload", "name": file_name}
+            if url := files_by_name.get(file_name):
+                download["contentUrl"] = url
+            distribution.append(download)
+        if distribution:
+            record["distribution"] = distribution
+        records.append(record)
+    return records
+
+
+def _parse_records(dataset):
+    """The dataset's Dataset record followed by a Sample record per SDRF sample."""
+    samples = _sdrf_samples(dataset)
+    result = _parse_dataset(dataset)
+    if not result:
+        return []
+    if not samples:
+        return [result]
+    dataset_species = {_organism_key(term["name"]): term for term in result.get("species", [])}
+    techniques = list(result.get("measurementTechnique", []))
+    sample_fields = [_sample_fields(values, dataset_species) for values in samples.values()]
+    instruments = list(result.get("sample", {}).get("instrument", []))
+    result["sample"] = _sample_collection(result["_id"], sample_fields, instruments)
+    # Organisms, diseases and acquisition methods are dataset fields, not sample aggregate ones.
+    for field in ("species", "healthCondition", "measurementTechnique"):
+        key = _organism_key if field == "species" else str.casefold
+        known = {key(term.get("name", "")) for term in result.get(field, [])}
+        for term in _unique_terms(term for fields in sample_fields for term in fields.get(field, [])):
+            if key(term["name"]) not in known:
+                known.add(key(term["name"]))
+                # The hub resolves a dataset's organisms by name.
+                new_term = {"@type": "DefinedTerm", "name": term["name"]} if field == "species" else dict(term)
+                result[field] = result.get(field, []) + [new_term]
+    files_by_name = {}
+    for download in result.get("distribution", []):
+        if download.get("name"):
+            files_by_name.setdefault(download["name"], download["contentUrl"])
+    return [result] + _sample_records(result, samples, sample_fields, techniques, files_by_name)
 
 
 def _parse_dataset(dataset):
@@ -466,9 +783,9 @@ class ProteomeXchange(NDEDatabase):
         return pxd_ids
 
     def _fetch_dataset(self, session, pxd_id):
-        """Fetch a single dataset from the individual PROXI endpoint."""
+        """Fetch a single dataset from the individual PROXI endpoint, with its SDRF tables."""
         url = f"{PROXI_BASE}/datasets/{pxd_id}"
-        response = session.get(url, timeout=60)
+        response = session.get(url, params={"resultType": "extended"}, timeout=120)
         response.raise_for_status()
         return response.json()
 
@@ -484,7 +801,7 @@ class ProteomeXchange(NDEDatabase):
         for i, pxd_id in enumerate(pxd_ids):
             try:
                 dataset = self._fetch_dataset(session, pxd_id)
-                yield (pxd_id, json.dumps(dataset))
+                yield (pxd_id, json.dumps(_compact_sdrf(dataset)))
                 count += 1
                 if count % 500 == 0:
                     logger.info("Cached %s / %s records (errors: %s)", count, len(pxd_ids), errors)
@@ -500,22 +817,23 @@ class ProteomeXchange(NDEDatabase):
         logger.info("Finished loading cache. Total cached: %s, Errors: %s", count, errors)
 
     def parse(self, records):
-        """Parse cached records into NDE-schema dataset documents."""
+        """Parse cached records into NDE-schema Dataset documents and their Sample documents."""
         count = 0
+        samples = 0
         errors = 0
         for record in records:
             pxd_id = record[0]
             try:
-                dataset = json.loads(record[1])
-                result = _parse_dataset(dataset)
-                if result:
-                    yield result
-                    count += 1
-                    if count % 500 == 0:
-                        logger.info("Parsed %s records (errors: %s)", count, errors)
+                parsed = _parse_records(json.loads(record[1]))
             except Exception as e:
                 errors += 1
                 logger.error("Error parsing %s: %s", pxd_id, e)
                 continue
+            if parsed:
+                yield from parsed
+                count += 1
+                samples += len(parsed) - 1
+                if count % 500 == 0:
+                    logger.info("Parsed %s datasets and %s samples (errors: %s)", count, samples, errors)
 
-        logger.info("Finished parsing. Total records: %s, Errors: %s", count, errors)
+        logger.info("Finished parsing. Total datasets: %s, Samples: %s, Errors: %s", count, samples, errors)

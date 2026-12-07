@@ -1,7 +1,8 @@
-from hub.dataload.nde import NDESourceUploader
+from hub.dataload.nde import NDECombinedUploader
 
 
-class ProteomeXchangeUploader(NDESourceUploader):
+# parse() yields Dataset records and the Sample records of their SDRF, so the mapping covers both.
+class ProteomeXchangeUploader(NDECombinedUploader):
     name = "proteomexchange"
     # Merged after OmicsDI: keep OmicsDI's catalog entry and the fields only OmicsDI has.
     __metadata__ = {
