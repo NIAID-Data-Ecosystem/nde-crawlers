@@ -70,6 +70,36 @@ DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # Donor clinical data groups that NDE records as health conditions.
 CONDITION_GROUPS = {"medical history", "mechanism of injury"}
+MECHANISM_OF_INJURY = "mechanism of injury"
+# A mechanism of injury ("Blunt injury", "Cardiovascular") is recorded as MONDO's injury,
+# with the mechanism itself as the originalName.
+INJURY = {
+    "@type": "DefinedTerm",
+    "name": "injury",
+    "identifier": "MONDO:0021178",
+    "inDefinedTermSet": "MONDO",
+    "url": "http://purl.obolibrary.org/obo/MONDO_0021178",
+}
+# OBI's protocol, the additionalType of the protocols a dataset or sample is based on.
+PROTOCOL_TYPE = {
+    "@type": "DefinedTerm",
+    "name": "protocol",
+    "identifier": "OBI:0000272",
+    "inDefinedTermSet": "OBI",
+    "url": "http://purl.obolibrary.org/obo/OBI_0000272",
+}
+
+SEARCH_API = "https://search.api.hubmapconsortium.org/v3/portal/search"
+ENTITY_API = "https://entity.api.hubmapconsortium.org/entities/{}"
+# Repositories in a processed dataset's provenance that ingest or validate the upload rather than analyze it.
+INGEST_REPOSITORIES = {"ingest-pipeline", "ingest-validation-tools"}
+# A metadata key holding a protocol DOI: preparation_protocol_doi, library_construction_protocols_io_doi, ...
+PROTOCOL_KEY = re.compile(r"protocols?(_io)?_doi$")
+GITHUB_REPOSITORY = re.compile(r"https?://github\.com/+([^/\s]+)/([^/\s]+?)(?:\.git)?/*")
+# An antibody's imaging channel or dye ("Channel:0:1", "Cycle2_CH2", "Alexaflour 488", "Cy3 (mouse)")
+# rather than its target.
+CHANNEL_LABEL = re.compile(r"channel|cycle\s*\d|^ch\s*\d|alexa|fluor|\bcy\d|dylight|\batto\b|\bfitc\b", re.IGNORECASE)
+ANTIBODY_WORDS = re.compile(r"^anti[-\s]+|\s+antibody$", re.IGNORECASE)
 
 
 def format_size(size_bytes):
@@ -159,7 +189,7 @@ def _search_entity_ids(entity_type, page_size=5000):
 
     A single search returns at most 10,000 hits, so this pages with search_after.
     """
-    url = "https://search.api.hubmapconsortium.org/v3/portal/search"
+    url = SEARCH_API
     payload = {
         "query": {
             "bool": {
@@ -183,6 +213,127 @@ def _search_entity_ids(entity_type, page_size=5000):
         if len(hits) < page_size:
             return ids
         payload["search_after"] = hits[-1]["sort"]
+
+
+def _search_sources(entity_type, fields):
+    """The `fields` of every current entity of `entity_type`. There are only dozens of Collections and Publications."""
+    payload = {
+        "query": {
+            "bool": {
+                "must_not": [{"exists": {"field": "next_revision_uuid"}}],
+                "filter": [{"term": {"entity_type.keyword": entity_type}}],
+            }
+        },
+        "_source": fields,
+        "size": 10000,
+    }
+    resp = requests.post(SEARCH_API, json=payload, timeout=120)
+    resp.raise_for_status()
+    return [hit["_source"] for hit in resp.json()["hits"]["hits"]]
+
+
+def get_collections():
+    """The HuBMAP Collections each dataset is part of, as isPartOf entries, by dataset uuid."""
+    by_dataset = {}
+    for collection in _search_sources("Collection", ["uuid", "hubmap_id", "title", "registered_doi", "datasets.uuid"]):
+        if not (uuid := collection.get("uuid")):
+            continue
+        entry = {
+            "@type": "CreativeWork",
+            "identifier": collection.get("hubmap_id") or uuid,
+            "url": f"{PORTAL}/collection/{uuid}",
+        }
+        if title := _first_text(collection.get("title")):
+            entry["name"] = title
+        if doi := DOI.search(str(collection.get("registered_doi") or "")):
+            entry["doi"] = doi.group()
+        for dataset in _ensure_list(collection.get("datasets")):
+            if isinstance(dataset, dict) and dataset.get("uuid"):
+                by_dataset.setdefault(dataset["uuid"], []).append(entry)
+    logger.info("Collections: %s datasets are in one", len(by_dataset))
+    return by_dataset
+
+
+def get_publications():
+    """The publications HuBMAP registered against the datasets they used, as citations, by dataset uuid."""
+    by_dataset = {}
+    fields = ["uuid", "title", "publication_doi", "publication_url", "immediate_ancestor_ids"]
+    for publication in _search_sources("Publication", fields):
+        citation = {"@type": "ScholarlyArticle"}
+        if title := _first_text(publication.get("title")):
+            citation["name"] = title
+        if doi := DOI.search(str(publication.get("publication_doi") or "")):
+            citation["doi"] = doi.group().rstrip(".,;")
+            citation["url"] = f"https://doi.org/{citation['doi']}"
+        elif url := _first_text(publication.get("publication_url")):
+            citation["url"] = url
+        if len(citation) == 1:
+            continue
+        for dataset_uuid in _ensure_list(publication.get("immediate_ancestor_ids")):
+            by_dataset.setdefault(dataset_uuid, []).append(citation)
+    logger.info("Publications: %s datasets are cited", len(by_dataset))
+    return by_dataset
+
+
+def _antibody_variables(uuid):
+    """'<target> protein abundance' for each antibody in a dataset's panel, from the entity API.
+
+    The target is the lab's antibody name or channel when it names one, otherwise the UniProt
+    accession every panel entry has.
+    """
+    try:
+        resp = requests.get(ENTITY_API.format(uuid), timeout=60)
+        resp.raise_for_status()
+        antibodies = resp.json().get("antibodies") or []
+    except (requests.RequestException, ValueError) as error:
+        logger.warning("No antibody panel for dataset %s: %s", uuid, error)
+        return []
+    variables = {}
+    for antibody in _ensure_list(antibodies):
+        if not isinstance(antibody, dict):
+            continue
+        if not (accession := re.split(r"[\s,;]+", str(antibody.get("uniprot_accession_number") or "").strip())[0]):
+            continue
+        target = ANTIBODY_WORDS.sub("", str(_first_text(antibody.get("antibody_name")) or "")).strip()
+        channel = str(_first_text(antibody.get("channel_id")) or "").strip()
+        if not target and channel and not CHANNEL_LABEL.search(channel):
+            target = channel
+        name = f"{target or accession} protein abundance"
+        variables.setdefault(
+            name.casefold(),
+            {
+                "@type": "DefinedTerm",
+                "name": name,
+                "identifier": accession,
+                "inDefinedTermSet": "UniProt",
+                "url": f"https://www.uniprot.org/uniprotkb/{accession}",
+            },
+        )
+    return list(variables.values())
+
+
+def _pipelines(metadata):
+    """The analysis pipelines a processed dataset was made with, one per repository, from its ingest provenance.
+
+    HuBMAP's own ingest and validation tooling is left out; raw datasets list only that.
+    """
+    if metadata.get("processing") != "processed":
+        return []
+    ingest_metadata = metadata.get("ingest_metadata") if isinstance(metadata.get("ingest_metadata"), dict) else {}
+    pipelines = {}
+    for step in _ensure_list(ingest_metadata.get("dag_provenance_list")):
+        if not isinstance(step, dict) or not (match := GITHUB_REPOSITORY.fullmatch(str(step.get("origin") or ""))):
+            continue
+        owner, name = match.groups()
+        if name in INGEST_REPOSITORIES:
+            continue
+        repository = f"https://github.com/{owner}/{name}"
+        pipeline = pipelines.setdefault(
+            repository.casefold(), {"@type": "SoftwareSourceCode", "name": name, "codeRepository": repository}
+        )
+        if "version" not in pipeline and (version := _first_text(step.get("version")) or _first_text(step.get("hash"))):
+            pipeline["version"] = str(version)
+    return list(pipelines.values())
 
 
 def get_ids():
@@ -268,7 +419,8 @@ def _metadata_properties(sample_metadata):
         return []
     pairs = []
     for key, raw_value in sample_metadata.items():
-        if key in _SKIPPED_METADATA_KEYS or key.endswith("_unit"):
+        # Protocol DOIs are isBasedOn entries (_protocols).
+        if key in _SKIPPED_METADATA_KEYS or key.endswith("_unit") or PROTOCOL_KEY.search(key):
             continue
         value = _first_scalar(raw_value)
         if value is None or str(value).strip().casefold() in _PLACEHOLDER_VALUES:
@@ -361,11 +513,11 @@ def _authors(metadata):
 
 
 def _protocols(dataset_metadata):
-    """The protocol DOIs and links in a dataset's metadata (preparation_protocol_doi, *_protocols_io_doi, ...)."""
+    """The protocol DOIs and links in a dataset's or sample's metadata (preparation_protocol_doi, ...)."""
     protocols = []
     seen = set()
-    for key, values in dataset_metadata.items():
-        if not re.search(r"protocols?(_io)?_doi$", key):
+    for key, values in (dataset_metadata if isinstance(dataset_metadata, dict) else {}).items():
+        if not PROTOCOL_KEY.search(key):
             continue
         # "library_construction_protocols_io_doi" -> "Library construction protocol"
         label = re.sub(r"_?protocols?(_io)?_doi$", "", key).replace("_", " ").strip()
@@ -384,6 +536,7 @@ def _protocols(dataset_metadata):
             seen.add(seen_key)
             if "protocols.io" in work["url"]:
                 work["includedInDataCatalog"] = dict(PROTOCOLS_IO)
+            work["additionalType"] = dict(PROTOCOL_TYPE)
             protocols.append(work)
     return protocols
 
@@ -426,8 +579,10 @@ def _donor_conditions(donor):
     ]
     if not items:
         mapped = donor.get("mapped_metadata") if isinstance(donor.get("mapped_metadata"), dict) else {}
-        names = _ensure_list(mapped.get("medical_history")) + _ensure_list(mapped.get("mechanism_of_injury"))
-        items = [{"preferred_term": name} for name in names]
+        items = [{"preferred_term": name} for name in _ensure_list(mapped.get("medical_history"))] + [
+            {"preferred_term": name, "grouping_concept_preferred_term": MECHANISM_OF_INJURY}
+            for name in _ensure_list(mapped.get("mechanism_of_injury"))
+        ]
 
     conditions = []
     seen = set()
@@ -436,6 +591,9 @@ def _donor_conditions(donor):
         if not name or str(name).casefold() in seen:
             continue
         seen.add(str(name).casefold())
+        if str(item.get("grouping_concept_preferred_term") or "").strip().casefold() == MECHANISM_OF_INJURY:
+            conditions.append({**INJURY, "originalName": str(name)})
+            continue
         term = {"@type": "DefinedTerm", "name": str(name)}
         code = str(item.get("code") or "").strip()
         vocabulary = str(item.get("sab") or "").strip()
@@ -736,6 +894,14 @@ def parse_samples(datasets_by_sample):
         if properties:
             output["additionalProperty"] = properties
 
+        # The preparation protocols of the sample and of the samples it was cut from.
+        protocols = {}
+        for _, level_metadata in levels:
+            for protocol in _protocols(level_metadata.get("metadata")):
+                protocols.setdefault(protocol["url"].casefold(), protocol)
+        if protocols:
+            output["isBasedOn"] = list(protocols.values())
+
         # Every record is an assayed sample. It isBasisFor each crawled Dataset that lists it in source_samples,
         # processed datasets included, which matches the Dataset's sample collection.
         output["additionalType"] = "ExperimentalRunSample"
@@ -746,7 +912,7 @@ def parse_samples(datasets_by_sample):
     logger.info("Finished parsing %s samples", count)
 
 
-def parse_datasets(datasets):
+def parse_datasets(datasets, collections=None, publications=None):
     # Titles of every crawled Dataset, to name the datasets a record is derived from or the basis for.
     titles = {
         metadata["uuid"]: title
@@ -786,6 +952,13 @@ def parse_datasets(datasets):
 
         if author_list := _authors(metadata):
             output["author"] = author_list
+        elif group_name := _first_text(metadata.get("group_name")):
+            # Mostly processed datasets, which list no contributors: the lab that registered them.
+            output["author"] = [{"@type": "Organization", "name": group_name}]
+
+        # The Dataset creativeWorkStatus enum has no "Retracted"; Retired is the closest.
+        if metadata.get("status") == "Retracted":
+            output["creativeWorkStatus"] = "Retired"
 
         if created_timestamp := metadata.get("created_timestamp"):
             output["dateCreated"] = _date(created_timestamp)
@@ -861,12 +1034,21 @@ def parse_datasets(datasets):
 
         dataset_metadata = metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else {}
 
-        # Preparation and other protocols, and the raw dataset a processed one was derived from.
-        is_based_on = _protocols(dataset_metadata) + _dataset_links(metadata.get("immediate_ancestors"), titles)
+        # Preparation and other protocols, the analysis pipelines of a processed dataset, and the dataset it was
+        # derived from.
+        is_based_on = (
+            _protocols(dataset_metadata)
+            + _pipelines(metadata)
+            + _dataset_links(metadata.get("immediate_ancestors"), titles)
+        )
         if is_based_on:
             output["isBasedOn"] = is_based_on
         if is_basis_for := _dataset_links(metadata.get("immediate_descendants"), titles):
             output["isBasisFor"] = is_basis_for
+        if is_part_of := (collections or {}).get(uuid):
+            output["isPartOf"] = [dict(collection) for collection in is_part_of]
+        if citations := (publications or {}).get(uuid):
+            output["citation"] = [dict(citation) for citation in citations]
 
         # "RNA", "Protein", "Nucleic acid + protein"
         analyte_class = _first_text(metadata.get("analyte_class")) or _first_text(dataset_metadata.get("analyte_class"))
@@ -875,6 +1057,10 @@ def parse_datasets(datasets):
             output["variableMeasured"] = [
                 {"@type": "DefinedTerm", "name": f"{analyte[:1].upper()}{analyte[1:]}"} for analyte in analytes
             ]
+        # The proteins a multiplexed imaging dataset's antibody panel targets.
+        if uuid and (dataset_metadata.get("number_of_antibodies") or dataset_metadata.get("antibodies_path")):
+            if antibody_variables := _antibody_variables(uuid):
+                output["variableMeasured"] = output.get("variableMeasured", []) + antibody_variables
 
         # Protected (human sequence) data are requested through the dbGaP study, and deposited in SRA.
         if dbgap_study_url := _first_text(metadata.get("dbgap_study_url")):
@@ -908,5 +1094,5 @@ def parse_datasets(datasets):
 
 def parse():
     datasets = get_ids()
-    yield from parse_datasets(datasets)
+    yield from parse_datasets(datasets, get_collections(), get_publications())
     yield from parse_samples(_index_source_samples(datasets))
