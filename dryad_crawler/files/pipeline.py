@@ -26,6 +26,8 @@ RELATED_WORKS = {
     "dataset": "isRelatedTo",
 }
 
+DOI_URL = re.compile(r"^https?://(dx\.)?doi\.org/", re.IGNORECASE)
+
 # API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.
 METRICS = {
     "views": ("Views", "View", "https://schema.org/ViewAction"),
@@ -57,7 +59,7 @@ class DryadItemProcessorPipeline:
         if identifier.startswith("http"):
             entry["url"] = identifier
         if (work.get("identifierType") or "").casefold() == "doi":
-            entry["identifier"] = re.sub(r"^https?://(dx\.)?doi\.org/", "", identifier, flags=re.IGNORECASE)
+            entry["identifier"] = DOI_URL.sub("", identifier)
         elif "url" not in entry:
             entry["identifier"] = identifier
         return entry
@@ -158,8 +160,12 @@ class DryadItemProcessorPipeline:
         if spatial_coverage:
             output["spatialCoverage"] = spatial_coverage
 
+        # primary article; its doi feeds the hub's PubMed citations stage
         if citation := item.pop("citation", None):
-            output["citation"] = {"@type": "CreativeWork", "url": citation}
+            if isinstance(citation, str) and (match := DOI_URL.match(citation)):
+                output["citation"] = {"@type": "ScholarlyArticle", "doi": citation[match.end() :], "url": citation}
+            else:
+                output["citation"] = {"@type": "CreativeWork", "url": citation}
 
         for work in item.pop("relatedWorks", None) or []:
             if (field := RELATED_WORKS.get(work.get("relationship"))) and (entry := self.related_work(work)):
