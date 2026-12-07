@@ -67,6 +67,9 @@ NIAID = "National Institute of Allergy and Infectious Diseases"
 
 ORCID = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
 PDB_ID = re.compile(r"[0-9][A-Z0-9]{3}")
+# DNA and RNA entities named only by their sequence or length, such as
+# "DNA (5'-D(*CP*GP*CP*G)-3')", "5'-R(*UP*UP*G)-3'" or "DNA (25-MER)".
+NUCLEIC_ACID_PLACEHOLDER = re.compile(r"\*|5'-[DR]\(|^(?:DNA|RNA)?\s*\(?\d+[- ]?MER\)?$", re.IGNORECASE)
 
 
 # Define a function to print a message before retrying
@@ -166,7 +169,8 @@ def paginate_through_PDB_ids(index=0):
     if response is None:
         return None, None
 
-    ids = [(i["identifier"], i["data"].get("organisms")) for i in response["result_set"]]
+    # Each search result's summary has the entry's organisms and molecule names.
+    ids = [(i["identifier"], i["data"]) for i in response["result_set"]]
     return ids, response["result_set_count"]
 
 
@@ -179,8 +183,8 @@ def get_PDB_ids():
         if not ids:
             logger.warning(f"breaking index {index} length {length}, no new ids found")
             break
-        for _id, organisms in ids:
-            yield _id, organisms
+        for _id, summary in ids:
+            yield _id, summary
         index += 100
         logger.info(f"index: {index}")
         if length is not None and index >= length:
@@ -189,15 +193,17 @@ def get_PDB_ids():
 
 def parse():
     ids = get_PDB_ids()
-    for i, (id, organisms) in enumerate(ids, start=1):
-        doc = getPDBmetadata(id, organisms)
+    for i, (id, summary) in enumerate(ids, start=1):
+        doc = getPDBmetadata(id, summary)
         if doc:
             yield doc
 
     logger.info(f"finished parsing {i} PDB metadata")
 
 
-def getPDBmetadata(id, organisms):
+def getPDBmetadata(id, summary=None):
+    summary = summary or {}
+    organisms = summary.get("organisms")
     logger.info(f"Parsing url: {PDB_API}/{id} for id: {id}")
     try:
         resp = retryable_get(f"{PDB_API}/{id}")
@@ -406,6 +412,10 @@ def getPDBmetadata(id, organisms):
         ]
         if raw_data.get("struct_keywords"):
             md["keywords"] = getKeywords(raw_data)
+        # The structure's molecules (entities) are keywords too.
+        if molecules := getMolecules(summary):
+            known = {keyword.casefold() for keyword in md.get("keywords", [])}
+            md["keywords"] = [*md.get("keywords", []), *(name for name in molecules if name.casefold() not in known)]
         # Integrative structures have no exptl block. Integrative modeling is an
         # analysis technique rather than a measurement, so it is a keyword.
         method = raw_data.get("rcsb_entry_info", {}).get("experimental_method")
@@ -712,6 +722,21 @@ def getSample(raw_data):
         sample["sampleProcess"] = processes
 
     return sample if len(sample) > 1 else None
+
+
+def getMolecules(summary):
+    """The names of the entry's protein, DNA and RNA molecules, from its search summary.
+
+    The summary names the molecules of entries with up to five; larger complexes get
+    only counts. DNA and RNA named only by their sequence or length are left out.
+    """
+    names = [*(summary.get("proteinChains") or [])]
+    names += [name for name in summary.get("nucleicAcidChains") or [] if not NUCLEIC_ACID_PLACEHOLDER.search(name)]
+    molecules = {}
+    for name in names:
+        if name := " ".join(str(name).split()):
+            molecules.setdefault(name.casefold(), name)
+    return list(molecules.values())
 
 
 def getKeywords(result):
