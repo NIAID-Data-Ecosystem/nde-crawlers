@@ -1,5 +1,6 @@
 import datetime
 import logging
+import math
 import time
 
 import dateutil.parser
@@ -33,6 +34,23 @@ def add_author(output, author):
     authors = output.get("author", [])
     if author_key(author) not in {author_key(a) for a in (authors if isinstance(authors, list) else [authors])}:
         insert_value(output, "author", author)
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def make_session_with_retries(total=3, backoff_factor=1, status_forcelist=(429,500,502,503,504), allow_post=True, pool_maxsize=10):
@@ -174,7 +192,7 @@ def parse():
                         distribution["contentUrl"] = f"https://www.biosino.org/node/download/node/data/public/{_id}"
                     else:
                         output["conditionsOfAccess"] = "Restricted"
-                if content_size := data.get("fileSize"):
+                if content_size := format_size(data.get("fileSize")):  # fileSize is in bytes
                     distribution["contentSize"] = content_size
                 if encoding_format := data.get("dataType"):
                     distribution["encodingFormat"] = encoding_format
