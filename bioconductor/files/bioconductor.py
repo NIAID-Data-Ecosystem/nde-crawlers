@@ -207,13 +207,11 @@ def parse():
         if date_published := normalize_date(metadata.get("Date/Publication")):
             output["datePublished"] = date_published
 
+        # downloadUrl is a list of URLs, as in schema.org.
         download_urls = []
-        if download_url := metadata.get("source.ver"):
-            download_urls.append({"name": "https://www.bioconductor.org/packages/release/bioc/" + download_url})
-        if download_url := metadata.get("win.binary.ver"):
-            download_urls.append({"name": "https://www.bioconductor.org/packages/release/bioc/" + download_url})
-        if download_url := metadata.get("mac.binary.ver"):
-            download_urls.append({"name": "https://www.bioconductor.org/packages/release/bioc/" + download_url})
+        for key in ("source.ver", "win.binary.ver", "mac.binary.ver"):
+            if download_url := metadata.get(key):
+                download_urls.append("https://www.bioconductor.org/packages/release/bioc/" + download_url)
         if len(download_urls):
             output["downloadUrl"] = download_urls
 

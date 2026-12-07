@@ -458,11 +458,7 @@ class NDESourceUploader(BaseSourceUploader):
                 }
             },
             "doi": {"type": "text", "copy_to": ["all"], "fields": {"keyword": {"type": "keyword"}}},
-            "downloadUrl": {
-                "properties": {
-                    "name": {"type": "text", "copy_to": ["all"]},
-                }
-            },
+            "downloadUrl": {"type": "text", "copy_to": ["all"]},
             "exampleOfWork": {
                 "properties": {
                     "@type": {"type": "keyword"},
