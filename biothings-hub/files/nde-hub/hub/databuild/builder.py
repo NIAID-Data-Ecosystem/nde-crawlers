@@ -261,8 +261,9 @@ class NDEDataBuilder(builder.DataBuilder):
         True                        | True                      | I        | M               | M       |
 
         In every case includedInDataCatalog entries are combined, fields present on only one record are kept, and
-        "fields that win" settles fields both records have. When one I matches several M: False/False carries earlier
-        M catalogs and fields into later M records (merge_struct mutates I); True/True keeps only the last M catalog.
+        "fields that win" settles fields both records have. When one I matches several M, each M record that keeps
+        its _id is merged with its own copy of I; under False/True the record keeping I's _id gathers every M's
+        catalog and fields, while True/True keeps only the last M catalog.
 
         """
         db = mongo.get_target_db()
@@ -392,6 +393,8 @@ class NDEDataBuilder(builder.DataBuilder):
                     merged_id = result["_id"]
                 else:
                     merged_id = matching_doc["_id"]
+                    # merge_struct changes its first record, so each M gets its own copy of I.
+                    identifier_doc = copy.deepcopy(result["original_doc"])
 
                 if prefer_matching_catalog_doc:
                     base_doc = matching_doc
