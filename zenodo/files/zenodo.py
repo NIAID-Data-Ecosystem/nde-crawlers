@@ -63,6 +63,8 @@ PUBLICATION_TYPES = {
 DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
 DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 ISO_DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\S*)?)?)?")
+# dateutil defaults that differ in year, month and day
+DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
 
 
 # schema.org types for (resourceTypeGeneral, resourceType) pairs. Built at runtime from Zenodo's resource type vocabulary.
@@ -91,31 +93,42 @@ def _find_date(root, *date_types):
     return root.find(f".//{NS}date")
 
 
+def _parse_date(text):
+    """Return an ISO date at its own precision, another full date as YYYY-MM-DD, else None.
+
+    A range ("a/b") gives its start.
+    """
+    for value in (text, text.split("/")[0].replace(" ", "").replace("_", "-")):
+        if iso_date := _iso_date(value):
+            return iso_date
+        # A part missing from `value` comes out different under the two defaults.
+        try:
+            first = dateutil.parser.parse(value, ignoretz=True, default=DATE_DEFAULTS[0]).date()
+            second = dateutil.parser.parse(value, ignoretz=True, default=DATE_DEFAULTS[1]).date()
+        except (dateutil.parser.ParserError, ValueError, OverflowError):
+            continue
+        if first == second:
+            return first.isoformat()
+    return None
+
+
 def _date_modified(root):
-    """Return an ISO date string from DataCite <dates>, preferring Updated."""
+    """Return the date from DataCite <dates>, preferring Updated."""
     el = _find_date(root, "Updated", "Issued")
     if el is None or not el.text:
         return None
-    try:
-        return dateutil.parser.parse(el.text, ignoretz=True).date().isoformat()
-    except (dateutil.parser.ParserError, ValueError):
-        return None
+    return _parse_date(el.text)
 
 
 def _date_published(root):
-    """Return an ISO datetime string from the Issued date (else the first date)."""
+    """Return the Issued date (else the first date)."""
     el = _find_date(root, "Issued")
     if el is None or not el.text:
         return None
-    try:
-        return dateutil.parser.parse(el.text, ignoretz=True).date().isoformat()
-    except (dateutil.parser.ParserError, ValueError):
-        try:
-            cleaned = el.text.split("/")[0].replace(" ", "").replace("_", "-")
-            return dateutil.parser.parse(cleaned, ignoretz=True).date().isoformat()
-        except Exception:
-            logger.info("Could not parse date: %s", el.text)
-            return None
+    if date_published := _parse_date(el.text):
+        return date_published
+    logger.info("Could not parse date: %s", el.text)
+    return None
 
 
 def _iso_date(value):
@@ -306,9 +319,9 @@ def build_doc(content, record_id, types, missing_types):
     if date_published := _date_published(root):
         output["datePublished"] = date_published
 
-    # dateCreated: full dates only; add_date parses the latest top-level date with fromisoformat
+    # dateCreated
     created = root.findtext(f".//{NS}date[@dateType='Created']")
-    if created and (date_created := _iso_date(created)) and len(date_created) == 10:
+    if created and (date_created := _iso_date(created)):
         output["dateCreated"] = date_created
 
     # temporalCoverage
