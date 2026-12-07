@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -26,6 +27,23 @@ MAX_DELAY = 60  # 1 minute
 REQUEST_DELAY = float(os.getenv("DATAVERSE_REQUEST_DELAY", "1.0"))  # seconds between API calls
 COOLDOWN_THRESHOLD = 10  # consecutive export failures before triggering cooldown
 COOLDOWN_SECONDS = float(os.getenv("DATAVERSE_COOLDOWN_SECONDS", "60"))  # cooldown sleep duration
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class Dataverse(NDEDatabase):
@@ -1187,6 +1205,10 @@ class Dataverse(NDEDatabase):
                                 data_dict["encodingFormat"] = data_dict.pop("fileFormat")
                             if "identifier" in data_dict:
                                 data_dict["contentUrl"] = data_dict.pop("identifier")
+                            # the export's contentSize is the file size in bytes
+                            if "contentSize" in data_dict:
+                                if size := format_size(data_dict.pop("contentSize")):
+                                    data_dict["contentSize"] = size
                             if "description" in data_dict and "https://" in data_dict["description"]:
                                 data_dict.pop("description")
 
