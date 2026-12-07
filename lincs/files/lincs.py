@@ -1,5 +1,6 @@
 import datetime
 import logging
+import math
 
 import requests
 
@@ -9,6 +10,23 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("nde-logger")
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class LINCS:
@@ -150,14 +168,16 @@ class LINCS:
                 document["measurementTechnique"] = [{"@type": "DefinedTerm", "name": assay} for assay in unique_assays]
 
             if "size" in document:
-                if len(set(document["size"])) > 1:
-                    size_list = []
-                    for size in document["size"]:
-                        size_list.append({"@type": "DataDownload", "contentSize": size})
-                    document["distribution"] = size_list
-                    document.pop("size")
-                else:
-                    document["distribution"] = {"@type": "DataDownload", "contentSize": "".join(document.pop("size"))}
+                # One byte count per data-level package.
+                sizes = document.pop("size")
+                if isinstance(sizes, str):
+                    sizes = [sizes]
+                distribution = []
+                for size in dict.fromkeys(sizes):
+                    if content_size := format_size(size):
+                        distribution.append({"@type": "DataDownload", "contentSize": content_size})
+                if distribution:
+                    document["distribution"] = distribution if len(distribution) > 1 else distribution[0]
 
             if "physicaldetection" in document:
                 document["variableMeasured"] = {"@type": "DefinedTerm", "name": document.pop("physicaldetection")}
