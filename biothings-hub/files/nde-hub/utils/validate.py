@@ -176,11 +176,16 @@ def _is_placeholder_term(name):
     return name.lower().strip() in PLACEHOLDER_TERMS
 
 
+# A year or year-month date, which `fromisoformat` rejects.
+_PARTIAL_DATE = re.compile(r"\d{4}(?:-\d{2})?")
+
+
 def add_date(doc: Dict) -> Dict:
     """Set `date` to the latest of date / dateCreated / dateModified / datePublished.
 
     `distribution.dateModified` is also considered, and is cloned up to
-    `dateModified` when the document has none of its own.
+    `dateModified` when the document has none of its own. A latest date given
+    as a year or year-month is kept at that precision.
 
     Dates in the future are skipped, so an upstream typo (a Zenodo dataset
     "published" in 6392) cannot lead every newest-first sort. The source fields
@@ -210,7 +215,11 @@ def add_date(doc: Dict) -> Dict:
     dates.extend(distribution_dates)
     if dates:
         dates.sort()
-        doc["date"] = datetime.datetime.fromisoformat(dates[-1]).date().isoformat()
+        latest = dates[-1]
+        if _PARTIAL_DATE.fullmatch(latest):
+            doc["date"] = latest
+        else:
+            doc["date"] = datetime.datetime.fromisoformat(latest).date().isoformat()
     else:
         # A `date` set by the parser may itself be in the future.
         doc.pop("date", None)
