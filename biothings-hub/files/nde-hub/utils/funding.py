@@ -74,16 +74,26 @@ def standardize_funder(funder):
     return funder_dict
 
 
+def _standardized(funder):
+    """The standardized form of `funder`, keeping the identifiers the source gave and CrossRef did not."""
+    standardized = dict(standardize_funder(funder["name"]))
+    identifiers = as_list(standardized.get("identifier"))
+    if extra := [i for i in as_list(funder.get("identifier")) if i and i not in identifiers]:
+        identifiers += extra
+        standardized["identifier"] = identifiers[0] if len(identifiers) == 1 else identifiers
+    return standardized
+
+
 def _standardize_funders(entry):
     """Standardize `entry["funder"]`, which may be a single funder or a list."""
     funder = entry.get("funder")
     if isinstance(funder, dict):
-        if name := funder.get("name"):
-            entry["funder"] = standardize_funder(name)
+        if funder.get("name"):
+            entry["funder"] = _standardized(funder)
     elif isinstance(funder, list):
         for i, funder_dict in enumerate(funder):
-            if isinstance(funder_dict, dict) and (name := funder_dict.get("name")):
-                funder[i] = standardize_funder(name)
+            if isinstance(funder_dict, dict) and funder_dict.get("name"):
+                funder[i] = _standardized(funder_dict)
 
 
 def _ensure_funding_types(entry):
