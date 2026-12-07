@@ -652,25 +652,23 @@ def cached_batch_get_pmid_eutils(pmid_list, email, api_key):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def _is_doi_stub(entry, enriched_doi):
-    """True when `entry` is the bare {"doi": ...} the parser left for this paper.
-
-    DOIs are case-insensitive, but registrars mint them in mixed case, so the
-    stub and the DOI E-utilities returns can differ only in casing.
-    """
-    return bool(enriched_doi) and isinstance(entry.get("doi"), str) and entry["doi"].lower() == enriched_doi
+def _pmid(value):
+    return str(value or "").strip().lstrip("0")
 
 
 def _attach_citation(rec, citation):
-    # citation entries have to be objects, and the record's own DOI stub for this
-    # paper is now redundant -- the enriched citation carries that DOI.
-    enriched_doi = (citation.get("doi") or "").lower()
+    # The record's own entries for this paper (same DOI or PMID) merge into the
+    # PubMed citation; PubMed's values win. `citation` is shared across the batch.
+    citation = dict(citation)
+    doi, pmid = (citation.get("doi") or "").lower(), _pmid(citation.get("pmid"))
     kept = []
     for entry in as_list(rec.get("citation")):
         if not isinstance(entry, dict):
             logger.warning("Dropping non-object citation %r from %s", entry, rec.get("_id"))
             continue
-        if _is_doi_stub(entry, enriched_doi):
+        if (doi and str(entry.get("doi") or "").lower() == doi) or (pmid and _pmid(entry.get("pmid")) == pmid):
+            for key, value in entry.items():
+                citation.setdefault(key, value)
             continue
         kept.append(entry)
 
@@ -683,7 +681,10 @@ def _attach_funding(rec, funding):
 
 
 def _collect_pmids(docs):
-    """Resolve every doc's pmcs / citation DOIs into its `pmids` field, from the article_ids collections."""
+    """Resolve every doc's pmcs / citation DOIs into its `pmids` field, from the article_ids collections.
+
+    A citation entry whose DOI resolves also gets the PMID, so `_attach_citation` matches it.
+    """
     pmc_ids, dois = set(), set()
     for doc in docs:
         if pmcs := doc.get("pmcs"):
@@ -705,6 +706,7 @@ def _collect_pmids(docs):
         for citation in dict_entries(doc, "citation"):
             if pmid := doi_pmid.get(article_ids.normalize_doi(citation.get("doi"))):
                 doc["pmids"] = doc.get("pmids") + "," + pmid if doc.get("pmids") else pmid
+                citation.setdefault("pmid", pmid)
         if pmids := doc.get("pmids"):
             pmid_list.update(pmid.strip() for pmid in pmids.split(","))
 
