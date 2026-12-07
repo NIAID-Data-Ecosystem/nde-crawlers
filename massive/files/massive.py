@@ -544,8 +544,6 @@ def parse_dataset_row(item, session=None, fetch_html_details=FETCH_HTML_DETAILS,
             if not (name := _text(pi.get("name"))):
                 continue
             pi_data = {"@type": "Person", "name": name}
-            if email := _text(pi.get("email")):
-                pi_data["email"] = email
             if institution := _text(pi.get("institution")):
                 pi_data["affiliation"] = {"@type": "Organization", "name": institution}
             pis_list.append(pi_data)

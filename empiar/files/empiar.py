@@ -224,7 +224,6 @@ ALLOWED_OUTPUT_PATHS = {
     ("@type",),
     ("_id",),
     ("author", "affiliation", "name"),
-    ("author", "email"),
     ("author", "familyName"),
     ("author", "givenName"),
     ("author", "identifier"),
@@ -590,8 +589,6 @@ def _person_from_author(raw_author, role=None):
     if orcid := _clean_text(raw_author.get("author_orcid")):
         person["identifier"] = orcid
         person["url"] = f"https://orcid.org/{orcid}"
-    if email := _clean_text(raw_author.get("email")):
-        person["email"] = email
     if organization := _clean_text(raw_author.get("organization")):
         person["affiliation"] = {"@type": "Organization", "name": organization}
     if role:

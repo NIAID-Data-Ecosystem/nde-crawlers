@@ -250,9 +250,6 @@ class NCBI_SRA(NDEDatabase):
                         d["model"] = model_text.strip()
 
             d["organisation"] = self._xml_text(pkg, "./Organization/Name")
-            d["organisation_contact_email"] = self._xml_text(
-                pkg, "./Organization/Contact", "email"
-            )
 
             d["sample_accession"] = self._xml_text(pkg, "./SAMPLE", "accession")
             d["sample_title"] = self._xml_text(pkg, "./SAMPLE/TITLE")
@@ -568,12 +565,11 @@ class NCBI_SRA(NDEDatabase):
                 if study_abstract := run_metadata.get("study_abstract"):
                     output["description"] = study_abstract
 
-                # The submitting organization; Organization/Name is never a person
+                # The submitting organization; Organization/Name is never a person.
+                # Its contact's e-mail address is left out.
                 author_dict = {"@type": "Organization"}
                 if organisation := run_metadata.get("organisation"):
                     author_dict["name"] = organisation
-                if organisation_contact_email := run_metadata.get("organisation_contact_email"):
-                    author_dict["email"] = organisation_contact_email
                 if author_dict.get("name") and author_dict not in author_list:
                     author_list.append(author_dict)
 
