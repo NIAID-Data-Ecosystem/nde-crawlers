@@ -1,5 +1,6 @@
 import datetime
 import logging
+import math
 import re
 
 import requests
@@ -69,6 +70,23 @@ DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # Donor clinical data groups that NDE records as health conditions.
 CONDITION_GROUPS = {"medical history", "mechanism of injury"}
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def _date(timestamp):
@@ -811,7 +829,8 @@ def parse_datasets(datasets):
                         distribution_dict["name"] = mapped_description
                 if rel_path := file.get("rel_path"):
                     distribution_dict["contentUrl"] = f"https://assets.hubmapconsortium.org/{uuid}/{rel_path}"
-                if size := file.get("size"):
+                # size is in bytes
+                if size := format_size(file.get("size")):
                     distribution_dict["contentSize"] = size
                 if file_type := file.get("type"):
                     if file_type != "unknown":
