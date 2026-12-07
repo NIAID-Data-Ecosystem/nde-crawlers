@@ -71,11 +71,14 @@ class LINCS:
                 if "principalinvestigator" in document:
                     authors = self.parse_authors(document["principalinvestigator"])
                     for author in authors:
+                        affiliation = {"@type": "Organization", "name": document["centerfullname"]}
+                        if document["centerurl"]:
+                            affiliation["url"] = document["centerurl"]
                         author_list.append(
                             {
                                 "@type": "Person",
                                 "name": author,
-                                "affiliation": {"@type": "Organization", "name": document["centerfullname"]},
+                                "affiliation": affiliation,
                                 "url": document["centerurl"],
                             }
                         )
