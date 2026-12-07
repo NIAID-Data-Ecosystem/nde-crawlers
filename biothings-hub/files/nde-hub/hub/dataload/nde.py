@@ -280,8 +280,10 @@ class NDESourceUploader(BaseSourceUploader):
                     "affiliation": {
                         "properties": {
                             "@type": {"type": "keyword", "copy_to": ["all"]},
+                            "identifier": {"type": "keyword", "copy_to": ["all"]},
                             "name": {"type": "keyword", "copy_to": ["all"]},
                             "sameAs": {"type": "keyword", "copy_to": ["all"]},
+                            "url": {"type": "keyword"},
                         }
                     },
                     "email": {"type": "text", "copy_to": ["all"]},
@@ -1522,6 +1524,7 @@ class NDESourceSampleUploader(BaseSourceUploader):
             "additionalProperty": {
                 "properties": {
                     "@type": {"type": "keyword"},
+                    "name": {"type": "text", "copy_to": ["all"]},
                     "propertyID": {"type": "keyword", "copy_to": ["all"]},
                     "value": {"type": "text", "copy_to": ["all"]},
                 }
