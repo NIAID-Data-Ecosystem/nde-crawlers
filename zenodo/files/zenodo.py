@@ -363,6 +363,9 @@ def build_doc(content, record_id, types, missing_types):
         # elasticsearch cannot index strings longer than 32766 chars
         if affiliation is not None and affiliation.text and len(affiliation.text) < 30000:
             author["affiliation"] = {"@type": "Organization", "name": affiliation.text}
+            ror = (affiliation.get("affiliationIdentifier") or "").strip().rstrip("/")
+            if ror and (affiliation.get("affiliationIdentifierScheme") or "").upper() == "ROR":
+                author["affiliation"]["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
         if orcid is not None:
             author["identifier"] = orcid.text
         if author:
