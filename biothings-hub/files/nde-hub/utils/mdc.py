@@ -9,9 +9,10 @@ looked up in the source's collection:
   * their number becomes an `interactionStatistic` counter.
 
 Papers the record already lists in `citation` or `citedBy`, by DOI, PMID or
-PMCID, are not added again. Citing papers are described from PubMed (PMC ID
-converter, ESearch, ESummary) or else Crossref. Answers are cached
-(`cache.Cache`); misses are retried after 90 days.
+PMCID, are not added again. Citing papers' PMIDs and PMCIDs come from the
+`article_ids` source. Papers are described from PubMed (ESummary) or else
+Crossref. Answers are cached (`cache.Cache`); Crossref misses are retried
+after 90 days.
 
 https://github.com/digital-science/ds-make-data-count-pipeline-external
 """
@@ -28,7 +29,7 @@ import bson
 import requests
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
-from . import lookups
+from . import article_ids, lookups
 from .cache import Cache
 from .common import as_list, dict_entries
 
@@ -49,7 +50,6 @@ ACCESSION_REPOSITORIES = frozenset(
 SRA_REPOSITORY = "GenBank/ENA/DDBJ"
 SRA_ACCESSION = re.compile(r"[SED]R[PXRS]\d+", re.IGNORECASE)
 
-IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
 EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 CROSSREF_URL = "https://api.crossref.org/works"
 _TOOL = "nde-hub"
@@ -76,8 +76,6 @@ _MONTHS = {
     )
 }
 
-_IDCONV_SIZE = 200
-_ESEARCH_SIZE = 100
 _ESUMMARY_SIZE = 200
 _CROSSREF_SIZE = 100
 # NCBI allows 10 requests a second with an API key, 3 without. Crossref's polite
@@ -98,8 +96,6 @@ _SIZE_CHECK_ENTRIES = 300
 _SIZE_LIMIT = 15 * 1024 * 1024
 
 
-# DOI -> {"pmid", "pmcid"}; a miss is a DOI PubMed has no paper for
-PUBMED_IDS = Cache("doi_pubmed_ids")
 # PMID -> description
 PUBMED = Cache("pubmed_summaries")
 # DOI -> description; a miss is a DOI Crossref has no work for
@@ -335,44 +331,6 @@ def _crossref_description(work):
     return description
 
 
-def _pmc_ids(dois):
-    """{doi: {"pmid", "pmcid"}} for the DOIs PubMed Central knows, and the DOIs whose request failed."""
-    found, failed = {}, set()
-    for chunk in batched(dois, _IDCONV_SIZE):
-        params = {"format": "json", "tool": _TOOL, "ids": ",".join(chunk)}
-        if GEO_EMAIL:
-            params["email"] = GEO_EMAIL
-        try:
-            records = _request_json("GET", IDCONV_URL, params=params).get("records", [])
-        except Exception as error:
-            logger.warning("PMC ID converter failed for %s DOIs: %s", len(chunk), error)
-            failed.update(chunk)
-            continue
-        for record in records:
-            if record.get("pmid") and record.get("doi"):
-                pmcid = _pmcid(record["pmcid"]) if record.get("pmcid") else None
-                found[record["doi"].casefold()] = {"pmid": str(record["pmid"]), "pmcid": pmcid}
-        time.sleep(_NCBI_PAUSE)
-    return found, failed
-
-
-def _esearch_pmids(dois):
-    """PMIDs PubMed finds for `dois` searched as [DOI], and the DOIs whose request failed."""
-    pmids, failed = set(), set()
-    for chunk in batched([doi for doi in dois if '"' not in doi], _ESEARCH_SIZE):
-        term = " OR ".join(f'"{doi}"[DOI]' for doi in chunk)
-        data = {"db": "pubmed", "term": term, "retmax": 2 * len(chunk), "retmode": "json", **_ncbi_params()}
-        try:
-            result = _request_json("POST", EUTILS_URL + "esearch.fcgi", data=data).get("esearchresult", {})
-        except Exception as error:
-            logger.warning("PubMed ESearch failed for %s DOIs: %s", len(chunk), error)
-            failed.update(chunk)
-            continue
-        pmids.update(result.get("idlist", []))
-        time.sleep(_NCBI_PAUSE)
-    return pmids, failed
-
-
 def _pubmed_descriptions(pmids):
     """{pmid: description} from ESummary, and the PMIDs whose request failed."""
     found, failed = {}, set()
@@ -422,38 +380,19 @@ def _crossref_descriptions(dois):
 def _describe(dois):
     """{doi: description} for the papers PubMed or Crossref describe, cache first.
 
-    Also returns the DOIs left undescribed because a request failed. Those are
-    not cached as misses, so the next upload asks again.
+    PMIDs and PMCIDs come from the article_ids source; papers without one are
+    described from Crossref. Also returns the DOIs left undescribed because a
+    request failed. Those are not cached as misses, so the next upload asks again.
     """
     dois = sorted(set(dois))
     if not dois:
         return {}, set()
     failed = set()
 
-    ids = PUBMED_IDS.get_many(dois)
-    pubmed_misses = PUBMED_IDS.misses(dois, max_age=_MISS_SECONDS)
-    unknown = [doi for doi in dois if doi not in ids and doi not in pubmed_misses]
-    if unknown:
-        found, uncertain = _pmc_ids(unknown)
-        rest = [doi for doi in unknown if doi not in found and doi not in uncertain]
-        pmids, search_failed = _esearch_pmids(rest)
-        searched, summary_failed = _pubmed_descriptions(pmids)
-        PUBMED.put_many(searched)
-        rest_set = set(rest)
-        for description in searched.values():
-            if description.get("doi") in rest_set:
-                found[description["doi"]] = {"pmid": description["pmid"], "pmcid": description.get("pmcid")}
-        # Unmapped PMIDs can't be told apart, so a failed ESummary leaves the whole search undecided.
-        uncertain |= search_failed | (rest_set if summary_failed else set())
-        missing = [doi for doi in unknown if doi not in found]
-        PUBMED_IDS.put_many(found)
-        PUBMED_IDS.miss_many(doi for doi in missing if doi not in uncertain)
-        ids.update(found)
-        pubmed_misses.update(doi for doi in missing if doi not in uncertain)
-        failed.update(doi for doi in missing if doi in uncertain)
-
-    descriptions = PUBMED.get_many({entry["pmid"] for entry in ids.values()})
-    if undescribed := {entry["pmid"] for entry in ids.values()} - descriptions.keys():
+    ids = article_ids.ids_for_dois(dois)
+    pmids = {entry["pmid"] for entry in ids.values()}
+    descriptions = PUBMED.get_many(pmids)
+    if undescribed := pmids - descriptions.keys():
         fetched, pmids_failed = _pubmed_descriptions(undescribed)
         PUBMED.put_many(fetched)
         descriptions.update(fetched)
@@ -461,9 +400,10 @@ def _describe(dois):
     described = {}
     for doi, entry in ids.items():
         if description := descriptions.get(entry["pmid"]):
-            described[doi] = {**description, "pmcid": entry.get("pmcid") or description.get("pmcid")}
+            described[doi] = {**description, "pmcid": entry["pmcid"] or description.get("pmcid")}
+    pubmed = len(described)
 
-    crossref_dois = [doi for doi in dois if doi in pubmed_misses and doi not in ids]
+    crossref_dois = [doi for doi in dois if doi not in described and doi not in failed]
     works = CROSSREF.get_many(crossref_dois)
     crossref_misses = CROSSREF.misses(crossref_dois, max_age=_MISS_SECONDS)
     ask = [doi for doi in crossref_dois if doi not in works and doi not in crossref_misses]
@@ -478,7 +418,7 @@ def _describe(dois):
     logger.info(
         "Make Data Count papers: dois=%s pubmed=%s crossref=%s undescribed=%s failed=%s",
         len(dois),
-        len(ids),
+        pubmed,
         len(works),
         len(dois) - len(described),
         len(failed),
