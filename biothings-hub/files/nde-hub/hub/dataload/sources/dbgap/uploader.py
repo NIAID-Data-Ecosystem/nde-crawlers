@@ -1,7 +1,43 @@
 import copy
 
 from hub.dataload.nde import NDESourceUploader
-from hub.dataload.sources.covid_radx.uploader import HOMO_SAPIENS
+
+HOMO_SAPIENS = {
+    "@type": "DefinedTerm",
+    "identifier": "9606",
+    "inDefinedTermSet": "UniProt",
+    "url": "https://www.uniprot.org/taxonomy/9606",
+    "originalName": "homo sapiens",
+    "isCurated": True,
+    "curatedBy": {
+        "@type": "SoftwareApplication",
+        "name": "PubTator",
+        "url": "https://www.ncbi.nlm.nih.gov/research/pubtator/api.html",
+        "dateModified": "2023-10-05",
+    },
+    "name": "Homo sapiens",
+    "commonName": "Human",
+    "displayName": "Human | Homo sapiens",
+    "alternateName": [
+        "Human",
+        "Homo sapiens Linnaeus, 1758",
+        "human",
+        "Home sapiens",
+        "Homo sampiens",
+        "Homo sapeins",
+        "Homo sapian",
+        "Homo sapians",
+        "Homo sapien",
+        "Homo sapience",
+        "Homo sapiense",
+        "Homo sapients",
+        "Homo sapines",
+        "Homo spaiens",
+        "Homo spiens",
+        "Humo sapiens",
+    ],
+    "classification": "host",
+}
 
 
 class dbGaP_Uploader(NDESourceUploader):
