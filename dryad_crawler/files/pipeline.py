@@ -8,6 +8,7 @@
 
 import datetime
 import logging
+import math
 import re
 
 from w3lib.html import remove_tags
@@ -33,6 +34,23 @@ METRICS = {
     "views": ("Views", "View", "https://schema.org/ViewAction"),
     "downloads": ("Downloads", "Download", "https://schema.org/DownloadAction"),
 }
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class DryadItemProcessorPipeline:
@@ -136,8 +154,8 @@ class DryadItemProcessorPipeline:
                 distribution["hasPart"] = content_url
             else:
                 pass
-            # total size of the dataset's files, in bytes
-            if content_size := item.pop("storageSize", None):
+            # storageSize: total bytes of the dataset's files
+            if content_size := format_size(item.pop("storageSize", None)):
                 distribution["contentSize"] = content_size
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
