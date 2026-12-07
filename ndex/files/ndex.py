@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import math
 import os
 import re
 
@@ -161,6 +162,23 @@ def get_valid_network_ids():
 def strip_html_tags(text: str) -> str:
     """Return text with any HTML tags removed."""
     return re.sub(r"<[^>]*>", "", text)
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def convert_to_pmid(identifier: str) -> str:
@@ -373,14 +391,14 @@ def process_networks(networks, valid_network_ids):
             "contentUrl": f"https://www.ndexbio.org/v2/network/{external_id}",
             "encodingFormat": "cx",
         }
-        if sizes_match_downloads and (cx_file_size := get_value("cxFileSize")):
+        if sizes_match_downloads and (cx_file_size := format_size(get_value("cxFileSize"))):
             cx_distribution["contentSize"] = cx_file_size
         cx2_distribution = {
             "@type": "DataDownload",
             "contentUrl": f"https://www.ndexbio.org/v3/networks/{external_id}",
             "encodingFormat": "cx2",
         }
-        if sizes_match_downloads and (cx2_file_size := get_value("cx2FileSize")):
+        if sizes_match_downloads and (cx2_file_size := format_size(get_value("cx2FileSize"))):
             cx2_distribution["contentSize"] = cx2_file_size
         output["distribution"] = [cx_distribution, cx2_distribution]
 
