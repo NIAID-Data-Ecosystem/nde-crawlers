@@ -385,6 +385,37 @@ class Dataverse(NDEDatabase):
         return funding
 
     @staticmethod
+    def _ror_url(value):
+        """https://ror.org/<id> for a ROR URL, None for any other value"""
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r"https?://(?:www\.)?ror\.org/(0[a-z0-9]{8})/?", value.strip(), re.IGNORECASE)
+        return f"https://ror.org/{match.group(1).lower()}" if match else None
+
+    @classmethod
+    def _add_affiliation_rors_from_dataverse_json(cls, schema_record, dv_json):
+        """
+        For each author whose export affiliation is a ROR URL: the ROR as identifier and its name, from the same
+        author's dataverse_json authorAffiliation (same position and name, same ROR)
+        """
+        authors = schema_record.get("author") or schema_record.get("creator")
+        dv_authors = cls._dataverse_json_fields(dv_json).get("author")
+        if not isinstance(authors, list) or not isinstance(dv_authors, list) or len(authors) != len(dv_authors):
+            return
+        for author, dv_author in zip(authors, dv_authors):
+            affiliation = author.get("affiliation") if isinstance(author, dict) else None
+            if not isinstance(affiliation, dict) or author.get("name") != cls._subfield(dv_author, "authorName"):
+                continue
+            ror = cls._ror_url(cls._subfield(dv_author, "authorAffiliation"))
+            if not ror or cls._ror_url(affiliation.get("name")) != ror:
+                continue
+            affiliation["identifier"] = ror
+            expanded = dv_author["authorAffiliation"].get("expandedvalue")
+            term_name = expanded.get("termName") if isinstance(expanded, dict) else None
+            if isinstance(term_name, str) and term_name.strip():
+                affiliation["name"] = term_name.strip()
+
+    @staticmethod
     def _doi_from_url(url):
         """The DOI of a doi.org URL, None for any other value"""
         match = re.match(r"https?://(?:dx\.)?doi\.org/(10\..+)", url or "", re.IGNORECASE)
@@ -901,6 +932,7 @@ class Dataverse(NDEDatabase):
                         # replaces the export's citation and temporalCoverage: dataverse_json adds publication
                         # ids and collection dates
                         schema_record.update(self._extract_fields_from_dataverse_json(dv_json))
+                        self._add_affiliation_rors_from_dataverse_json(schema_record, dv_json)
                     else:
                         counters["harvard_dv_json_failed"] += 1
                     if schema_record.get("@id"):
@@ -1085,6 +1117,12 @@ class Dataverse(NDEDatabase):
                                     "name": data_dict.pop("affiliation"),
                                 }
                         dataset.pop("creator", None)
+
+                    # an affiliation the export names by its ROR URL
+                    for data_dict in dataset.get("author") or []:
+                        affiliation = data_dict.get("affiliation") if isinstance(data_dict, dict) else None
+                        if isinstance(affiliation, dict) and (ror := self._ror_url(affiliation.get("name"))):
+                            affiliation.setdefault("identifier", ror)
 
                     if dataset.get("publisher") is None:
                         dataset.pop("publisher", None)
