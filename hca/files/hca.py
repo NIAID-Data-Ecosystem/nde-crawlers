@@ -163,8 +163,6 @@ def parse():
                                 author_dict["affiliation"]["name"] += ", " + laboratory
                             else:
                                 author_dict["affiliation"] = {"@type": "Organization", "name": laboratory}
-                        if email := contributor.get("email"):
-                            author_dict["email"] = email
                         if author_dict:
                             authors.append(author_dict)
                     if len(authors):
