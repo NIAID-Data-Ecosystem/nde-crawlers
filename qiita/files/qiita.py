@@ -122,7 +122,10 @@ def _sample_values(samples, *columns):
 
 
 def _collection_period(value):
-    """The first and last day a collection_timestamp covers ("2016-06-22 00:00", "8/15/18", "2016"), or None."""
+    """The first and last day a collection_timestamp covers ("2016-06-22 00:00", "8/15/18", "2016"), or None.
+
+    The third item is the date at the precision given: "2016-06-22", "2016-06" or "2016".
+    """
     text = str(value).strip().split(" ")[0]
     for fmt, unit in (
         ("%Y-%m-%d", "day"),
@@ -136,11 +139,11 @@ def _collection_period(value):
         except ValueError:
             continue
         if unit == "day":
-            return start, start
+            return start, start, start.isoformat()
         if unit == "month":
             next_month = (start.replace(day=28) + datetime.timedelta(days=4)).replace(day=1)
-            return start, next_month - datetime.timedelta(days=1)
-        return start, start.replace(month=12, day=31)
+            return start, next_month - datetime.timedelta(days=1), start.isoformat()[:7]
+        return start, start.replace(month=12, day=31), start.isoformat()[:4]
     return None
 
 
@@ -185,12 +188,12 @@ def map_samples(samples):
     periods = [
         period for value in _sample_values(samples, "collection_timestamp") if (period := _collection_period(value))
     ]
-    periods = [(start, end) for start, end in periods if 1900 <= start.year and end <= today]
+    periods = [(start, end, date) for start, end, date in periods if 1900 <= start.year and end <= today]
     if periods:
         output["temporalCoverage"] = {
             "@type": "TemporalInterval",
-            "startDate": min(start for start, _ in periods).isoformat(),
-            "endDate": max(end for _, end in periods).isoformat(),
+            "startDate": min((start, date) for start, _, date in periods)[1],
+            "endDate": max((end, date) for _, end, date in periods)[1],
         }
 
     aggregate = {"@type": "Sample"}
