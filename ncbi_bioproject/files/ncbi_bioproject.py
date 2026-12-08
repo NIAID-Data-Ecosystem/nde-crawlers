@@ -264,6 +264,11 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
     project_elem = project.find("Project") if project is not None else None
     if project_elem is None:
         return None
+    # Organism overview projects (29,953 in the 2026-12 dump) only group an organism's
+    # projects: NCBI's search doesn't list them and their pages say little, so they
+    # aren't records of their own.
+    if project_elem.find("ProjectType/ProjectTypeTopSingleOrganism") is not None:
+        return None
     submission = project.find("Submission")
 
     output = {
@@ -541,6 +546,13 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
 
     if keywords:
         output["keywords"] = list(dict.fromkeys(keywords))
+
+    # The organism's Phenotype/Disease is free text, often several diseases in one string
+    # ("Infertility, infectious abortions, septicemia, meningitis"). It is kept, unindexed,
+    # in `text`, which the hub's EXTRACT stage reads with the description for health conditions.
+    diseases = [_text(disease.text) for disease in project_elem.findall(".//BiologicalProperties/Phenotype/Disease")]
+    if diseases := list(dict.fromkeys(disease for disease in diseases if disease)):
+        output["text"] = diseases
 
     # Enrich with summary data for any missing fields
     if accession and summary_data:

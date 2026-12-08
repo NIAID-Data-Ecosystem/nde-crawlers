@@ -360,7 +360,7 @@ def _needs_terms(doc):
 def _needs_descriptions(doc):
     # EXTRACT only mines a record for the entities it is missing, so a record
     # that already carries both taxonomy and health conditions has nothing to gain.
-    if not supports_description_enrichment(doc) or not doc.get("description"):
+    if not supports_description_enrichment(doc) or not (doc.get("description") or doc.get("text")):
         return False
     return ("species" not in doc and "infectiousAgent" not in doc) or "healthCondition" not in doc
 

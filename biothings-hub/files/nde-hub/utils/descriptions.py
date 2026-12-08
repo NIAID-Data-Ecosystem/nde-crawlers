@@ -11,6 +11,7 @@ UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
 
+import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -451,8 +452,24 @@ def _tagged_entities(response_text, entity_type):
     ]
 
 
+def _extract_text(doc):
+    """The text EXTRACT reads: the description, then any `text` a source keeps unindexed for
+    mining only (BioProject's free-text Phenotype/Disease)."""
+    parts = [doc.get("description")] + [str(text) for text in as_list(doc.get("text"))]
+    return ". ".join(str(part).strip().rstrip(".") for part in parts if part and str(part).strip())
+
+
+def _extract_key(doc):
+    """A record's EXTRACT cache key: its _id, or for a record with `text`, its _id and a digest
+    of the text read, so new text queries EXTRACT again instead of reusing an older answer."""
+    ndeid = doc["_id"].lower()
+    if not doc.get("text"):
+        return ndeid
+    return f"{ndeid}#{hashlib.sha1(_extract_text(doc).encode('utf-8')).hexdigest()[:16]}"
+
+
 def _extract_entities(doc_list):
-    """Add `fromEXTRACT` species / healthCondition stubs from each description."""
+    """Add `fromEXTRACT` species / healthCondition stubs from each description (and `text`)."""
     started = time.monotonic()
     count = 0
     requested = {_SPECIES_TYPE: 0, _DISEASE_TYPE: 0}
@@ -468,12 +485,12 @@ def _extract_entities(doc_list):
         species_ids = []
         disease_ids = []
         for doc in chunk_docs:
-            if not doc.get("description"):
+            if not _extract_text(doc):
                 continue
             if "species" not in doc and "infectiousAgent" not in doc:
-                species_ids.append(doc["_id"].lower())
+                species_ids.append(_extract_key(doc))
             if "healthCondition" not in doc:
-                disease_ids.append(doc["_id"].lower())
+                disease_ids.append(_extract_key(doc))
 
         ids_by_type = {_SPECIES_TYPE: species_ids, _DISEASE_TYPE: disease_ids}
         cached_by_type = {kind: EXTRACT_RESPONSES[kind].get_many(ids) for kind, ids in ids_by_type.items()}
@@ -489,10 +506,10 @@ def _extract_entities(doc_list):
             if count % 1000 == 0:
                 logger.info("EXTRACT: processed %s documents", count)
 
-            description = doc.get("description")
+            description = _extract_text(doc)
             if not description:
                 continue
-            ndeid = doc["_id"].lower()
+            ndeid = _extract_key(doc)
             needed_types = []
             if "species" not in doc and "infectiousAgent" not in doc:
                 needed_types.append(_SPECIES_TYPE)
