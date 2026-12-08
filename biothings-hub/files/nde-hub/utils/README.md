@@ -117,7 +117,7 @@ Order rules, from the comment above `STAGES`:
 | Field | Changed by, in order | Change |
 |---|---|---|
 | `pmids`, `pmcs` | citations | read, then removed from every record in the batch |
-| `citation` | citations, mdc | citations appends the PubMed citation, merges the record's own entry for the same paper (DOI or PMID match) into it, and drops non-object entries; mdc appends Primary papers when the record has no citation |
+| `citation` | citations, mdc | citations appends the PubMed citation, merges the record's own entry for the same paper (DOI or PMID match) into it, without `fromPMID`, and drops non-object entries; mdc appends Primary papers when the record has no citation |
 | `citedBy` | mdc | Secondary papers appended; removed again when the record gains more than 300 and its BSON exceeds 15 MiB |
 | `interactionStatistic` | mdc | one reuse counter appended when the record has Secondary links |
 | `funding` | citations, funding | citations appends PubMed grants; funding replaces grants found in `nih_grants` and names funders through Crossref |
@@ -141,7 +141,7 @@ Order rules, from the comment above `STAGES`:
 
 | Property on an added value | Set by |
 |---|---|
-| `fromPMID: true` | citations: citations, grants, PubTator terms |
+| `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms |
 | `fromEXTRACT: true` | descriptions |
 | `fromNCT: true` | nctid |
 | `fromGPT: true` | topic_category |

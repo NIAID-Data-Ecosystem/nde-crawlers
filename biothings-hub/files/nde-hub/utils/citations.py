@@ -658,10 +658,11 @@ def _pmid(value):
 
 def _attach_citation(rec, citation):
     # The record's own entries for this paper (same DOI or PMID) merge into the
-    # PubMed citation; PubMed's values win. `citation` is shared across the batch.
+    # PubMed citation; PubMed's values win. A merged citation is the source's, so
+    # it drops fromPMID. `citation` is shared across the batch.
     citation = dict(citation)
     doi, pmid = (citation.get("doi") or "").lower(), _pmid(citation.get("pmid"))
-    kept = []
+    kept, merged = [], False
     for entry in as_list(rec.get("citation")):
         if not isinstance(entry, dict):
             logger.warning("Dropping non-object citation %r from %s", entry, rec.get("_id"))
@@ -669,9 +670,12 @@ def _attach_citation(rec, citation):
         if (doi and str(entry.get("doi") or "").lower() == doi) or (pmid and _pmid(entry.get("pmid")) == pmid):
             for key, value in entry.items():
                 citation.setdefault(key, value)
+            merged = True
             continue
         kept.append(entry)
 
+    if merged:
+        citation.pop("fromPMID", None)
     kept.append(citation)
     rec["citation"] = kept
 
