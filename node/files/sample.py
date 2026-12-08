@@ -61,6 +61,9 @@ def _split_taxonomy_id_bracket(value):
 # NODE's missing-value terms (INSDC's, plus NA).
 NULL_VALUES = {"not applicable", "not collected", "not provided", "restricted access", "missing", "na", "n/a"}
 
+# NODE sample templates (subjectType) whose organism is the infectious agent, not a host.
+INFECTIOUS_AGENT_TEMPLATES = {"Pathogen affecting public health", "Microbe"}
+
 
 def is_null(value):
     return not value or (isinstance(value, str) and value.strip().casefold() in NULL_VALUES)
@@ -292,15 +295,16 @@ def parse_sample(sample):
     if name := sample.get("name"):
         insert_value(output, "name", name)
 
-    # The organism is the sample's species; infectiousAgent comes only from pathogen_type / pathogen_subtype.
+    # The organism is the sample's infectiousAgent in the pathogen and microbe templates, else its species.
+    organism_field = "infectiousAgent" if sample.get("subjectType") in INFECTIOUS_AGENT_TEMPLATES else "species"
     if identifier := sample.get("taxId"):
-        insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "identifier", identifier)
+        insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "identifier", identifier)
 
     if name := sample.get("organism"):
         clean_name, bracket_taxid = _split_taxonomy_id_bracket(name)
-        insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "name", clean_name)
+        insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "name", clean_name)
         if bracket_taxid and not sample.get("taxId"):
-            insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "identifier", bracket_taxid)
+            insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "identifier", bracket_taxid)
 
     if date_created := sample.get("createDate"):
         try:
@@ -599,8 +603,8 @@ def add_aggregate_element(aggregate_element, sample):
 
 
 def add_project_terms(project, sample):
-    """Add a sample's species, healthCondition and collection place names to its project's record."""
-    for key in ("species", "healthCondition"):
+    """Add a sample's species, infectiousAgent, healthCondition and collection place names to its project's record."""
+    for key in ("species", "infectiousAgent", "healthCondition"):
         terms = sample.get(key, [])
         for term in terms if isinstance(terms, list) else [terms]:
             insert_value(project, key, dict(term))
