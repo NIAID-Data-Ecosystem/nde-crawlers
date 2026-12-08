@@ -5,6 +5,7 @@
 # If you are using the Dockerfile, runspider does this for you: /home/biothings/run-spider.sh
 
 
+import html
 import json
 import logging
 import re
@@ -55,6 +56,17 @@ class TychoSpider(scrapy.Spider):
             'normalize-space(//h4[normalize-space()="Citation"]/following-sibling::p[2])'
         ).get()
 
+        # DataCite awardNumber by awardTitle; the XML is HTML-escaped inside <script id="download-datacite-xml">
+        award_numbers = {}
+        if datacite_xml := response.xpath('//script[@id="download-datacite-xml"]/text()').get():
+            datacite = scrapy.Selector(text=html.unescape(datacite_xml).strip(), type="xml")
+            datacite.remove_namespaces()
+            for reference in datacite.xpath("//fundingReference"):
+                title = reference.xpath("normalize-space(awardTitle)").get()
+                number = reference.xpath("normalize-space(awardNumber)").get()
+                if title and number:
+                    award_numbers[title] = number
+
         # Try new format: metadata embedded in <script id="download-dats-json">
         metadata_script = response.xpath('//script[@id="download-dats-json"]/text()').get()
         if metadata_script:
@@ -83,5 +95,6 @@ class TychoSpider(scrapy.Spider):
             "country": country,
             "zenodo_url": zenodo_link,
             "credit_text": credit_text,
+            "award_numbers": award_numbers,
             "metadata": metadata,
         }

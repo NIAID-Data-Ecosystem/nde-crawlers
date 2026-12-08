@@ -302,6 +302,7 @@ class TychoItemProcessorPipeline:
         if acknowledges := metadata.get("acknowledges"):
             if not isinstance(metadata["acknowledges"], list):
                 acknowledges = [metadata["acknowledges"]]
+            award_numbers = item.get("award_numbers") or {}
             # One MonetaryGrant per DATS Grant; awardees are not mapped to author
             for acknowledge in acknowledges:
                 grant = {"@type": "MonetaryGrant"}
@@ -317,6 +318,9 @@ class TychoItemProcessorPipeline:
                         grant["url"] = grant_url
                     else:
                         grant["identifier"] = acknowledge["identifier"]["identifier"]
+                # Award number of the DataCite fundingReference whose awardTitle is the grant name
+                if "identifier" not in grant and (award_number := award_numbers.get(acknowledge.get("name"))):
+                    grant["identifier"] = award_number
                 f_list = []
                 if funders := acknowledge.get("funders"):
                     if not isinstance(acknowledge["funders"], list):
