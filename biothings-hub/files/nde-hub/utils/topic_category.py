@@ -37,7 +37,7 @@ def load_topics(source):
     """Load a source's topics: ({record id: [topic]}, {topic: EDAM term}).
 
     Cached, because mapping the source's whole topic vocabulary to EDAM is a
-    single text2term run we only want to pay for once per upload.
+    single text2term run we only want to pay for once per worker process.
     """
     with open(lookup_file(source), "r") as file:
         topic_categories = json.load(file)
