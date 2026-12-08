@@ -94,7 +94,7 @@ def _find_date(root, *date_types):
 
 
 def _parse_date(text):
-    """Return an ISO date at its own precision, another full date as YYYY-MM-DD, else None.
+    """Return the date as YYYY-MM-DD, YYYY-MM or YYYY, at the precision given, else None.
 
     A range ("a/b") gives its start.
     """
@@ -107,8 +107,13 @@ def _parse_date(text):
             second = dateutil.parser.parse(value, ignoretz=True, default=DATE_DEFAULTS[1]).date()
         except (dateutil.parser.ParserError, ValueError, OverflowError):
             continue
-        if first == second:
-            return first.isoformat()
+        if first.year != second.year:
+            continue
+        if first.month != second.month:
+            return f"{first.year:04d}"
+        if first.day != second.day:
+            return f"{first.year:04d}-{first.month:02d}"
+        return first.isoformat()
     return None
 
 
