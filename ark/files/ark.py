@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import calendar
 import datetime
 import logging
 import re
@@ -218,14 +217,14 @@ def ms_timestamp_to_date(value: Any) -> Optional[str]:
 
 
 def ark_release_date(value: Any) -> Optional[str]:
-    """The last day of the month an ARK release ("2024.06.R1") names, e.g. "2024-06-30"."""
+    """The month an ARK release ("2024.06.R1") names, as YYYY-MM, e.g. "2024-06"."""
     match = re.fullmatch(r"\s*(\d{4})\.(\d{1,2})\.R\d+\s*", str(value or ""))
     if not match:
         return None
     year, month = int(match.group(1)), int(match.group(2))
     if not 1 <= month <= 12:
         return None
-    return datetime.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
+    return f"{year:04d}-{month:02d}"
 
 
 def format_size(size_bytes: Any) -> Optional[str]:
@@ -529,8 +528,8 @@ def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Di
         doc["dateModified"] = date_modified
 
     # ARKRelease names the portal release a dataset first came out in ("2024.06.R1").
-    # It is month-precise, so it is dated the last day of that month. Older datasets
-    # carry a version ("1.0", "2.0") instead, which is not a date.
+    # It is month-precise and kept as YYYY-MM. Older datasets carry a version
+    # ("1.0", "2.0") instead, which is not a date.
     if release_date := ark_release_date(row.get("ARKRelease")):
         doc["datePublished"] = release_date
 
