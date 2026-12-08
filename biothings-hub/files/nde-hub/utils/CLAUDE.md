@@ -1,0 +1,52 @@
+# utils
+
+For reading upload logs and debugging a failed upload. [README.md](README.md) covers the stages, their data and settings.
+
+## Upload logs
+
+Each upload writes these lines to the `hub` logger:
+
+- `Pipeline for <source>: <stages>`: the active stages, in order.
+- `Pipeline: N documents processed (M emitted)`: after each batch.
+- `Pipeline util stats: repository=… util=<stage> …`: per stage, and per tracked field of that stage.
+- `Pipeline augmentation summary: repository=… …`: the whole pipeline, each record counted once; field lines name the stages that augmented or rewrote it.
+- `Pipeline for <source> finished` / `ran` / `skipped`: totals, batches run per stage, and the reason each stage was skipped. Not written when the upload fails; the stats lines above are.
+
+The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages also log their own summaries, e.g. `Make Data Count papers: …` and `Lookup sync: …`.
+
+## Failure behaviour
+
+`run_pipeline` catches nothing: an exception from a stage or from `finalize` ends the upload, after the statistics are logged.
+
+| Dependency | Condition | Effect |
+|---|---|---|
+| `pubtator_*` collections | not loaded within 10 s; the batch has PMIDs | upload fails |
+| `article_ids_*` collections | not loaded within 10 s; the batch has PMC ids, citation DOIs or MDC links | upload fails |
+| `mdc` collection | empty at the start of the upload | `mdc` stage skipped (debug log) |
+| any lookup collection | missing, replaced or unreachable on 5 reads of a chunk | upload fails |
+| cache.db | read or write error | logged; read as empty |
+| PubMed EFetch | fails 7 times, 30 s apart | upload fails |
+| MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
+| UniProt | error | the mention is skipped, or the value kept unresolved |
+| BioThings ontology APIs | network error | treated as no match; descriptions stores the mention, or its ontology id, in `health_condition_rejects` (no expiry) |
+| EXTRACT | a request fails: connection errors, timeouts, 429 and 5xx after 4 attempts; other HTTP errors at once | record skipped; asked again after 1 hour |
+| EXTRACT | 3 consecutive service failures, or HTTP 403 | circuit open for 1 hour: records skipped, nothing stored |
+| Crossref funders | error | funder kept by name, not stored |
+| PubMed ESummary, Crossref works (mdc) | a chunk fails | its papers added as DOI-only entries, not stored |
+| ClinicalTrials.gov (nctid) | fails 3 times, 10 s apart | cached designs used whatever their age; otherwise nothing added |
+| OLS (nctid) | error | name `NCIT Term <id>`, not stored |
+| OLS or term URL (measurement_technique) | error | name from the CSV |
+| MyTaxon | lookup of the record's new taxa fails | upload fails |
+| MyTaxon | lookup of ancestors' parents fails | logged |
+| text2term (terms) | error | logged; names stay unresolved |
+| text2term (topic_category) | error | upload fails |
+| GitHub (corrections) | error | logged; the corrections that did load are used and saved to the index file. Only when none loaded is the stale index file used, if there is one |
+| Google Sheets | any error | local file kept; warning |
+| curated lookup file | missing | stage skipped (debug log) |
+| curated lookup file | missing a column the stage reads | upload fails (`additional_type` without `Term Name` or `URL`: no mappings) |
+| DDE schema registry | unreachable, and a record's `@type` needs a parent lookup | upload fails: `ClassRegistryUnavailable` |
+| `check_schema` | invalid record | upload fails: `AssertionError: Schema validation failed [record _id=…]` |
+| record size | BSON of 16 MiB or more | record dropped; warning |
+| record size (mdc) | more than 300 new `citedBy` entries and BSON over 15 MiB | those entries removed, the counter kept; warning |
+| ClinicalTrials.gov (vivli, `clinical_trials`) | a batch request fails or returns a different number of trials, 3 times 5 s apart | upload fails |
+| DDE property sheet (dde) | the request fails, or the response lacks the sheet's columns | upload fails |

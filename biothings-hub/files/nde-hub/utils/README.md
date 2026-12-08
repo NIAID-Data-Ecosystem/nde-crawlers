@@ -10,15 +10,12 @@ collection in the Mongo src database (`nde_hub_src`).
 2. [The pipeline](#the-pipeline)
 3. [Field ownership](#field-ownership)
 4. [Data the stages read](#data-the-stages-read)
-5. [Failure behaviour](#failure-behaviour)
-6. [Finalize](#finalize)
-7. [Per-source settings](#per-source-settings)
-8. [Logs](#logs)
-9. [Command-line tools](#command-line-tools)
-10. [Configuration](#configuration)
-11. [Module map](#module-map)
-12. [Adding a stage](#adding-a-stage)
-13. [Adding a lookup source](#adding-a-lookup-source)
+5. [Finalize](#finalize)
+6. [Per-source settings](#per-source-settings)
+7. [Configuration](#configuration)
+8. [Module map](#module-map)
+9. [Adding a stage](#adding-a-stage)
+10. [Adding a lookup source](#adding-a-lookup-source)
 
 ## Where utils sits
 
@@ -344,43 +341,6 @@ flowchart TD
 | Google Sheets API | `sheets.googleapis.com` | drive_lookups | the lookup files | `GOOGLE_SERVICE_ACCOUNT_FILE`, `LOOKUP_SPREADSHEETS` |
 | Google BigQuery | project `ds-make-data-count` | `mdc` dumper | dump files | `MDC_GOOGLE_CREDENTIALS` |
 
-## Failure behaviour
-
-`run_pipeline` catches nothing: an exception from a stage or from `finalize` ends the upload, after the statistics are logged.
-
-| Dependency | Condition | Effect |
-|---|---|---|
-| `pubtator_*` collections | not loaded within 10 s; the batch has PMIDs | upload fails |
-| `article_ids_*` collections | not loaded within 10 s; the batch has PMC ids, citation DOIs or MDC links | upload fails |
-| `mdc` collection | empty at the start of the upload | `mdc` stage skipped (debug log) |
-| any lookup collection | missing, replaced or unreachable on 5 reads of a chunk | upload fails |
-| cache.db | read or write error | logged; read as empty |
-| PubMed EFetch | fails 7 times, 30 s apart | upload fails |
-| MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
-| UniProt | error | the mention is skipped, or the value kept unresolved |
-| BioThings ontology APIs | network error | treated as no match; descriptions stores the mention, or its ontology id, in `health_condition_rejects` (no expiry) |
-| EXTRACT | a request fails: connection errors, timeouts, 429 and 5xx after 4 attempts; other HTTP errors at once | record skipped; asked again after 1 hour |
-| EXTRACT | 3 consecutive service failures, or HTTP 403 | circuit open for 1 hour: records skipped, nothing stored |
-| Crossref funders | error | funder kept by name, not stored |
-| PubMed ESummary, Crossref works (mdc) | a chunk fails | its papers added as DOI-only entries, not stored |
-| ClinicalTrials.gov (nctid) | fails 3 times, 10 s apart | cached designs used whatever their age; otherwise nothing added |
-| OLS (nctid) | error | name `NCIT Term <id>`, not stored |
-| OLS or term URL (measurement_technique) | error | name from the CSV |
-| MyTaxon | lookup of the record's new taxa fails | upload fails |
-| MyTaxon | lookup of ancestors' parents fails | logged |
-| text2term (terms) | error | logged; names stay unresolved |
-| text2term (topic_category) | error | upload fails |
-| GitHub (corrections) | error | logged; the corrections that did load are used and saved to the index file. Only when none loaded is the stale index file used, if there is one |
-| Google Sheets | any error | local file kept; warning |
-| curated lookup file | missing | stage skipped (debug log) |
-| curated lookup file | missing a column the stage reads | upload fails (`additional_type` without `Term Name` or `URL`: no mappings) |
-| DDE schema registry | unreachable, and a record's `@type` needs a parent lookup | upload fails: `ClassRegistryUnavailable` |
-| `check_schema` | invalid record | upload fails: `AssertionError: Schema validation failed [record _id=…]` |
-| record size | BSON of 16 MiB or more | record dropped; warning |
-| record size (mdc) | more than 300 new `citedBy` entries and BSON over 15 MiB | those entries removed, the counter kept; warning |
-| ClinicalTrials.gov (vivli, `clinical_trials`) | a batch request fails or returns a different number of trials, 3 times 5 s apart | upload fails |
-| DDE property sheet (dde) | the request fails, or the response lacks the sheet's columns | upload fails |
-
 ## Finalize
 
 `pipeline.finalize(doc)`, on every record, in order:
@@ -414,29 +374,6 @@ Helpers that uploaders call directly, outside the stages:
 | `csv_helper.get_source_data` | reads `hub/dataload/sources/<source>/<source>.csv` for `__metadata__` | biocontainers, clinepidb, dash, dataverse, flowrepository, hca, hubmap, lincs, microbiomedb, qiita, vdj, workflowhub |
 | `common.iter_ndjson`, `common.retry` | reads `data.ndjson`; retry decorator | uploaders, dumpers |
 
-## Logs
-
-Each upload writes these lines to the `hub` logger:
-
-- `Pipeline for <source>: <stages>`: the active stages, in order.
-- `Pipeline: N documents processed (M emitted)`: after each batch.
-- `Pipeline util stats: repository=… util=<stage> …`: per stage, and per tracked field of that stage.
-- `Pipeline augmentation summary: repository=… …`: the whole pipeline, each record counted once; field lines name the stages that augmented or rewrote it.
-- `Pipeline for <source> finished` / `ran` / `skipped`: totals, batches run per stage, and the reason each stage was skipped. Not written when the upload fails; the stats lines above are.
-
-The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages also log their own summaries, e.g. `Make Data Count papers: …` and `Lookup sync: …`.
-
-## Command-line tools
-
-Run from `biothings-hub/files/nde-hub` with the hub's Python.
-
-| Command | Does |
-|---|---|
-| `python -m utils.drive_lookups [--rows N]` | Prints how each sheet-backed file differs from its sheet: up to N removed and N added rows per file (default 20). Writes nothing. |
-| `python -m utils.drive_lookups --write` | Also replaces the files that differ. |
-| `python -m utils.migrate_caches [--dry-run] [--force] [--from DIR] [--to PATH]` | One-off: copies the SQLite caches from before `cache.db` (`pmid_lookup`, `pubtator_lookup`, `extract_lookup`, `funding_lookup`, `lineage_lookup`, `nctid_lookup`) into `cache.db`. Run it with the hub stopped. Refuses, writing nothing, when `cache.db` exists (unless `--force`, which keeps it as `cache.db.replaced-<time>`), is open in another process, or appears during the run; when its `-wal`/`-shm` files exist without it; when no old file exists or they hold no rows; or when an old table has no migration rule. |
-| `python -m utils.prewarm_descriptions [--batch-size N] [--limit N] <file.ndjson>` | Runs the `descriptions` stage's lookups on every record of a crawler file, whatever its type, to fill its cache tables. Uploads nothing. |
-
 ## Configuration
 
 Settings that utils and the lookup sources read from `config` ([config.py](../config.py)). Put secrets in `config_local.py`, which git ignores. The `/data/nde-hub` defaults follow the `DATA_FOLDER` environment variable.
@@ -451,7 +388,7 @@ Settings that utils and the lookup sources read from `config` ([config.py](../co
 | `CACHE_FOLDER` | corrections index | `/data/nde-hub/cache`; the `CORRECTIONS_CACHE_FOLDER` environment variable overrides it |
 | `DATA_ARCHIVE_ROOT` | every source's dump folders, lookup sources included | `/data/nde-hub/datasources` |
 
-Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`, `migrate_caches.OLD_FILES`.
+Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`.
 
 ## Module map
 
@@ -463,7 +400,6 @@ Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `
 | Data access | [`cache`](cache.py): cache.db. [`lookups`](lookups.py): Mongo lookup collections. [`article_ids`](article_ids.py): DOI and PMCID to PMID. [`drive_lookups`](drive_lookups.py): Sheets sync |
 | Finalize | [`validate`](validate.py), [`schema_types`](schema_types.py), [`../scores.py`](../scores.py) |
 | Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`sex`](sex.py), [`csv_helper`](csv_helper.py) |
-| Command-line tools | [`drive_lookups`](drive_lookups.py), [`migrate_caches`](migrate_caches.py), [`prewarm_descriptions`](prewarm_descriptions.py) |
 | Data files | [`additional_type_lookup/`](additional_type_lookup), [`catalog_identifier_lookup.tsv`](catalog_identifier_lookup.tsv) |
 
 Imports between modules. Dotted: imported inside a function. Nearly every module also imports `common`; those edges are left out.
@@ -517,8 +453,6 @@ flowchart LR
     drive_lookups -.-> nctid
     drive_lookups -.-> disambiguating_description
     dde --> terms
-    prewarm_descriptions --> descriptions
-    migrate_caches --> cache
 ```
 
 ## Adding a stage
