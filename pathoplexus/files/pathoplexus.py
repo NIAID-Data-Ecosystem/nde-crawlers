@@ -158,8 +158,9 @@ SAMPLE_DATE_FIELDS = {
     "dateProcessed": ("sampleReceivedDate",),
 }
 
-# ISO 8601 calendar date at year, month, or day precision.
-ISO_DATE = re.compile(r"\d{4}(-\d{2}){0,2}")
+# Two parse defaults that differ in year, month and day: a part dateutil took from the default
+# comes out different between the two parses.
+DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
 
 # sample.itemListElement is typed {@type, identifier, url}.
 SAMPLE_ITEM_FIELDS = ("biosampleAccession",)
@@ -425,18 +426,25 @@ def drop_empty(record: dict) -> dict:
 
 
 def _to_iso_date(val):
-    """val unchanged if it is a valid ISO date ("1905", "1900-01", "1900-01-02"), else None."""
-    if val is None:
+    """val as YYYY-MM-DD, YYYY-MM or YYYY ("1905", "1900-01"), at the precision given; None without a year.
+
+    An interval ("2012/2015") gives None; _to_sample_dates splits it.
+    """
+    if val is None or "/" in val:
         return None
     try:
-        dateutil.parser.parse(val)
-    except (dateutil.parser.ParserError, OverflowError, TypeError):
+        first, second = (dateutil.parser.parse(val, ignoretz=True, default=d) for d in DATE_DEFAULTS)
+    except (dateutil.parser.ParserError, ValueError, OverflowError, TypeError):
         logger.warning(f"Could not parse date: {val}")
         return None
-    if not ISO_DATE.fullmatch(val):
-        logger.warning(f"Not an ISO date: {val}")
+    if first.year != second.year:
+        logger.warning(f"No year in date: {val}")
         return None
-    return val
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
+    return first.date().isoformat()
 
 
 def _to_sample_dates(val):
