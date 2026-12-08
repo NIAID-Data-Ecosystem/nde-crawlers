@@ -23,9 +23,9 @@ _DOI = re.compile(r"10\.\d{4,9}/[^\s\"'<>]+")
 # The version suffix of a bioRxiv / medRxiv URL ("10.1101/2023.12.13.571479v1").
 _PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 
-# Month-precision dates ("December 2025") carry no day. Default to the 1st rather
-# than to today, which is what dateutil would otherwise fill in.
-_DATE_DEFAULT = datetime(2000, 1, 1)
+# Two parse defaults that differ in year, month and day: a part dateutil took from the default
+# comes out different between the two parses.
+_DATE_DEFAULTS = (datetime(2000, 1, 1), datetime(2001, 2, 2))
 
 # An ISO date at year, month or day precision, with an optional time part.
 _ISO_DATE = re.compile(r"(\d{4}(?:-\d{2}){0,2})(?:T.*)?")
@@ -62,7 +62,7 @@ def _clean_health_condition_name(value):
 
 
 def _to_iso_date(value):
-    """Normalize an API date to an ISO `YYYY-MM-DD` string, or None.
+    """An API date as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the API gave, or None.
 
     The API mixes full ISO timestamps with month-precision names ("December
     2025") and the placeholder "Coming Soon". An unparseable value is logged and
@@ -71,10 +71,18 @@ def _to_iso_date(value):
     if not value or value == "Coming Soon":
         return None
     try:
-        return dateutil.parser.parse(str(value), ignoretz=True, default=_DATE_DEFAULT).date().isoformat()
+        first, second = (dateutil.parser.parse(str(value), ignoretz=True, default=d) for d in _DATE_DEFAULTS)
     except (dateutil.parser.ParserError, OverflowError, TypeError, ValueError):
         logger.warning("Could not parse date: %r", value)
         return None
+    if first.year != second.year:
+        logger.warning("Date without a year: %r", value)
+        return None
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
+    return first.date().isoformat()
 
 
 def _to_partial_iso_date(value):
