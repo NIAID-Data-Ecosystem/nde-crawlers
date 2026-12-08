@@ -64,6 +64,9 @@ NULL_VALUES = {"not applicable", "not collected", "not provided", "restricted ac
 # NODE sample templates (subjectType) whose organism is the infectious agent, not a host.
 INFECTIOUS_AGENT_TEMPLATES = {"Pathogen affecting public health", "Microbe"}
 
+# Organism names that label a sample's source, e.g. "marine metagenome", "eukaryotic plankton environmental sample".
+SAMPLE_LABEL_ORGANISM = re.compile(r"metagenome|environmental sample", re.IGNORECASE)
+
 
 def is_null(value):
     return not value or (isinstance(value, str) and value.strip().casefold() in NULL_VALUES)
@@ -296,7 +299,11 @@ def parse_sample(sample):
         insert_value(output, "name", name)
 
     # The organism is the sample's infectiousAgent in the pathogen and microbe templates, else its species.
-    organism_field = "infectiousAgent" if sample.get("subjectType") in INFECTIOUS_AGENT_TEMPLATES else "species"
+    organism_field = "species"
+    if sample.get("subjectType") in INFECTIOUS_AGENT_TEMPLATES and not SAMPLE_LABEL_ORGANISM.search(
+        str(sample.get("organism") or "")
+    ):
+        organism_field = "infectiousAgent"
     if identifier := sample.get("taxId"):
         insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "identifier", identifier)
 
