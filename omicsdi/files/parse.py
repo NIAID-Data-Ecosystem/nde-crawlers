@@ -95,6 +95,12 @@ def _is_placeholder(value):
     return not isinstance(value, str) or value.strip().casefold() in _PLACEHOLDERS
 
 
+def _pmid(value):
+    """A PubMed id without a trailing "/" (some records list "10023668/"); None unless digits."""
+    value = str(value).strip().rstrip("/")
+    return value if value.isdigit() else None
+
+
 def _split_metabolights_contact(value):
     """Return (name, affiliation) from "Name. Affiliation. Address. e-mail phone."; drops address and e-mail."""
     parts = [part.strip() for part in str(value).split(". ")]
@@ -483,15 +489,9 @@ def parse(record, dataset_name, _id, url):
             for doi in dois:
                 citation = {"@type": "ScholarlyArticle", "doi": doi}
                 citations.append(citation)
-        if pmids := additional.get("publication_pubmed"):
-            for pmid in pmids:
-                citation = {"@type": "ScholarlyArticle", "pmid": pmid}
-                citations.append(citation)
-
-        if pmids := additional.get("pubmed"):
-            for pmid in pmids:
-                citation = {"@type": "ScholarlyArticle", "pmid": pmid}
-                citations.append(citation)
+        for value in [*(additional.get("publication_pubmed") or []), *(additional.get("pubmed") or [])]:
+            if pmid := _pmid(value):
+                citations.append({"@type": "ScholarlyArticle", "pmid": pmid})
 
         if start_date := additional.get("study_start_year"):
             try:
@@ -510,8 +510,8 @@ def parse(record, dataset_name, _id, url):
                 value = str(value).strip()
                 if key in _PUBMED_KEYS:
                     # NODE also lists DOIs here.
-                    if value.isdigit():
-                        xref_pmids.append(value)
+                    if pmid := _pmid(value):
+                        xref_pmids.append(pmid)
                     elif value.startswith("10."):
                         xref_dois.append(value)
                 elif key == "doi" and value.startswith("10."):
