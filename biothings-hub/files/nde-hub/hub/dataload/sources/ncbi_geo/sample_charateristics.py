@@ -19,15 +19,22 @@ except ImportError:
 _DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
 
 
-def parse_full_date(value):
-    """ISO date for `value`, which must give a year, month and day.
+def partial_date(value):
+    """`value` as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the source gave; None without a year.
 
     dateutil fills a missing part from today, so the "date: Nov-07" (November
     2007) on GSM568740 would otherwise become November 7 of the current year.
     """
-    first, second = (dateutil.parser.parse(value, ignoretz=True, default=default) for default in _DATE_DEFAULTS)
-    if first != second:
-        raise ValueError("no explicit year, month and day")
+    try:
+        first, second = (dateutil.parser.parse(value, ignoretz=True, default=d) for d in _DATE_DEFAULTS)
+    except (dateutil.parser.ParserError, ValueError, OverflowError, TypeError):
+        return None
+    if first.year != second.year:
+        return None
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
     return first.date().isoformat()
 
 
@@ -502,12 +509,11 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
                     insert_value(output, k, d)
                 elif k in nde_mapping and nde_mapping[k][0] == "value":
                     if k == "date":
-                        try:
-                            if not output.get("date"):
-                                v = parse_full_date(v)
-                                insert_value(output, k, v)
-                        except Exception as e:
-                            logger.warning(f"Error parsing date '{v}': {e}")
+                        if not output.get("date"):
+                            if date := partial_date(v):
+                                insert_value(output, k, date)
+                            else:
+                                logger.warning(f"Error parsing date '{v}'")
                     else:
                         insert_value(output, k, v)
                 else:
