@@ -1,4 +1,5 @@
 import datetime
+import html
 import json
 import logging
 import math
@@ -27,6 +28,16 @@ MAX_DELAY = 60  # 1 minute
 REQUEST_DELAY = float(os.getenv("DATAVERSE_REQUEST_DELAY", "1.0"))  # seconds between API calls
 COOLDOWN_THRESHOLD = 10  # consecutive export failures before triggering cooldown
 COOLDOWN_SECONDS = float(os.getenv("DATAVERSE_COOLDOWN_SECONDS", "60"))  # cooldown sleep duration
+
+# an HTML character reference ending with ";": &amp; &#39; &#x27;
+CHARREF = re.compile(r"&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);")
+# placeholder publication citation texts (casefolded), as is a text without a letter or digit
+PLACEHOLDER_CITATIONS = {"no", "to complete", "to be completed", "to be added"}
+
+
+def unescape(value):
+    """`value` with its HTML character references decoded (only those ending with ";")"""
+    return CHARREF.sub(lambda match: html.unescape(match.group()), value)
 
 
 def format_size(size_bytes):
@@ -441,11 +452,19 @@ class Dataverse(NDEDatabase):
 
     @classmethod
     def _citation(cls, text, url):
-        """A citation object from a publication's citation text and link"""
+        """
+        A citation object from a publication's citation text and link. Search items and dataverse_json give the
+        text as HTML; without a link, the first one in the text is the link.
+        """
         citation = {"@type": "CreativeWork"}
+        if text and not url and (link := re.search(r"<a\s[^>]*href=\"(https?://[^\"]+)\"", text, re.IGNORECASE)):
+            url = link.group(1)
         if text:
-            citation["citation"] = text
+            text = " ".join(unescape(re.sub(r"</?[a-zA-Z][^<>]*>", "", text)).split())
+            if re.search(r"[^\W_]", text) and text.casefold() not in PLACEHOLDER_CITATIONS:
+                citation["citation"] = text
         if url:
+            url = unescape(url)
             citation["url"] = url
             if doi := cls._doi_from_url(url):
                 citation["doi"] = doi
