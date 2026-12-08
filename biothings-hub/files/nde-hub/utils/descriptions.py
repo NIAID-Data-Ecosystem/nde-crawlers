@@ -1304,17 +1304,10 @@ def _dedupe_diseases(doc_list):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def augment_from_descriptions(docs, *, filter_supported_types=True):
-    """Mine species and health conditions out of each record's description.
-
-    Normal pipeline callers retain the record-type guard. Cache prewarming can
-    disable it so sources that are temporarily skipping this stage can still
-    populate their caches offline.
-    """
+def augment_from_descriptions(docs):
+    """Mine species and health conditions out of each record's description."""
     # Keep this guard at the augmentation boundary as well as in the pipeline.
-    doc_list = list(docs)
-    if filter_supported_types:
-        doc_list = [doc for doc in doc_list if supports_description_enrichment(doc)]
+    doc_list = [doc for doc in docs if supports_description_enrichment(doc)]
     started = time.monotonic()
     timings = {}
     steps = (
