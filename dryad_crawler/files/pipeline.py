@@ -35,6 +35,23 @@ METRICS = {
     "downloads": ("Downloads", "Download", "https://schema.org/DownloadAction"),
 }
 
+# A keyword that is only a year range, e.g. "1996 - 2008": Dryad Classic's temporal coverage field
+YEAR_RANGE = re.compile(r"([0-9]{4})\s*[-–/]\s*([0-9]{4})")
+
+
+def year_intervals(keywords):
+    """A TemporalInterval per distinct year-range keyword with start <= end <= the current year."""
+    intervals = []
+    for keyword in keywords:
+        if not isinstance(keyword, str) or not (match := YEAR_RANGE.fullmatch(keyword.strip())):
+            continue
+        start, end = match.groups()
+        if int(start) <= int(end) <= datetime.date.today().year:
+            interval = {"@type": "TemporalInterval", "startDate": start, "endDate": end}
+            if interval not in intervals:
+                intervals.append(interval)
+    return intervals
+
 
 def format_size(size_bytes):
     """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
@@ -120,6 +137,8 @@ class DryadItemProcessorPipeline:
 
         if keywords := item.pop("keywords", None):
             output["keywords"] = keywords
+            if temporal_coverage := year_intervals(keywords):
+                output["temporalCoverage"] = temporal_coverage
 
         # we want to convert author.sameAs to author.url. If orcid url then convert to author.identifier
         if authors := item.pop("creator", None):
