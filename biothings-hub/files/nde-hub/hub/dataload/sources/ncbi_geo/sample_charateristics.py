@@ -59,24 +59,27 @@ NDE_OBJECT_EXTRAS = {
 }
 
 # Characteristic values that name no term for the field: placeholders and the control
-# groups of disease and infection characteristics. GSM records keep them in additionalProperty.
+# groups of disease and infection characteristics. GSM records keep them in additionalProperty;
+# the GSE sample summary leaves them out.
 NON_TERM_VALUES = {
     "cellType": PLACEHOLDER_TERMS,
-    "healthCondition": PLACEHOLDER_TERMS
-    | {"control", "healthy", "healthy control", "normal control", "untreated", "wild type", "wt"},
-    "infectiousAgent": PLACEHOLDER_TERMS
-    | {
-        "control",
-        "mock",
-        "mock infected",
-        "mock-infected",
-        "no infection",
-        "non-infected",
-        "not infected",
-        "uninfected",
-        "untreated",
-    },
+    "healthCondition": PLACEHOLDER_TERMS | {"untreated", "wild type", "wt"},
+    "infectiousAgent": PLACEHOLDER_TERMS | {"no infection", "non-infected", "not infected", "untreated"},
 }
+
+# A healthCondition or infectiousAgent value containing one of these words names a control
+# or healthy group: "Control (no COVID-19)", "healthy donor", "mock infected".
+CONTROL_WORDS = frozenset({"control", "controls", "ctrl", "healthy", "mock", "uninfected"})
+CONTROL_FIELDS = ("healthCondition", "infectiousAgent")
+
+
+def is_non_term(field, value):
+    """True when a characteristic value names no term for `field`."""
+    value = value.casefold()
+    if value in NON_TERM_VALUES.get(field, ()):
+        return True
+    return field in CONTROL_FIELDS and not CONTROL_WORDS.isdisjoint(re.findall(r"[^\W\d_]+", value))
+
 
 # Units for the quantity-valued subproperties in mapping_dict.json, used when the
 # value itself carries no unit. QuantitativeValue requires unitText.
@@ -471,7 +474,7 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
             if v:
                 v = subproperty if v == "subproperty" else field_value
                 if k in nde_mapping and nde_mapping[k][0] == "object":
-                    if v.casefold() in NON_TERM_VALUES.get(k, ()):
+                    if is_non_term(k, v):
                         as_additional_property(output, subproperty, v)
                         continue
                     if k == "sampleQuantity":
@@ -554,7 +557,7 @@ def parse_series_sample_characteristics(output, value, sample_mapping, nde_mappi
             if v:
                 v = subproperty if v == "subproperty" else field_value
                 if k in nde_mapping and nde_mapping[k][0] == "object":
-                    if v.casefold() in NON_TERM_VALUES.get(k, ()):
+                    if is_non_term(k, v):
                         continue
                     if k == "sampleQuantity":
                         d = build_quantity(subproperty, v, SAMPLE_QUANTITY_UNITS)
