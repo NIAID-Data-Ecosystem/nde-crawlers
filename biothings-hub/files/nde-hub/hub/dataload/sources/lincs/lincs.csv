@@ -2,7 +2,7 @@ source_property,nde_property
 centerdatasetid,url
 funding,funding
 assayoverview,description
-centerurl,author.url
+centerurl,author.affiliation.url
 description,description
 principalinvestigator,author.name
 centerfullname,author.affiliation

@@ -97,7 +97,6 @@ class LINCS:
                                 "@type": "Person",
                                 "name": author,
                                 "affiliation": affiliation,
-                                "url": document["centerurl"],
                             }
                         )
                 document.pop("principalinvestigator")
