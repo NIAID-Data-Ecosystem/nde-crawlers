@@ -436,7 +436,6 @@ Run from `biothings-hub/files/nde-hub` with the hub's Python.
 | `python -m utils.drive_lookups --write` | Also replaces the files that differ. |
 | `python -m utils.migrate_caches [--dry-run] [--force] [--from DIR] [--to PATH]` | One-off: copies the SQLite caches from before `cache.db` (`pmid_lookup`, `pubtator_lookup`, `extract_lookup`, `funding_lookup`, `lineage_lookup`, `nctid_lookup`) into `cache.db`. Run it with the hub stopped. Refuses, writing nothing, when `cache.db` exists (unless `--force`, which keeps it as `cache.db.replaced-<time>`), is open in another process, or appears during the run; when its `-wal`/`-shm` files exist without it; when no old file exists or they hold no rows; or when an old table has no migration rule. |
 | `python -m utils.prewarm_descriptions [--batch-size N] [--limit N] <file.ndjson>` | Runs the `descriptions` stage's lookups on every record of a crawler file, whatever its type, to fill its cache tables. Uploads nothing. |
-| `python tests/test_drive_lookups.py` | Tests `drive_lookups` with the Sheets API mocked. The only tests in the hub. |
 
 ## Configuration
 
