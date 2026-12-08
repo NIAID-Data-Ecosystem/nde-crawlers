@@ -383,8 +383,8 @@ def process_networks(networks, valid_network_ids):
             if properties_visibility is False:
                 output["conditionsOfAccess"] = "Open"
 
-        # cxFileSize/cx2FileSize equal the download sizes only for networks without cxFormat;
-        # for cxFormat "cx2" networks both downloads differ from them
+        # cxFileSize/cx2FileSize match the downloads for networks without cxFormat. For cxFormat "cx2"
+        # networks they are often stale upload-time sizes, and the accurate ones can't be told apart.
         sizes_match_downloads = not get_value("cxFormat")
         cx_distribution = {
             "@type": "DataDownload",
