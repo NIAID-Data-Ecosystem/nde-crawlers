@@ -24,3 +24,5 @@ subjects,topicCategory
 createdAt,dateCreated
 updatedAt,dateModified
 authors,author.name
+citation,creditText
+publications,citation
