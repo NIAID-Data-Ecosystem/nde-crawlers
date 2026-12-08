@@ -116,15 +116,27 @@ def _parse_quantitative_length(val, name):
     return entry
 
 
+# Two parse defaults that differ in year, month and day: a part dateutil took from the default
+# comes out different between the two parses.
+DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
+
+
 def _to_iso_date(val):
+    """`val` as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the source gave; None without a year."""
     if val is None:
         return None
     try:
-        dt = dateutil.parser.parse(str(val), ignoretz=True).date().isoformat()
-    except (dateutil.parser.ParserError, TypeError, OverflowError):
+        first, second = (dateutil.parser.parse(str(val), ignoretz=True, default=d) for d in DATE_DEFAULTS)
+    except (dateutil.parser.ParserError, TypeError, ValueError, OverflowError):
         logger.warning(f"Could not parse date: {val}")
         return None
-    return dt
+    if first.year != second.year:
+        return None
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
+    return first.date().isoformat()
 
 
 def _extract_collection_number(ccn, prefix):
