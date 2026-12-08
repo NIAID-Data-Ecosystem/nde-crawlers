@@ -84,10 +84,14 @@ def build_bioprojects(relations, series_title=None, gp_ids=None):
     return bioprojects
 
 
+# !Sample_type values that name a technique: "SRA" marks a sequencing submission.
+TECHNIQUE_SAMPLE_TYPES = frozenset({"SRA", "SAGE", "MPSS", "SARST"})
+
+
 def sample_type_names(sample_type):
-    """!Sample_type values that name a sample type; "SRA" marks a sequencing submission."""
+    """!Sample_type values that name a sample type."""
     names = sample_type if isinstance(sample_type, list) else [sample_type] if sample_type else []
-    return [name for name in names if name != "SRA"]
+    return [name for name in names if name not in TECHNIQUE_SAMPLE_TYPES]
 
 
 # !Sample_relation labels followed by the sample's URL in that NCBI database.
