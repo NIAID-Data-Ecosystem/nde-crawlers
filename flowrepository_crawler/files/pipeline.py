@@ -135,7 +135,7 @@ class FlowRepositoryItemProcessorPipeline:
         if date_pub := item.pop("Dataset uploaded:", None):
             # Recent uploads show as "Mon DD" or a time ("11:45AM"), which carry no year
             if re.fullmatch(r"[A-Za-z]{3} \d{4}", date_pub):
-                output["datePublished"] = datetime.datetime.strptime(date_pub, "%b %Y").date().isoformat()
+                output["datePublished"] = datetime.datetime.strptime(date_pub, "%b %Y").strftime("%Y-%m")
             else:
                 logger.warning("Date Uploaded has not been parsed. URL: %s", output["url"])
 
@@ -147,7 +147,7 @@ class FlowRepositoryItemProcessorPipeline:
         elif date_mod:
             # Recent updates show as "Mon DD" or a time ("11:45AM"), which carry no year
             if re.fullmatch(r"[A-Za-z]{3} \d{4}", date_mod):
-                output["dateModified"] = datetime.datetime.strptime(date_mod, "%b %Y").date().isoformat()
+                output["dateModified"] = datetime.datetime.strptime(date_mod, "%b %Y").strftime("%Y-%m")
             else:
                 logger.warning("Last updated has not been parsed. URL: %s", output["url"])
 
