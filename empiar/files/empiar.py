@@ -232,6 +232,7 @@ ALLOWED_OUTPUT_PATHS = {
     ("author", "url"),
     ("citation", "author", "name"),
     ("citation", "datePublished"),
+    ("citation", "description"),
     ("citation", "doi"),
     ("citation", "issueNumber"),
     ("citation", "journalName"),
@@ -254,6 +255,9 @@ ALLOWED_OUTPUT_PATHS = {
     ("doi",),
     ("funding", "funder", "name"),
     ("funding", "identifier"),
+    ("hasPart", "identifier"),
+    ("hasPart", "name"),
+    ("hasPart", "url"),
     ("identifier",),
     ("inLanguage", "name"),
     ("includedInDataCatalog", "alternateName"),
@@ -300,6 +304,9 @@ TIMEOUT = int(os.getenv("EMPIAR_TIMEOUT", "120"))
 FETCH_FULL_RECORDS = os.getenv("EMPIAR_FETCH_FULL_RECORDS", "true").casefold() not in {"0", "false", "no"}
 
 EMPIAR_ID_RE = re.compile(r"(\d+)$")
+DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
+# Image-set details beyond these go untold in the description, which says so.
+MAX_IMAGE_SET_DETAILS = 3
 
 
 def insert_value(d, key, value, extend=False):
@@ -667,6 +674,17 @@ def _citation_from_record(raw_citation):
     if authors:
         citation["author"] = authors
 
+    # A citation with neither a DOI nor a PubMed ID keeps its free-text details, as a link
+    # when they are one, else as its description. Identified papers don't need them.
+    if not citation.get("doi") and not citation.get("pmid") and (details := _clean_text(raw_citation.get("details"))):
+        if doi := DOI_IN_TEXT.search(details):
+            citation["doi"] = citation["identifier"] = doi.group().rstrip(".,;)")
+            citation["url"] = f"https://doi.org/{citation['doi']}"
+        elif re.fullmatch(r"https?://\S+", details):
+            citation["url"] = details
+        else:
+            citation["description"] = details
+
     return citation if citation.keys() - {"@type"} else None
 
 
@@ -731,7 +749,12 @@ def _description(record):
         for image_set in _as_list(record.get("imagesets"))
         if isinstance(image_set, dict)
     )
-    parts.extend(details[:3])
+    parts.extend(details[:MAX_IMAGE_SET_DETAILS])
+    if (more := len(details) - MAX_IMAGE_SET_DETAILS) > 0:
+        if not parts[-1].endswith((".", "!", "?")):
+            parts[-1] += "."
+        other = "the other image set" if more == 1 else f"the other {more} image sets"
+        parts.append(f"See the record at EMPIAR for the details of {other}.")
 
     return " ".join(parts) if parts else None
 
@@ -756,6 +779,26 @@ def _workflow_file(record, download_url):
         "name": "Workflow",
         "url": f"{download_url.rstrip('/')}/{path}",
     }
+
+
+def _segmentations(record, download_url):
+    """The image sets' segmentations as parts of the entry, named by their description, linked to their files."""
+    parts = []
+    for image_set in _as_list(record.get("imagesets")):
+        if not isinstance(image_set, dict):
+            continue
+        for segmentation in _as_list(image_set.get("segmentations")):
+            if not isinstance(segmentation, dict) or not (path := _normalize_file_path(segmentation.get("file"))):
+                continue
+            part = {
+                "@type": "CreativeWork",
+                "name": _clean_text(segmentation.get("description")) or path.rsplit("/", 1)[-1],
+                "identifier": path,
+                "url": f"{download_url.rstrip('/')}/{path}",
+            }
+            if part not in parts:
+                parts.append(part)
+    return parts
 
 
 def _encoding_formats(record):
@@ -866,6 +909,9 @@ def parse(ids: Iterable[str] | None = None):
 
         if workflow_file := _workflow_file(record, download_url):
             output["isBasedOn"] = workflow_file
+
+        if segmentations := _segmentations(record, download_url):
+            output["hasPart"] = segmentations
 
         keywords = []
         for key in ("experiment_type", "scale"):
