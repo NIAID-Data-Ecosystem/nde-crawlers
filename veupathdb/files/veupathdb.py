@@ -15,8 +15,8 @@ TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
 ACCESSION_PATTERN = re.compile(
     r"^(PRJ[DEN][A-Z]\d+|GC[AF]_\d+(?:\.\d+)?|G(?:SE|PL|DS)\d+|[DES]R[APRSX]\d+|SAM[DEN][A-Z]?\d+|[AE]-[A-Z]{4}-\d+)$"
 )
-# Hosts of the NCBI and EBI archive records VEuPathDB loads data from.
-ARCHIVE_HOST_PATTERN = re.compile(r"(^|\.)(ncbi\.nlm\.nih\.gov|ncbi\.nih\.gov|ebi\.ac\.uk)$")
+# URL paths of data files, as opposed to pages
+DATA_FILE_PATTERN = re.compile(r"\.(fasta|fa|fna|faa|gff3?|gtf|tsv|csv|txt|xlsx?|zip|gz|tgz|tar|bz2)$", re.IGNORECASE)
 
 
 def _strip_tags(text):
@@ -75,6 +75,7 @@ def record_generator():
     request = _get_with_retries(api_command)
     json_records = request.json()
     logging.info("[INFO] processing %s records...." % len(json_records["records"]))
+    dataset_names = {record["id"][0]["value"]: _strip_tags(record["displayName"]) for record in json_records["records"]}
     # paginate through records
     for _record_dict in json_records["records"]:
         # add custom values to the record
@@ -191,20 +192,32 @@ def record_generator():
         if species:
             _record_dict["species"] = species
 
-        # tables.HyperLinks: NCBI/EBI archive records go to isBasedOn, other links stay in distribution
+        # tables.HyperLinks: data files go to distribution, VEuPathDB dataset pages to isRelatedTo, other links to
+        # isBasedOn; empty and malformed URLs are dropped
         # tables.GenomeHistory: the current INSDC assembly
         is_based_on = []
         distribution = []
+        linked_datasets = []
         for hit in _record_dict["tables"]["HyperLinks"]:
-            if hit["url"] and ARCHIVE_HOST_PATTERN.search(urlparse(hit["url"]).netloc.lower()):
-                work = {"@type": "CreativeWork", "url": hit["url"]}
-                if hit["text"]:
-                    work["name"] = hit["text"]
-                if accession := _accession(hit["url"]):
+            url = (hit["url"] or "").strip()
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc:
+                continue
+            name = _strip_tags(hit["text"] or "")
+            if "/record/dataset/" in parsed.path:
+                linked_datasets.append(parsed.path.rstrip("/").split("/")[-1])
+            elif DATA_FILE_PATTERN.search(parsed.path):
+                download = {"@type": "DataDownload", "contentUrl": url}
+                if name:
+                    download["name"] = name
+                distribution.append(download)
+            else:
+                work = {"@type": "CreativeWork", "url": url}
+                if name:
+                    work["name"] = name
+                if accession := _accession(url):
                     work["identifier"] = accession
                 is_based_on.append(work)
-            else:
-                distribution.append({"@type": "DataDownload", "name": hit["text"], "url": hit["url"]})
         if distribution:
             _record_dict["distribution"] = distribution
         assemblies = [
@@ -222,7 +235,7 @@ def record_generator():
         if is_based_on:
             _record_dict["isBasedOn"] = is_based_on
 
-        # tables.AssociatedDatasets
+        # tables.AssociatedDatasets, then HyperLinks dataset pages of datasets VEuPathDB still lists
         related = {}
         for hit in _record_dict["tables"]["AssociatedDatasets"]:
             dataset_id = hit["associated_dataset_id"]
@@ -234,6 +247,14 @@ def record_generator():
                 }
                 if hit["display_name"]:
                     related[dataset_id]["name"] = _strip_tags(hit["display_name"])
+        for dataset_id in linked_datasets:
+            if dataset_id in dataset_names and dataset_id != _record_dict["identifier"] and dataset_id not in related:
+                related[dataset_id] = {
+                    "@type": "Dataset",
+                    "identifier": dataset_id,
+                    "url": f"{WEBAPP_URL}/app/record/dataset/{dataset_id}",
+                    "name": dataset_names[dataset_id],
+                }
         if related:
             _record_dict["isRelatedTo"] = list(related.values())
 
