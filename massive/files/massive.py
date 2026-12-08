@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -35,6 +36,30 @@ HTML_CACHE_SAVE_INTERVAL = int(os.getenv("MASSIVE_HTML_CACHE_SAVE_INTERVAL", "10
 USE_SQL_CACHE = os.getenv("MASSIVE_USE_SQL_CACHE", "true").casefold() in {"1", "true", "yes", "y"}
 SQL_CACHE_EXPIRE_DAYS = int(os.getenv("MASSIVE_SQL_CACHE_EXPIRE_DAYS", "30"))
 UPDATE_KNOWN_PAGE_LIMIT = int(os.getenv("MASSIVE_UPDATE_KNOWN_PAGE_LIMIT", "1"))
+# The dataset history behind the dataset page's "Dataset History", for release and update dates.
+FETCH_HISTORY = os.getenv("MASSIVE_FETCH_HISTORY", "true").casefold() in {"1", "true", "yes", "y"}
+HISTORY_URL = f"{BASE_URL}/MassiveServlet"
+HISTORY_CACHE_PATH = os.getenv("MASSIVE_HISTORY_CACHE", "/cache/massive_history.json")
+# MassIVE answers 429 to bursts, so history requests are paced.
+HISTORY_SLEEP = float(os.getenv("MASSIVE_HISTORY_SLEEP", "1.0"))
+HISTORY_HEADERS = {"Accept": "application/json", "User-Agent": "NDE-MassIVE-crawler/1.0"}
+# Listing fields that change when a dataset is updated: a dataset's cached history is read
+# again only when one of them changes.
+HISTORY_SIGNATURE_FIELDS = (
+    "file_count",
+    "fileSizeKB",
+    "reanalyses",
+    "quant_reanalyses",
+    "title",
+    "description",
+    "keywords",
+    "publication_list",
+    "privacy",
+)
+# The history event that made a dataset public.
+PUBLIC_EVENT = "MAKE-DATASET-PUBLIC"
+# MassIVE's FTP server; massive.ucsd.edu no longer answers FTP.
+FTP_HOST = "massive-ftp.ucsd.edu"
 
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 DOI = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
@@ -61,6 +86,10 @@ DATASET_TYPE_TOPICS = {
 # Set when MassIVE still answers 429 after the session's retries: the rest of the
 # run skips dataset-page lookups instead of waiting out the rate limit on each one.
 _html_details_paused = False
+_history_paused = False
+# The dates last read from each dataset's history; they stand in when the history can't be read.
+_history_cache = None
+_history_unsaved = 0
 
 
 def make_session():
@@ -260,6 +289,75 @@ def get_html_details(task, session=None, cache=None):
     if HTML_DETAIL_SLEEP > 0:
         time.sleep(HTML_DETAIL_SLEEP)
     return doi, license_url
+
+
+def _history_dates(events):
+    """The date a dataset was made public and, when something happened to it on a later day, the latest such day."""
+    stamps = sorted(
+        (str(event.get("date")), str(event.get("workflow") or ""))
+        for event in events or []
+        if isinstance(event, dict) and DATE.match(str(event.get("date") or ""))
+    )
+    if not (published := next((stamp[:10] for stamp, workflow in stamps if workflow == PUBLIC_EVENT), None)):
+        return {}
+    dates = {"date_published": published}
+    if (latest := stamps[-1][0][:10]) > published:
+        dates["date_modified"] = latest
+    return dates
+
+
+def _history_signature(item):
+    """A digest of the listing fields that change when a dataset is updated."""
+    values = json.dumps([item.get(field) for field in HISTORY_SIGNATURE_FIELDS], sort_keys=True, default=str)
+    return hashlib.sha1(values.encode("utf-8")).hexdigest()
+
+
+def get_history_dates(item):
+    """The release and latest update dates of a listed dataset, from MassIVE's dataset history.
+
+    The dates are cached with the listing fields they were read under, and read again only
+    when those change: the release date never does, and an update changes the files,
+    reanalyses or description. When the history can't be read, the cached dates stand.
+    """
+    global _history_paused, _history_cache, _history_unsaved
+    if _history_cache is None:
+        _history_cache = load_html_details_cache(HISTORY_CACHE_PATH)
+    dataset_id, signature = item["dataset"], _history_signature(item)
+    cached = _history_cache.get(dataset_id) or {}
+    dates = {key: value for key, value in cached.items() if key != "signature"}
+    if cached.get("signature") == signature or _history_paused:
+        return dates
+    try:
+        # No retries: on 429 the session's would wait minutes per dataset.
+        response = requests.get(
+            HISTORY_URL,
+            params={"function": "massivehistory", "massiveid": dataset_id},
+            headers=HISTORY_HEADERS,
+            timeout=30,
+        )
+        response.raise_for_status()
+        dates = _history_dates(response.json())
+    except (requests.exceptions.RequestException, ValueError) as e:
+        if getattr(getattr(e, "response", None), "status_code", None) == 429:
+            _history_paused = True
+            logger.warning("MassIVE is rate limiting dataset histories, using cached dates for the rest: %s", e)
+        else:
+            logger.warning("Could not read the MassIVE dataset history of %s: %s", dataset_id, e)
+        return dates
+    _history_cache[dataset_id] = {**dates, "signature": signature}
+    _history_unsaved += 1
+    if _history_unsaved >= HTML_CACHE_SAVE_INTERVAL:
+        save_history_cache()
+    if HISTORY_SLEEP > 0:
+        time.sleep(HISTORY_SLEEP)
+    return dates
+
+
+def save_history_cache():
+    global _history_unsaved
+    if _history_cache is not None and _history_unsaved:
+        save_html_details_cache(_history_cache, HISTORY_CACHE_PATH)
+        _history_unsaved = 0
 
 
 def _split_identifier_values(value):
@@ -467,11 +565,15 @@ def map_publications(publications):
     return _unique(pmids), _unique(pmcs), list(merged.values())
 
 
-def parse_dataset_row(item, session=None, fetch_html_details=FETCH_HTML_DETAILS, html_details_cache=None):
+def parse_dataset_row(
+    item, session=None, fetch_html_details=FETCH_HTML_DETAILS, html_details_cache=None, fetch_history=False
+):
     identifier = item.get("dataset")
     if not identifier:
         return None
     item = _repair_text(item)
+    if fetch_history:
+        item = {**item, **get_history_dates(item)}
 
     catalog = {**MASSIVE_CATALOG, "versionDate": datetime.today().strftime("%Y-%m-%d")}
     output = {
@@ -506,7 +608,7 @@ def parse_dataset_row(item, session=None, fetch_html_details=FETCH_HTML_DETAILS,
         volume = match.group(1) if (match := FTP_VOLUME.search(repo_path)) else DEFAULT_FTP_VOLUME
         output["distribution"] = {
             "@type": "DataDownload",
-            "contentUrl": f"ftp://massive.ucsd.edu/{volume}/{identifier}",
+            "contentUrl": f"ftp://{FTP_HOST}/{volume}/{identifier}/",
         }
         if content_size := _content_size(item.get("fileSizeKB")):
             output["distribution"]["contentSize"] = content_size
@@ -514,8 +616,7 @@ def parse_dataset_row(item, session=None, fetch_html_details=FETCH_HTML_DETAILS,
     if title := item.get("title"):
         output["name"] = title
 
-    if sdPublisher := item.get("site"):
-        output["sdPublisher"] = {"@type": "DataCatalog", "name": sdPublisher}
+    # "site" names the ProteoSAFe server (massive.ucsd.edu), not a publisher, so it isn't mapped.
 
     if description := item.get("description"):
         if description != "null":
@@ -531,6 +632,11 @@ def parse_dataset_row(item, session=None, fetch_html_details=FETCH_HTML_DETAILS,
         output["dateCreated"] = date_created
     else:
         logger.warning("Could not parse create_time for %s: %s", identifier, item.get("create_time"))
+    # The release (MAKE-DATASET-PUBLIC) and latest later event in the dataset's history.
+    if date_published := item.get("date_published"):
+        output["datePublished"] = date_published
+    if date_modified := item.get("date_modified"):
+        output["dateModified"] = date_modified
 
     if measurement_techniques := map_instruments(item):
         output["measurementTechnique"] = measurement_techniques
@@ -794,27 +900,31 @@ class MassIVEDatabase(NDEDatabase):
         total_rows = int(total_rows) if total_rows else None
 
         with make_session() as session:
-            for record_id, data in records:
-                try:
-                    item = json.loads(data)
-                    parsed_dataset = parse_dataset_row(
-                        item,
-                        session=session,
-                        fetch_html_details=False,
-                    )
-                except Exception as e:
-                    logger.warning("Could not parse cached MassIVE record %s: %s", record_id, e)
-                    skipped += 1
-                    continue
+            try:
+                for record_id, data in records:
+                    try:
+                        item = json.loads(data)
+                        parsed_dataset = parse_dataset_row(
+                            item,
+                            session=session,
+                            fetch_html_details=False,
+                            fetch_history=FETCH_HISTORY,
+                        )
+                    except Exception as e:
+                        logger.warning("Could not parse cached MassIVE record %s: %s", record_id, e)
+                        skipped += 1
+                        continue
 
-                if not parsed_dataset:
-                    skipped += 1
-                    continue
+                    if not parsed_dataset:
+                        skipped += 1
+                        continue
 
-                count += 1
-                if count % 1000 == 0:
-                    logger.info("Parsed %s cached MassIVE datasets", count)
-                yield parsed_dataset
+                    count += 1
+                    if count % 1000 == 0:
+                        logger.info("Parsed %s cached MassIVE datasets", count)
+                    yield parsed_dataset
+            finally:
+                save_history_cache()
 
         _validate_record_count(count, total_rows=total_rows, skipped=skipped, expected_floor=expected_floor)
         logger.info("Finished MassIVE SQL cache parse: parsed=%s skipped=%s total_rows=%s", count, skipped, total_rows)
@@ -862,6 +972,7 @@ def parse_live(
                         session=session,
                         fetch_html_details=fetch_html_details,
                         html_details_cache=html_details_cache,
+                        fetch_history=FETCH_HISTORY,
                     )
                     if not parsed_dataset:
                         skipped += 1
@@ -889,6 +1000,7 @@ def parse_live(
     finally:
         if html_details_cache is not None and len(html_details_cache) != saved_cache_size:
             save_html_details_cache(html_details_cache)
+        save_history_cache()
 
     expected_floor = _expected_floor(
         total_rows,
