@@ -17,10 +17,33 @@ ACCESSION_PATTERN = re.compile(
 )
 # URL paths of data files, as opposed to pages
 DATA_FILE_PATTERN = re.compile(r"\.(fasta|fa|fna|faa|gff3?|gtf|tsv|csv|txt|xlsx?|zip|gz|tgz|tar|bz2)$", re.IGNORECASE)
+# Version strings that start with a date: 2011-09-02, 2015_05_29, 2009-11, 06-2020 or 2004, optionally followed by a
+# _tag such as _fromEbi or _gus4
+VERSION_DATE_PATTERN = re.compile(
+    r"^(?:(?P<year>(?:19|20)\d{2})(?:[-_](?P<month>\d{1,2})(?:[-_](?P<day>\d{1,2}))?)?"
+    r"|(?P<month_first>\d{1,2})-(?P<year_last>(?:19|20)\d{2}))(?:_|$)"
+)
 
 
 def _strip_tags(text):
     return html.unescape(TAG_PATTERN.sub("", text)).strip()
+
+
+def _version_date(version):
+    """Date `version` starts with, as YYYY-MM-DD, YYYY-MM or YYYY at the precision given; None if it has none."""
+    match = VERSION_DATE_PATTERN.match(version or "")
+    if not match:
+        return None
+    year = int(match["year"] or match["year_last"])
+    month = match["month"] or match["month_first"]
+    if match["day"]:
+        try:
+            return datetime.date(year, int(month), int(match["day"])).isoformat()
+        except ValueError:
+            return None
+    if month:
+        return f"{year:04d}-{int(month):02d}" if 1 <= int(month) <= 12 else None
+    return f"{year:04d}"
 
 
 def _accession(url):
@@ -146,17 +169,7 @@ def record_generator():
             for _dict in _record_dict["tables"]["Contacts"]
         ]
 
-        date_updated = None
-        if _record_dict["attributes"]["version"]:
-            try:
-                version_date = _record_dict["attributes"]["version"]
-                date_updated = datetime.datetime.strptime(version_date, "%Y-%m-%d").date().isoformat()
-            except Exception:
-                date_updated = None
-                logging.debug(
-                    "[INFO] BAD DATE FROM _record_dict['attributes']['version']: %s"
-                    % _record_dict["attributes"]["version"]
-                )
+        date_updated = _version_date(_record_dict["attributes"]["version"])
 
         # tables.GenomeHistory
         release_dates = [hit["release_date"] for hit in _record_dict["tables"]["GenomeHistory"]]
@@ -174,14 +187,9 @@ def record_generator():
             _record_dict["dateModified"] = date_updated
 
         # tables.Version
-        published_dates = [hit["version"] for hit in _record_dict["tables"]["Version"]]
-        if published_dates:
-            try:
-                _iso_list = [datetime.datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in published_dates]
-                date_published = sorted(_iso_list)[0]
-                _record_dict["datePublished"] = date_published
-            except Exception:
-                logging.debug("[INFO] BAD DATE FROM _record_dict['tables']['Version']: %s" % published_dates)
+        published_dates = [_version_date(hit["version"]) for hit in _record_dict["tables"]["Version"]]
+        if published_dates and all(published_dates):
+            _record_dict["datePublished"] = min(published_dates)
 
         # organism "ALL" marks reference resources that span all organisms
         species = [
