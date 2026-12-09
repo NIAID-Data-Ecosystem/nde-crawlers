@@ -268,6 +268,9 @@ class DryadItemProcessorPipeline:
                 output["conditionsOfAccess"] = "Embargoed"
             else:
                 output["conditionsOfAccess"] = "Restricted"
+            # public statuses: Published, Embargoed, Retracted
+            if coa.casefold() == "retracted":
+                output["creativeWorkStatus"] = "Retired"
 
         # if date_pub := item.pop('datePublished'):
         #     date_pub = datetime.datetime.strptime(date_pub.split(': ')[1], '%B %d, %Y').date().isoformat()
