@@ -157,12 +157,12 @@ def _spatial_coverage(root):
 
 
 def _is_publication(general, id_type, value):
-    """True for a work typed as a publication, or an untyped non-Zenodo DOI, PMID or arXiv id."""
+    """True for a work typed as a publication, or an untyped non-Zenodo DOI or arXiv id."""
     if general:
         return general in PUBLICATION_TYPES
     if id_type == "DOI":
         return not DOI_PREFIX.sub("", value).lower().startswith("10.5281/zenodo.")
-    return id_type in ("PMID", "arXiv")
+    return id_type == "arXiv"
 
 
 def _related_work(id_type, value, field, work_type):
@@ -174,9 +174,6 @@ def _related_work(id_type, value, field, work_type):
         doi = DOI_PREFIX.sub("", value)
         work["doi" if field in DOI_FIELDS else "identifier"] = doi
         work["url"] = "https://doi.org/" + doi
-    elif id_type == "PMID" and value.isdigit():
-        work["pmid"] = value
-        work["url"] = f"https://pubmed.ncbi.nlm.nih.gov/{value}/"
     elif id_type == "arXiv":
         arxiv_id = value.removeprefix("arXiv:")
         work["identifier"] = "arXiv:" + arxiv_id
@@ -382,7 +379,6 @@ def build_doc(content, record_id, types, missing_types):
 
     # citation, citedBy, isBasedOn, isBasisFor, hasPart
     related = {}
-    pmids = []
     for rel in root.findall(f".//{NS}relatedIdentifier"):
         value = (rel.text or "").strip()
         if rel.get("relationType") not in RELATIONS or not value:
@@ -396,16 +392,10 @@ def build_doc(content, record_id, types, missing_types):
             work_type = "ScholarlyArticle" if general in PUBLICATION_TYPES else "CreativeWork"
         else:
             work_type = "ScholarlyArticle" if field in ("citation", "citedBy") else "CreativeWork"
-        # the citations stage turns `pmids` into full citations
-        if field == "citation" and id_type == "PMID" and value.isdigit():
-            pmids.append(value)
-            continue
         work = _related_work(id_type, value, field, work_type)
         if work and work not in related.setdefault(field, []):
             related[field].append(work)
     output.update(related)
-    if pmids:
-        output["pmids"] = ",".join(dict.fromkeys(pmids))
 
     # versioning (may rewrite _id / url / identifier / doi)
     _apply_version(output, root, url)
