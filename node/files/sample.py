@@ -120,16 +120,6 @@ def parse_longitude(text):
     return None
 
 
-def parse_degrees(text, parse_hemisphere):
-    """A signed decimal coordinate, or one with a hemisphere letter ("22.759E") read by parse_hemisphere."""
-    try:
-        return float(text)
-    except ValueError:
-        if (degrees := parse_hemisphere(text)) is None:
-            raise
-        return degrees
-
-
 def parse_temperature(text):
     """
     Parse a temperature string like "-80℃", "10C", or "10F" into:
@@ -484,10 +474,10 @@ def parse_sample(sample):
                 if key == "latitude_start":
                     try:
                         point = {"@type": "GeoCoordinates"}
-                        latitude = parse_degrees(value, parse_latitude)
+                        latitude = float(value)
                         point["latitude"] = latitude
                         if longitude := attributes.get("longitude_start") or attributes.get("longtitude_start"):
-                            point["longitude"] = parse_degrees(longitude, parse_longitude)
+                            point["longitude"] = float(longitude)
                         transect.append(point)
                     except Exception as e:
                         logger.warning(f"Failed to parse latitude_start or longitude_start from value '{value}': {e}")
@@ -496,10 +486,10 @@ def parse_sample(sample):
                 if key == "latitude_end":
                     try:
                         point = {"@type": "GeoCoordinates"}
-                        latitude = parse_degrees(value, parse_latitude)
+                        latitude = float(value)
                         point["latitude"] = latitude
                         if longitude := attributes.get("longitude_end") or attributes.get("longtitude_end"):
-                            point["longitude"] = parse_degrees(longitude, parse_longitude)
+                            point["longitude"] = float(longitude)
                         transect.append(point)
                     except Exception as e:
                         logger.warning(f"Failed to parse latitude_end or longitude_end from value '{value}': {e}")
