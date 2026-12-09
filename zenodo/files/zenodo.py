@@ -226,6 +226,16 @@ def _related_work(id_type, value, field, work_type):
     return work
 
 
+def _funder_identifier(el):
+    """Return a ROR id as its URL, else the funderIdentifier as given; None if empty."""
+    value = (el.text or "").strip().rstrip("/")
+    if not value:
+        return None
+    if (el.get("funderIdentifierType") or "").upper() == "ROR" or "ror.org/" in value:
+        return "https://ror.org/" + value.rsplit("/", 1)[-1]
+    return value
+
+
 def _apply_version(output, root, url):
     """If the record IsVersionOf a Zenodo DOI, point the doc at the concept (original) version."""
     version_ids = []
@@ -446,8 +456,8 @@ def build_doc(content, record_id, types, missing_types):
         award_number = funder.find(f".//{NS}awardNumber")
         if funder_identifier is not None or funder_name is not None:
             funding = {"@type": "MonetaryGrant", "funder": {"@type": "Organization"}}
-            if funder_identifier is not None:
-                funding["funder"]["identifier"] = funder_identifier.text
+            if funder_identifier is not None and (identifier := _funder_identifier(funder_identifier)):
+                funding["funder"]["identifier"] = identifier
             if funder_name is not None:
                 funding["funder"]["name"] = funder_name.text
         if award_title is not None:
