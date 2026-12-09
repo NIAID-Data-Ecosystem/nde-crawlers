@@ -30,8 +30,13 @@ def _strip_tags(text):
 def _version_date(version):
     """Date `version` starts with, as YYYY-MM-DD, YYYY-MM or YYYY at the precision given; None if it has none."""
     if match := VERSION_DATE_PATTERN.match(version or ""):
-        parts = (match["year"] or match["year_last"], match["month"] or match["month_first"], match["day"])
-        return "-".join(f"{int(part):02d}" for part in parts if part)
+        year, month, day = match["year"] or match["year_last"], match["month"] or match["month_first"], match["day"]
+        # an impossible date would fail the hub's add_date for the whole upload
+        try:
+            datetime.date(int(year), int(month or 1), int(day or 1))
+        except ValueError:
+            return None
+        return "-".join(f"{int(part):02d}" for part in (year, month, day) if part)
     return None
 
 
