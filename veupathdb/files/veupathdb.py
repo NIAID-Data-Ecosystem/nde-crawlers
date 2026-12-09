@@ -15,8 +15,6 @@ TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
 ACCESSION_PATTERN = re.compile(
     r"^(PRJ[DEN][A-Z]\d+|GC[AF]_\d+(?:\.\d+)?|G(?:SE|PL|DS)\d+|[DES]R[APRSX]\d+|SAM[DEN][A-Z]?\d+|[AE]-[A-Z]{4}-\d+)$"
 )
-# URL paths of data files, as opposed to pages
-DATA_FILE_PATTERN = re.compile(r"\.(fasta|fa|fna|faa|gff3?|gtf|tsv|csv|txt|xlsx?|zip|gz|tgz|tar|bz2)$", re.IGNORECASE)
 # Version strings that start with a date: 2011-09-02, 2015_05_29, 2009-11, 06-2020 or 2004, optionally followed by a
 # _tag such as _fromEbi or _gus4
 VERSION_DATE_PATTERN = re.compile(
@@ -198,31 +196,21 @@ def record_generator():
         if species:
             _record_dict["species"] = species
 
-        # tables.HyperLinks: data files go to distribution, other links to isBasedOn; empty and malformed URLs and
-        # VEuPathDB dataset pages (retired, or already in AssociatedDatasets) are dropped
+        # tables.HyperLinks: links go to isBasedOn; empty and malformed URLs and VEuPathDB dataset pages (retired, or
+        # already in AssociatedDatasets) are dropped
         # tables.GenomeHistory: the current INSDC assembly
         is_based_on = []
-        distribution = []
         for hit in _record_dict["tables"]["HyperLinks"]:
             url = (hit["url"] or "").strip()
             parsed = urlparse(url)
             if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc or "/record/dataset/" in parsed.path:
                 continue
-            name = _strip_tags(hit["text"] or "")
-            if DATA_FILE_PATTERN.search(parsed.path):
-                download = {"@type": "DataDownload", "contentUrl": url}
-                if name:
-                    download["name"] = name
-                distribution.append(download)
-            else:
-                work = {"@type": "CreativeWork", "url": url}
-                if name:
-                    work["name"] = name
-                if accession := _accession(url):
-                    work["identifier"] = accession
-                is_based_on.append(work)
-        if distribution:
-            _record_dict["distribution"] = distribution
+            work = {"@type": "CreativeWork", "url": url}
+            if name := _strip_tags(hit["text"] or ""):
+                work["name"] = name
+            if accession := _accession(url):
+                work["identifier"] = accession
+            is_based_on.append(work)
         assemblies = [
             hit
             for hit in _record_dict["tables"]["GenomeHistory"]
