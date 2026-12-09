@@ -1293,6 +1293,7 @@ class NDESourceUploader(BaseSourceUploader):
                         }
                     },
                     "sampleAvailability": {"type": "boolean"},
+                    "sampleProcess": {"type": "text", "copy_to": ["all"]},
                     "sampleQuantity": {
                         "properties": {
                             "@type": {"type": "keyword"},

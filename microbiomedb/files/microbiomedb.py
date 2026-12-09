@@ -41,7 +41,6 @@ def _obi_term(name, number):
 
 AMPLICON_16S = _obi_term("16s ribosomal gene sequencing assay", "0002763")
 METAGENOME = _obi_term("whole metagenome sequencing assay", "0002623")
-METATRANSCRIPTOME = _obi_term("metatranscriptome profiling assay", "0002760")
 
 DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+")
 
@@ -50,16 +49,16 @@ def map_sequencing(card_points):
     """The sequencing a study's key facts state, as in "1091 stool samples; V4 region of 16S rRNA gene."
 
     Every study states it with the same phrases: "16S rRNA gene" for amplicon
-    sequencing, "'shotgun' metagenomic sequencing" otherwise, and "... of RNA"
-    for metatranscriptomics.
+    sequencing and "'shotgun' metagenomic sequencing" otherwise. MORDOR's
+    "'shotgun' metagenomic sequencing of RNA" is a metagenome sequencing assay
+    too, as curated on #403.
     """
     techniques = {}
     for point in card_points:
         if re.search(r"\b16S rRNA\b", point, re.IGNORECASE):
             techniques.setdefault(AMPLICON_16S["name"], AMPLICON_16S)
         if re.search(r"\bshotgun\W*metagenomic", point, re.IGNORECASE):
-            term = METATRANSCRIPTOME if re.search(r"\bof RNA\b", point) else METAGENOME
-            techniques.setdefault(term["name"], term)
+            techniques.setdefault(METAGENOME["name"], METAGENOME)
     return [dict(term) for term in techniques.values()]
 
 

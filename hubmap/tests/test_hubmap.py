@@ -114,6 +114,8 @@ class HubmapSampleFlatteningTest(unittest.TestCase):
             hubmap,
             get_ids=lambda: DATASETS,
             get_sample_ids=lambda: list(SAMPLES),
+            get_collections=lambda: {},
+            get_publications=lambda: {},
             _fetch_browse_json=lambda _entity_type, uuid, timeout=20: SAMPLES[uuid],
         ):
             docs = list(hubmap.parse())
@@ -273,6 +275,8 @@ class HubmapAuditMappingTest(unittest.TestCase):
             hubmap,
             get_ids=lambda: [raw, cls.PROCESSED],
             get_sample_ids=lambda: ["s9"],
+            get_collections=lambda: {},
+            get_publications=lambda: {},
             _fetch_browse_json=lambda _entity_type, uuid, timeout=20: {"s9": cls.SECTION, "b9": cls.BLOCK}[uuid],
         ):
             docs = list(hubmap.parse())
@@ -339,15 +343,102 @@ class HubmapAuditMappingTest(unittest.TestCase):
         self.assertEqual(self.sample["dateCollected"], "2019-07-01")
         self.assertEqual(self.sample["conditionsOfAccess"], "Open")
         self.assertEqual(self.sample["species"]["name"], "Homo sapiens")
+        # A mechanism of injury is MONDO's injury, with the mechanism as its originalName.
         self.assertEqual(
-            [(c["name"], c.get("identifier"), c.get("url")) for c in self.sample["healthCondition"]],
             [
-                ("Hyperlipidimia", "55822004", "http://snomed.info/id/55822004"),
-                ("Cardiovascular", "405617006", "http://snomed.info/id/405617006"),
+                (c["name"], c.get("identifier"), c.get("url"), c.get("originalName"))
+                for c in self.sample["healthCondition"]
+            ],
+            [
+                ("Hyperlipidimia", "55822004", "http://snomed.info/id/55822004", None),
+                ("injury", "MONDO:0021178", "http://purl.obolibrary.org/obo/MONDO_0021178", "Cardiovascular"),
             ],
         )
         # The Dataset it was assayed for is named by its title.
         self.assertEqual(self.sample["isBasisFor"][0]["name"], self.RAW["title"])
+
+
+class HubmapAntibodyPanelTest(unittest.TestCase):
+    # Rows as labs fill in their antibodies files.
+    PANEL = [
+        # The lab's antibody name, without "anti-" or "antibody".
+        {"antibody_name": "Anti-CD4 antibody", "channel_id": "", "uniprot_accession_number": "P01730"},
+        {"antibody_name": "CD8aantibody", "uniprot_accession_number": "P01732"},
+        # A channel that names the target.
+        {
+            "antibody_name": None,
+            "channel_id": "Keratin-14",
+            "hgnc_symbol": "HGNC:6416",
+            "uniprot_accession_number": "P02533",
+        },
+        # Dyes and channel numbers give way to the gene symbol, or else the accession.
+        {"channel_id": "9_Cy3", "hgnc_symbol": "ACTA2", "uniprot_accession_number": "P62736"},
+        {"channel_id": "Cy3 (mouse)", "hgnc_symbol": "TUBB3", "uniprot_accession_number": "Q9ERD7"},
+        {"channel_id": "Channel:0:1", "hgnc_symbol": "HGNC:8759", "uniprot_accession_number": "P20941"},
+        {"channel_id": "C12", "hgnc_symbol": "HGNC:1675, HGNC:1673", "uniprot_accession_number": "P09693, P04234"},
+        # No accession, or a misspelled one: named, but not linked to UniProt.
+        {"channel_id": "AF488", "hgnc_symbol": "PECAM1", "uniprot_accession_number": "N/A"},
+        {"channel_id": "", "hgnc_symbol": "CD71", "uniprot_accession_number": "PO2786"},
+        # Placeholder rows and stains are skipped.
+        {"channel_id": "NA", "hgnc_symbol": "NA", "uniprot_accession_number": "NA"},
+        {"channel_id": "Channel:0:8", "hgnc_symbol": "N/A", "uniprot_accession_number": "#NA"},
+        {"channel_id": "", "hgnc_symbol": "Biotin", "uniprot_accession_number": ""},
+        {"channel_id": "", "hgnc_symbol": "WGA", "uniprot_accession_number": "P10968"},
+    ]
+
+    def test_targets_are_named_and_well_formed_accessions_linked(self):
+        response = mock.Mock(**{"json.return_value": {"antibodies": self.PANEL}})
+        with mock.patch.object(hubmap.requests, "get", return_value=response):
+            variables = hubmap._antibody_variables("d1")
+        self.assertEqual(
+            [(v["name"], v.get("identifier")) for v in variables],
+            [
+                ("CD4 protein abundance", "P01730"),
+                ("CD8a protein abundance", "P01732"),
+                ("Keratin-14 protein abundance", "P02533"),
+                ("ACTA2 protein abundance", "P62736"),
+                ("TUBB3 protein abundance", "Q9ERD7"),
+                ("P20941 protein abundance", "P20941"),
+                ("P09693 protein abundance", "P09693"),
+                ("PECAM1 protein abundance", None),
+                ("CD71 protein abundance", None),
+            ],
+        )
+        self.assertEqual(
+            variables[0],
+            {
+                "@type": "DefinedTerm",
+                "name": "CD4 protein abundance",
+                "identifier": "P01730",
+                "inDefinedTermSet": "UniProt",
+                "url": "https://www.uniprot.org/uniprotkb/P01730",
+            },
+        )
+        self.assertEqual(variables[-1], {"@type": "DefinedTerm", "name": "CD71 protein abundance"})
+
+    def test_only_protein_datasets_fetch_their_panel(self):
+        # Autofluorescence datasets have an antibodies file too, of placeholder rows.
+        datasets = [
+            {
+                "uuid": uuid,
+                "hubmap_id": hubmap_id,
+                "analyte_class": analyte_class,
+                "metadata": {"antibodies_path": "extras/antibodies.tsv"},
+            }
+            for uuid, hubmap_id, analyte_class in [
+                ("af1", "HBM300.AFAF.300", "Endogenous fluorophore"),
+                ("m1", "HBM400.MIBI.400", "Protein"),
+                ("l1", "HBM500.LGHT.500", "Nucleic acid + protein"),
+            ]
+        ]
+        cd4 = {"@type": "DefinedTerm", "name": "CD4 protein abundance"}
+        with mock.patch.object(hubmap, "_antibody_variables", return_value=[cd4]) as fetch:
+            docs = {doc["identifier"]: doc for doc in hubmap.parse_datasets(datasets)}
+        self.assertEqual([call.args for call in fetch.call_args_list], [("m1",), ("l1",)])
+        self.assertEqual([v["name"] for v in docs["HBM300.AFAF.300"]["variableMeasured"]], ["Endogenous fluorophore"])
+        self.assertEqual(
+            [v["name"] for v in docs["HBM400.MIBI.400"]["variableMeasured"]], ["Protein", "CD4 protein abundance"]
+        )
 
 
 class HubmapSearchPagingTest(unittest.TestCase):
