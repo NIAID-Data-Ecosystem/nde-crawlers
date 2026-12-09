@@ -20,7 +20,6 @@ import re
 import tarfile
 import xml.etree.ElementTree as ET
 
-import dateutil.parser
 import requests
 
 logging.basicConfig(level=logging.INFO)
@@ -62,9 +61,8 @@ PUBLICATION_TYPES = {
 # Fields whose index mapping has `doi`; the others take a DOI as `identifier`.
 DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
 DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
+# Zenodo's dates are EDTF level 0: YYYY, YYYY-MM, YYYY-MM-DD or a range "a/b"
 ISO_DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\S*)?)?)?")
-# dateutil defaults that differ in year, month and day
-DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
 
 
 # schema.org types for (resourceTypeGeneral, resourceType) pairs. Built at runtime from Zenodo's resource type vocabulary.
@@ -93,36 +91,13 @@ def _find_date(root, *date_types):
     return root.find(f".//{NS}date")
 
 
-def _parse_date(text):
-    """Return the date as YYYY-MM-DD, YYYY-MM or YYYY, at the precision given, else None.
-
-    A range ("a/b") gives its start.
-    """
-    for value in (text, text.split("/")[0].replace(" ", "").replace("_", "-")):
-        if iso_date := _iso_date(value):
-            return iso_date
-        # A part missing from `value` comes out different under the two defaults.
-        try:
-            first = dateutil.parser.parse(value, ignoretz=True, default=DATE_DEFAULTS[0]).date()
-            second = dateutil.parser.parse(value, ignoretz=True, default=DATE_DEFAULTS[1]).date()
-        except (dateutil.parser.ParserError, ValueError, OverflowError):
-            continue
-        if first.year != second.year:
-            continue
-        if first.month != second.month:
-            return f"{first.year:04d}"
-        if first.day != second.day:
-            return f"{first.year:04d}-{first.month:02d}"
-        return first.isoformat()
-    return None
-
-
 def _date_modified(root):
     """Return the date from DataCite <dates>, preferring Updated."""
     el = _find_date(root, "Updated", "Issued")
     if el is None or not el.text:
         return None
-    return _parse_date(el.text)
+    # a range gives its start
+    return _iso_date(el.text.split("/")[0])
 
 
 def _date_published(root):
@@ -130,7 +105,7 @@ def _date_published(root):
     el = _find_date(root, "Issued")
     if el is None or not el.text:
         return None
-    if date_published := _parse_date(el.text):
+    if date_published := _iso_date(el.text.split("/")[0]):
         return date_published
     logger.info("Could not parse date: %s", el.text)
     return None
@@ -141,13 +116,7 @@ def _iso_date(value):
     match = ISO_DATE.fullmatch(value.strip())
     if not match:
         return None
-    year, month, day = match.groups()
-    try:
-        # validation only
-        datetime.date(int(year), int(month or 1), int(day or 1))
-    except ValueError:
-        return None
-    return "-".join(part for part in (year, month, day) if part)
+    return "-".join(part for part in match.groups() if part)
 
 
 def _temporal_coverage(root):
