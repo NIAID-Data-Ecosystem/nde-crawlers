@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -10,6 +11,9 @@ from requests.adapters import HTTPAdapter
 from requests.packages.urllib3.util.retry import Retry
 from sickle import Sickle
 from sickle.oaiexceptions import OAIError
+
+# A Crossref Funder ID as a DOI URL; the funding stage writes the bare number.
+CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
 # used to test single record
 # record = sickle.GetRecord(
@@ -285,7 +289,7 @@ def parse():
                     if name := funder.get("name"):
                         funder_info["name"] = name
                     if identity := funder.get("identity"):
-                        funder_info["identifier"] = identity
+                        funder_info["identifier"] = CROSSREF_FUNDER_URL.sub("", identity)
 
                     if funder_info:
                         funding_entry["funder"] = funder_info

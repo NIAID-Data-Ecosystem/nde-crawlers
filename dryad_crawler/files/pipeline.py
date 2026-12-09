@@ -28,6 +28,8 @@ RELATED_WORKS = {
 }
 
 DOI_URL = re.compile(r"^https?://(dx\.)?doi\.org/", re.IGNORECASE)
+# A Crossref Funder ID as a DOI URL; the funding stage writes the bare number.
+CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
 # API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.
 METRICS = {
@@ -216,7 +218,7 @@ class DryadItemProcessorPipeline:
                     fd["funder"] = {"@type": "Organization", "name": name}
                     # the funder's ROR id or Crossref Funder ID, per identifierType
                     if funder_id := funder.get("identifier"):
-                        fd["funder"]["identifier"] = funder_id
+                        fd["funder"]["identifier"] = CROSSREF_FUNDER_URL.sub("", funder_id)
                 if award_uri := funder.get("awardURI"):
                     fd["url"] = award_uri
                 if identifier := funder.get("awardNumber"):

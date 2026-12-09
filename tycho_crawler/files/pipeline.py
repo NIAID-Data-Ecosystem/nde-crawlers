@@ -325,7 +325,8 @@ class TychoItemProcessorPipeline:
                     for funder in funders:
                         f = {"@type": "Organization"}
                         if funder.get("identifier") and funder["identifier"].get("identifier"):
-                            f["identifier"] = funder["identifier"]["identifier"]
+                            # a Crossref Funder ID as the bare number the funding stage writes
+                            f["identifier"] = funder["identifier"]["identifier"].removeprefix("10.13039/")
                         if funder.get("name"):
                             f["name"] = funder["name"]
                         if funder.get("abbreviation"):
