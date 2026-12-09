@@ -236,9 +236,6 @@ def parse():
             if related_links := metadata.get("related_links"):
                 for link in related_links:
                     link_url = link.get("href") or link.get("url")
-                    # Links to the dataset's own draft redirect to the Mendeley sign-in page.
-                    if link_url and f"/datasets/{mendeley_id}/draft" in link_url:
-                        continue
                     # A related link is not necessarily an article, and Mendeley's
                     # own link type ("html", "pdf", ...) is not a schema @type, so
                     # keep it in additionalType.
