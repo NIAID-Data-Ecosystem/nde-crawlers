@@ -139,17 +139,12 @@ class FlowRepositoryItemProcessorPipeline:
             else:
                 logger.warning("Date Uploaded has not been parsed. URL: %s", output["url"])
 
-        date_mod = item.pop("Last updated:", None)
+        # dateModified comes from the listing's timestamp
+        item.pop("Last updated:", None)
         if updated_at:
             output["dateModified"] = (
                 datetime.datetime.fromtimestamp(int(updated_at), datetime.timezone.utc).date().isoformat()
             )
-        elif date_mod:
-            # Recent updates show as "Mon DD" or a time ("11:45AM"), which carry no year
-            if re.fullmatch(r"[A-Za-z]{3} \d{4}", date_mod):
-                output["dateModified"] = datetime.datetime.strptime(date_mod, "%b %Y").strftime("%Y-%m")
-            else:
-                logger.warning("Last updated has not been parsed. URL: %s", output["url"])
 
         if download_url:
             output["distribution"] = {
