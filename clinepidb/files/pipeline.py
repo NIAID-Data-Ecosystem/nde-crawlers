@@ -58,8 +58,6 @@ WDK_TABLES = [
 _WHO_SEPARATOR = re.compile(r",\s*(?=[A-Z])")
 # Age ranges such as "0 - 18 months", "0-28 days", "0 - 2,680 days", "0.5 - 72 years".
 _AGE_RANGE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*-\s*(\d[\d,]*(?:\.\d+)?)\s*([A-Za-z]+)\s*$")
-_NCT_ID = re.compile(r"NCT\d{8}")
-_ANCHOR = re.compile(r"""<a\s[^>]*href=['"]([^'"]+)['"][^>]*>(.*?)</a>""", re.IGNORECASE | re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
 
 
@@ -329,8 +327,7 @@ def record_generator():
             keywords = [keyword.strip() for keyword in keywords if keyword.strip()]
             if keywords:
                 record["keywords"] = keywords
-            countries = [re.sub(r"^and\s+", "", country) for country in _split_csv(record["attributes"].pop("Country"))]
-            if countries:
+            if countries := _split_csv(record["attributes"].pop("Country")):
                 record["spatialCoverage"] = [{"@type": "AdministrativeArea", "name": country} for country in countries]
 
             ##version_date =  record['attributes'].pop('eupath_release').split(",")[0]
@@ -518,7 +515,6 @@ def record_generator():
         with _logged(record["identifier"], "HyperLinks"):
             # tables.HyperLinks
             hl_list = []
-            nct_ids = []
             for dict_ in record["tables"]["HyperLinks"]:
                 # TODO DO WE NEED TO CAPTURE THE URL?
                 # url_ = dict_.pop("url")
@@ -531,13 +527,9 @@ def record_generator():
                 if dict_.get("text"):
                     hl["name"] = dict_["text"]
                 hl_list.append(hl)
-                nct_ids += _NCT_ID.findall(hl_url)
 
             if hl_list:
                 record["isBasedOn"] = hl_list
-            nct_ids = list(dict.fromkeys(nct_ids))
-            if nct_ids:
-                record["nctid"] = nct_ids[0] if len(nct_ids) == 1 else nct_ids
 
         with _logged(record["identifier"], "isRelatedTo"):
             # tables.AssociatedDatasets: other ClinEpiDB studies sharing a publication; keep current, distinct ones
@@ -548,12 +540,6 @@ def record_generator():
                     related[related_id] = {"@type": "Dataset", "identifier": related_id, "url": STUDY_URL + related_id}
                     if hit.get("display_name"):
                         related[related_id]["name"] = _strip_tags(hit["display_name"])
-            # attributes.AdditionalData: HTML links to related data on other sites
-            for href, text in _ANCHOR.findall(record["attributes"].get("AdditionalData") or ""):
-                if href not in related:
-                    related[href] = {"@type": "CreativeWork", "url": href}
-                    if _strip_tags(text):
-                        related[href]["name"] = _strip_tags(text)
             if related:
                 record["isRelatedTo"] = list(related.values())
 
@@ -567,9 +553,7 @@ def record_generator():
             study_response = requests.get(study_url, headers=headers, cookies=cookies)
             study_data = study_response.json()
             variableMeasured = get_variableMeasured(study_data["study"]["rootEntity"])
-            # the same variable can be listed under more than one entity
-            variableMeasured = {(term.get("identifier"), term["name"]): term for term in variableMeasured}
-            record["variableMeasured"] = list(variableMeasured.values())
+            record["variableMeasured"] = variableMeasured
 
         # Remove excess data
         record.pop("attributes")

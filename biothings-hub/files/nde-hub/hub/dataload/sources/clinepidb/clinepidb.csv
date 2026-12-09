@@ -13,8 +13,7 @@ release_date,"distribution.dateModified, datePublished"
 dataset_name,distribution.name
 contact_name,author.name
 Contacts,affiliation
-HyperLinks,"isBasedOn.url, isBasedOn.name, nctid"
+HyperLinks,"isBasedOn.url, isBasedOn.name"
 AssociatedDatasets,isRelatedTo
-AdditionalData,isRelatedTo
 short_attribution,creditText
 policy_url,usageInfo.url
