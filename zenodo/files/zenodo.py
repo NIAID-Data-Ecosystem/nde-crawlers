@@ -115,7 +115,13 @@ def _iso_date(value):
     match = ISO_DATE.fullmatch(value.strip())
     if not match:
         return None
-    return "-".join(part for part in match.groups() if part)
+    year, month, day = match.groups()
+    try:
+        # add_date's fromisoformat fails the whole upload on an impossible date
+        datetime.date(int(year), int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+    return "-".join(part for part in (year, month, day) if part)
 
 
 def _temporal_coverage(root):
