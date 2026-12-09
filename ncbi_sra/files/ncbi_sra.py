@@ -61,6 +61,13 @@ DATASET_ATTR_MAP = {
 
 # Sample attribute tags naming the organism a sample was taken from
 HOST_TAGS = ("host", "host_scientific_name")
+# A library's source (GENOMIC, TRANSCRIPTOMIC, ...) and selection (RANDOM, PCR, cDNA, ...), enumerated
+# values that the hub's measurementTechnique lookup maps to ontology terms alongside its strategy.
+LIBRARY_TECHNIQUE_FIELDS = ("library_source", "library_selection")
+LIBRARY_PLACEHOLDERS = {"other", "unspecified"}
+# isolation_source is free text ("Stock", "Patient isolate"), so it is a keyword; a study
+# keeps at most this many. BioSample records carry each sample's own.
+MAX_ISOLATION_SOURCES = 50
 
 # The SRA_Accessions.tab columns cached for each study, in the order query_sra reads them
 STUDY_COLUMNS = [
@@ -241,6 +248,8 @@ class NCBI_SRA(NDEDatabase):
             lib = pkg.find("./EXPERIMENT/DESIGN/LIBRARY_DESCRIPTOR")
             if lib is not None:
                 d["library_strategy"] = self._xml_text(lib, "LIBRARY_STRATEGY")
+                d["library_source"] = self._xml_text(lib, "LIBRARY_SOURCE")
+                d["library_selection"] = self._xml_text(lib, "LIBRARY_SELECTION")
 
             platform_el = pkg.find("./EXPERIMENT/PLATFORM")
             if platform_el is not None and len(platform_el) > 0:
@@ -554,6 +563,7 @@ class NCBI_SRA(NDEDatabase):
                 "instrument": set(),
             }
             health_condition_set = set()
+            isolation_sources = {}
             countries = {}
             dates_collected = []
             pmids = set()
@@ -609,12 +619,22 @@ class NCBI_SRA(NDEDatabase):
                 if match := re.match(r"phs\d+", clean_attribute(run_metadata.get("gap_accession")) or ""):
                     dbgap_studies.setdefault(match.group(0), None)
 
-                # measurement techniques
-                if measurement_technique := run_metadata.get("library_strategy"):
-                    if measurement_technique not in seen_measurements_techniques:
+                # measurement techniques: the library's strategy, then its source and selection
+                techniques = [run_metadata.get("library_strategy")] + [
+                    value
+                    for field in LIBRARY_TECHNIQUE_FIELDS
+                    if (value := clean_attribute(run_metadata.get(field)))
+                    and value.casefold() not in LIBRARY_PLACEHOLDERS
+                ]
+                for measurement_technique in techniques:
+                    if measurement_technique and measurement_technique not in seen_measurements_techniques:
                         measurement_technique_dict = {"@type": "DefinedTerm", "name": measurement_technique}
                         seen_measurements_techniques.add(measurement_technique)
                         measurement_technique_list.append(measurement_technique_dict)
+
+                for tag, value in run_metadata.items():
+                    if tag.casefold().replace(" ", "_") == "isolation_source" and (value := clean_attribute(value)):
+                        isolation_sources.setdefault(value.casefold(), value)
 
                 # runs
                 run_dict = {"@type": "CreativeWork"}
@@ -796,6 +816,8 @@ class NCBI_SRA(NDEDatabase):
                 ]
             if len(measurement_technique_list):
                 output["measurementTechnique"] = measurement_technique_list
+            if isolation_sources:
+                output["keywords"] = list(isolation_sources.values())[:MAX_ISOLATION_SOURCES]
             if health_condition_set:
                 output["healthCondition"] = [{"@type": "DefinedTerm", "name": v} for v in sorted(health_condition_set)]
 
