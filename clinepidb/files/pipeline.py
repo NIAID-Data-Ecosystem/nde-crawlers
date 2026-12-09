@@ -40,7 +40,6 @@ WDK_ATTRIBUTES = [
     "institution",
     "description",
     "eupath_release",
-    "email",
     "summary",
     "Age",
     "short_attribution",
@@ -52,7 +51,6 @@ WDK_TABLES = [
     "DownloadVersion",
     "Contacts",
     "AccessRequestStats",
-    "AccessRequest",
     "HyperLinks",
     "AssociatedDatasets",
 ]
