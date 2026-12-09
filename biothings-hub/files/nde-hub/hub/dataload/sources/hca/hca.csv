@@ -7,7 +7,6 @@ institution,author.affiliation
 laboratory,author.affiliation
 contactName,author.name
 projectRole,author.role
-email,author.email
 publicationTitle,citation.name
 publicationUrl,citation.url
 doi,citation.doi
