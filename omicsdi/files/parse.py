@@ -12,25 +12,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nde-logger")
 
-# Two parse defaults that differ in year, month and day: a part dateutil took from the default
-# comes out different between the two parses.
-DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
-
-
-def partial_date(value):
-    """`value` as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the source gave; None without a year."""
-    try:
-        first, second = (date_parse(value, ignoretz=True, default=d) for d in DATE_DEFAULTS)
-    except (ValueError, OverflowError, TypeError):
-        return None
-    if first.year != second.year:
-        return None
-    if first.month != second.month:
-        return f"{first.year:04d}"
-    if first.day != second.day:
-        return f"{first.year:04d}-{first.month:02d}"
-    return first.date().isoformat()
-
 
 # Strip trailing "(ncbitaxon:NNNN)" so we can use NNNN as the identifier and
 # look up the canonical name. The match is case-insensitive — OmicsDI emits
@@ -184,15 +165,6 @@ def parse(record, dataset_name, _id, url):
     if dataset_name == "ega":
         output["conditionsOfAccess"] = "Restricted"
 
-    view_count = (record.get("scores") or {}).get("viewCount")
-    if isinstance(view_count, int) and view_count > 0:
-        output["interactionStatistic"] = {
-            "@type": "InteractionCounter",
-            "name": "OmicsDI views",
-            "userInteractionCount": view_count,
-            "interactionType": {"@type": "Action", "name": "View", "url": "https://schema.org/ViewAction"},
-        }
-
     if dates := record.get("dates"):
         date_fields = {
             "publication": "datePublished",
@@ -208,10 +180,11 @@ def parse(record, dataset_name, _id, url):
 
         for key, output_field in date_fields.items():
             if date_value := dates.get(key):
-                if parsed_date := partial_date(date_value):
+                try:
+                    parsed_date = date_parse(date_value, ignoretz=True).date().isoformat()
                     output[output_field] = parsed_date
-                else:
-                    logger.error(f"Error parsing date for {key}: {date_value}")
+                except Exception as e:
+                    logger.error(f"Error parsing date for {key}: {e}")
 
     if additional := record.get("additional"):
 
@@ -511,11 +484,8 @@ def parse(record, dataset_name, _id, url):
             if pmid := _pmid(value):
                 citations.append({"@type": "ScholarlyArticle", "pmid": pmid})
 
-        if start_year := additional.get("study_start_year"):
-            if start_date := partial_date(start_year[0]):
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": start_date}
-            else:
-                logger.error(f"Error parsing date for study_start_year: {start_year[0]}")
+        if (start_year := (additional.get("study_start_year") or [""])[0].strip()).isdigit():
+            output["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": start_year}
 
     if cross_references := record.get("cross_references"):
         xref_pmids = []
