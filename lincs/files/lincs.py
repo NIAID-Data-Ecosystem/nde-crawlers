@@ -166,6 +166,12 @@ class LINCS:
                 unique_assays = list(dict.fromkeys(assay_data))
                 document["measurementTechnique"] = [{"@type": "DefinedTerm", "name": assay} for assay in unique_assays]
 
+            # Assay format: "Biochemical" or "Cell based".
+            if assay_format := document.pop("assayformat", None):
+                techniques = document.setdefault("measurementTechnique", [])
+                if assay_format not in [technique["name"] for technique in techniques]:
+                    techniques.append({"@type": "DefinedTerm", "name": assay_format})
+
             if "size" in document:
                 # One byte count per data-level package.
                 sizes = document.pop("size")
