@@ -41,7 +41,7 @@ from scores import (
 from .common import as_list
 from .schema_types import is_type_or_descendant
 
-AUGMENTED_FLAGS = ("fromPMID", "fromGPT", "fromEXTRACT", "fromNCT")
+AUGMENTED_FLAGS = ("fromPMID", "fromGPT", "fromEXTRACT", "fromNCT", "fromMDC")
 
 CONDITIONS_OF_ACCESS = ["Closed", "Open", "Restricted", "Embargoed", "Varied", "Unknown"]
 CREATIVE_WORK_STATUS = ["Bespoke", "Available", "Backordered", "Retired"]
@@ -176,11 +176,16 @@ def _is_placeholder_term(name):
     return name.lower().strip() in PLACEHOLDER_TERMS
 
 
+# A year or year-month date, which `fromisoformat` rejects.
+_PARTIAL_DATE = re.compile(r"\d{4}(?:-\d{2})?")
+
+
 def add_date(doc: Dict) -> Dict:
     """Set `date` to the latest of date / dateCreated / dateModified / datePublished.
 
     `distribution.dateModified` is also considered, and is cloned up to
-    `dateModified` when the document has none of its own.
+    `dateModified` when the document has none of its own. A latest date given
+    as a year or year-month is kept at that precision.
 
     Dates in the future are skipped, so an upstream typo (a Zenodo dataset
     "published" in 6392) cannot lead every newest-first sort. The source fields
@@ -210,7 +215,11 @@ def add_date(doc: Dict) -> Dict:
     dates.extend(distribution_dates)
     if dates:
         dates.sort()
-        doc["date"] = datetime.datetime.fromisoformat(dates[-1]).date().isoformat()
+        latest = dates[-1]
+        if _PARTIAL_DATE.fullmatch(latest):
+            doc["date"] = latest
+        else:
+            doc["date"] = datetime.datetime.fromisoformat(latest).date().isoformat()
     else:
         # A `date` set by the parser may itself be in the future.
         doc.pop("date", None)
@@ -353,6 +362,11 @@ def check_schema(doc: Dict) -> Dict:
 
     assert_types("funding", ("MonetaryGrant",))
     assert_types("sourceOrganization", ("Organization", "ResearchProject"))
+    assert_types("interactionStatistic", ("InteractionCounter",))
+    # The index maps interactionType as an Action object, so a string fails here, not at indexing.
+    for counter in as_list(doc.get("interactionStatistic")):
+        if isinstance(counter, dict) and counter.get("interactionType") is not None:
+            assert_types("interactionStatistic.interactionType", ("Action",), counter.get("interactionType"))
 
     # Validate the objects nested inside the objects created by the utility stages.
     authors = as_list(doc.get("author")) + as_list(doc.get("creator"))

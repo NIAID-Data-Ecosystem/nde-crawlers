@@ -2,36 +2,32 @@
 
 Runs whenever a batch of records carries `pmids`, `pmcs` or a `citation.doi`:
 
-  * `pmcs` and `citation.doi` are converted to PMIDs,
+  * `pmcs` and `citation.doi` are converted to PMIDs with the `article_ids`
+    source's collections,
   * PMIDs are batch-queried against NCBI E-utilities for citation + funding
-    metadata (cached in SQLite, so repeat runs skip NCBI entirely),
+    metadata (cached, so repeat runs skip NCBI entirely),
   * species and diseases PubTator annotated on those PMIDs are added to the
     record when the term also appears in its title / abstract / description.
+    The annotations are read from the `pubtator` source's collections.
 
 Helpful links used to write this module:
 https://biopython.org/docs/1.76/api/Bio.Entrez.html
 https://www.nlm.nih.gov/bsd/mms/medlineelements.html
-https://www.ncbi.nlm.nih.gov/pmc/tools/id-converter-api/
 """
 
-import csv
-import gzip
 import json
-import os
 import re
-import sqlite3
 import time
 import urllib.error
 from datetime import datetime
-from email.utils import parsedate_to_datetime
 from itertools import batched
 from typing import Dict, Iterable, Optional
 
-import orjson
-import requests
 from Bio import Entrez, Medline
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
+from . import article_ids, lookups
+from .cache import Cache
 from .common import as_list, dict_entries, retry
 from .funding import standardize_funder
 from .term_matching import (
@@ -41,22 +37,20 @@ from .term_matching import (
     species_term_matches_mention as _species_term_matches_mention,
     term_matches_mention as _term_matches_mention,
 )
-from .terms import DB_PATH as PUBTATOR_DB_PATH, get_species_details, query_condition
+from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, query_condition
 
-PMID_DB_PATH = "/data/nde-hub/standardizers/pmid_lookup/pmid_lookup.db"
-PUBTATOR_DIR = "/data/nde-hub/standardizers/pmid_lookup/"
+# PMID -> its E-utilities citation and funding
+PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
+# MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
+MESH_NAMES = Cache("mesh_names", normalize=False)
+_TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
 
-# PubTator3 annotation dumps, keyed by the table they populate. Updated monthly.
-# Five tab-separated columns: PMID, Type, Concept ID, Mentions, Resource --
-# https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTator3/README.txt
-PUBTATOR_DUMPS = {
-    "species": "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTator3/species2pubtator3.gz",
-    "disease": "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTator3/disease2pubtator3.gz",
-}
+# PubTator3 annotations by entity type, as uploaded by the `pubtator` source:
+# {"_id": <int pmid>, "annotations": [{"id": <concept id>, "mentions": [...]}]}.
+PUBTATOR_COLLECTIONS = {"species": "pubtator_species", "disease": "pubtator_disease"}
 
-# We keep three of them. They become `{species,disease}_data` rows of
-# (pmid, entity_id, names), which `get_data_for_pmids` reads back as
-# {concept id: [mentions]}. In the document that finally gets yielded:
+# `get_data_for_pmids` reads a record's annotations as {concept id: [mentions]}.
+# In the document that finally gets yielded:
 # The uniprot lineage of a species is used to classify it as either `species` or `infectiousAgent`.
 #   Concept ID -> the term's `identifier` and `url`. A taxon id for
 #                 species (resolved against UniProt); a MeSH id for disease, used to
@@ -70,24 +64,18 @@ PUBTATOR_DUMPS = {
 #
 # So a "goats" mention on taxon 9925 yields species: [{name: "Capra hircus",
 # identifier: "9925", fromPMID: True, ...}] -- the mention itself is gone.
-_PMID_COLUMN, _CONCEPT_ID_COLUMN, _MENTIONS_COLUMN = 0, 2, 3
 
-# Rows per executemany when loading a dump; also how often the load commits.
-_DUMP_INSERT_BATCH = 50_000
-
-# PMIDs per `IN (...)` lookup; SQLite caps bound variables per statement (999 before 3.32).
-_SQL_IN_CHUNK = 900
+# Seconds to wait for a PubTator collection that is missing, e.g. during an upload's rename.
+_PUBTATOR_WAIT = 10
 
 # NCBI rejects an entire request if any id in it is malformed.
 _VALID_PMID_RE = re.compile(r"^[1-9]\d{0,8}$")
 
-# The PMC id converter accepts a couple hundred ids per request.
-_PMC_CHUNK_SIZE = 200
-
-_MESH_REQUEST_ATTEMPTS = 7
-_MESH_REQUEST_RETRY_SECONDS = 5
-_MESH_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_MESH_TIMEOUT = (5, 30)
+# MeSH ids per ESearch + ESummary pair.
+_MESH_CHUNK_SIZE = 200
+_MESH_ID_RE = re.compile(r"^[CD]\d{6,9}$")
+# A MeSH id NCBI reported missing is asked again after 90 days.
+_MESH_MISS_SECONDS = 90 * 86400
 
 # PubTator sometimes annotates these as diseases for COVID-19; they are not.
 _INCORRECT_COVID_TERMS = frozenset(
@@ -173,191 +161,39 @@ _NON_CONDITION_TERM_NAMES = frozenset(
 )
 _NON_CONDITION_TERM_PREFIXES = ("how often experienced ", "obsolete ")
 
-_pmid_conn = None
-_pubtator_conn = None
-_pubtator_cache = {}
 _incompatible_disease_terms = set()
-_dumps_checked = False
-
-
-class PubTatorDumpUnavailable(RuntimeError):
-    """A PubTator annotation dump could not be reached at its configured URL."""
 
 
 # ---------------------------------------------------------------------------
-# Connections and one-time setup
+# PubTator annotations
 # ---------------------------------------------------------------------------
-def _get_pmid_conn():
-    """Open (once) the PMID lookup DB, creating its tables if needed."""
-    global _pmid_conn
-    if _pmid_conn is None:
-        os.makedirs(os.path.dirname(PMID_DB_PATH), exist_ok=True)
-        _pmid_conn = sqlite3.connect(PMID_DB_PATH)
-        cur = _pmid_conn.cursor()
-        for entity_type in PUBTATOR_DUMPS:
-            cur.execute(
-                f"""CREATE TABLE IF NOT EXISTS {entity_type}_data
-                       (pmid TEXT, entity_id TEXT, names TEXT, PRIMARY KEY (pmid, entity_id))"""
-            )
-        cur.execute("""CREATE TABLE IF NOT EXISTS eutils_cache (pmid TEXT PRIMARY KEY, data TEXT)""")
-        cur.execute("""CREATE TABLE IF NOT EXISTS doi_cache (doi TEXT PRIMARY KEY, pmid TEXT)""")
-        _pmid_conn.commit()
-    return _pmid_conn
+def pubtator_annotations(pmids):
+    """{entity type: {pmid: annotations}} for `pmids` from the PubTator collections.
 
-
-def _get_pubtator_conn():
-    global _pubtator_conn
-    if _pubtator_conn is None:
-        _pubtator_conn = sqlite3.connect(PUBTATOR_DB_PATH)
-    return _pubtator_conn
-
-
-def _refresh_pubtator_dumps():
-    """Download and load the PubTator annotation dumps if they changed upstream.
-
-    Runs at most once per successful check per process, and only once a source
-    actually has PMIDs to look up -- the dumps are large and the freshness check
-    costs a request each. Raises `PubTatorDumpUnavailable` if a dump can't be
-    reached, rather than carrying on with whatever was loaded last.
+    Raises when a collection is not loaded.
     """
-    global _dumps_checked
-    if _dumps_checked:
-        return
-    _get_pmid_conn()
-    os.makedirs(PUBTATOR_DIR, exist_ok=True)
-
-    for entity_type, url in PUBTATOR_DUMPS.items():
-        filename = os.path.basename(url)
-        if not _file_needs_update(url, filename):
+    ids = sorted({int(pmid) for pmid in pmids})
+    found = {}
+    for entity_type, name in PUBTATOR_COLLECTIONS.items():
+        if not ids:
+            found[entity_type] = {}
             continue
-        logger.info("Downloading %s data from %s...", entity_type, url)
-        _download_file(url, filename)
-        logger.info("Storing %s data...", entity_type)
-        _stream_and_store(filename, entity_type)
-
-    # Only after every dump checked out, so a failure is raised again on the
-    # next call instead of being skipped as "already checked".
-    _dumps_checked = True
+        if not lookups.ready(name, wait=_PUBTATOR_WAIT):
+            raise RuntimeError(f"Lookup collection {name} is not loaded; dump and upload the pubtator source")
+        found[entity_type] = {str(doc["_id"]): doc["annotations"] for doc in lookups.find_in(name, "_id", ids)}
+    return found
 
 
-def _download_file(url, local_filename):
-    full_path = os.path.join(PUBTATOR_DIR, local_filename)
-    partial_path = f"{full_path}.part"
-    try:
-        with requests.get(url, stream=True) as r:
-            r.raise_for_status()
-            with open(partial_path, "wb") as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    f.write(chunk)
-        os.replace(partial_path, full_path)
-    except Exception:
-        try:
-            os.remove(partial_path)
-        except FileNotFoundError:
-            pass
-        raise
+def get_data_for_pmids(pmids, annotations):
+    """Return {entity_id: [names]} PubTator annotated on any of `pmids`.
 
-
-def _file_needs_update(url, local_filename):
-    """True when the remote dump is newer than our copy.
-
-    Raises `PubTatorDumpUnavailable` if the URL doesn't resolve. NCBI has moved
-    these files before (PubTatorCentral -> PubTator3) and swallowing that just
-    means the annotation tables quietly serve years-old data, so a dead URL
-    fails the upload until `PUBTATOR_DUMPS` is corrected.
+    `annotations` is one entity type's {pmid: annotations} for the batch. PMIDs are
+    read in string order and each PMID's concepts in ID order.
     """
-    full_path = os.path.join(PUBTATOR_DIR, local_filename)
-    response = requests.head(url)
-    if response.status_code != 200:
-        raise PubTatorDumpUnavailable(
-            f"PubTator dump unreachable (HTTP {response.status_code}): {url}. "
-            f"Check {os.path.dirname(url)}/ and update PUBTATOR_DUMPS in utils/citations.py."
-        )
-
-    # No local copy: take whatever is there, headers or not.
-    if not os.path.exists(full_path):
-        return True
-
-    last_modified = response.headers.get("Last-Modified")
-    if not last_modified:
-        logger.warning("No Last-Modified for %s; keeping the copy already on disk", url)
-        return False
-
-    # parsedate_to_datetime handles every date form HTTP allows and returns an
-    # aware datetime, so compare POSIX timestamps and stay clear of naive/aware.
-    try:
-        remote_timestamp = parsedate_to_datetime(last_modified).timestamp()
-    except (TypeError, ValueError) as e:
-        logger.warning("Unparseable Last-Modified %r for %s: %s", last_modified, url, e)
-        return False
-    return remote_timestamp > os.path.getmtime(full_path)
-
-
-def _dump_rows(filename):
-    """Yield (pmid, concept id, mentions) from a PubTator dump, skipping short rows."""
-    with gzip.open(os.path.join(PUBTATOR_DIR, filename), "rt") as file:
-        # Fields are not quoted; a mention can start with a literal '"'.
-        for row in csv.reader(file, delimiter="\t", quoting=csv.QUOTE_NONE):
-            if len(row) <= _MENTIONS_COLUMN:
-                continue
-            yield row[_PMID_COLUMN], row[_CONCEPT_ID_COLUMN], row[_MENTIONS_COLUMN]
-
-
-def _stream_and_store(filename, entity_type):
-    """Replace one PubTator annotation table from a complete dump.
-
-    The staging table is committed in batches because these dumps contain
-    hundreds of millions of rows. The active table remains untouched until the
-    load completes, then the two are swapped in one transaction. This both
-    preserves the old cache after an interrupted load and removes annotations
-    that disappeared upstream instead of retaining them through upserts.
-    """
-    if entity_type not in PUBTATOR_DUMPS:
-        raise ValueError(f"Unknown PubTator entity type: {entity_type}")
-
-    conn = _get_pmid_conn()
-    active_table = f"{entity_type}_data"
-    staging_table = f"{active_table}_staging"
-    conn.execute(f"DROP TABLE IF EXISTS {staging_table}")
-    conn.execute(
-        f"""CREATE TABLE {staging_table}
-               (pmid TEXT, entity_id TEXT, names TEXT, PRIMARY KEY (pmid, entity_id))"""
-    )
-    conn.commit()
-
-    total = 0
-    try:
-        insert = f"""INSERT INTO {staging_table} (pmid, entity_id, names) VALUES (?, ?, ?)
-                     ON CONFLICT(pmid, entity_id) DO UPDATE SET names=excluded.names"""
-        for rows in batched(_dump_rows(filename), _DUMP_INSERT_BATCH):
-            conn.executemany(insert, rows)
-            conn.commit()
-            total += len(rows)
-            if total % (_DUMP_INSERT_BATCH * 20) == 0:
-                logger.info("Loaded %s %s annotations", f"{total:,}", entity_type)
-
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(f"DROP TABLE {active_table}")
-        conn.execute(f"ALTER TABLE {staging_table} RENAME TO {active_table}")
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        conn.execute(f"DROP TABLE IF EXISTS {staging_table}")
-        conn.commit()
-        raise
-
-    logger.info("Loaded %s %s annotations from %s", f"{total:,}", entity_type, filename)
-
-
-def get_data_for_pmids(pmids, entity_type):
-    """Return {entity_id: [names]} PubTator annotated on any of `pmids`."""
-    cur = _get_pmid_conn().cursor()
     data = {}
-    for chunk in batched(pmids, _SQL_IN_CHUNK):
-        placeholders = ", ".join("?" * len(chunk))
-        cur.execute(f"SELECT entity_id, names FROM {entity_type}_data WHERE pmid IN ({placeholders})", chunk)
-        for entity_id, names in cur.fetchall():
-            data.setdefault(entity_id, []).extend(names.split("|"))
+    for pmid in sorted(pmids):
+        for annotation in sorted(annotations.get(pmid, ()), key=lambda annotation: annotation["id"]):
+            data.setdefault(annotation["id"], []).extend(annotation["mentions"])
     return data
 
 
@@ -366,28 +202,12 @@ def get_data_for_pmids(pmids, entity_type):
 # ---------------------------------------------------------------------------
 def pubtator_lookup(name, table):
     """Return a fresh copy of the cached standardized term for `name`, if any."""
-    cache_key = (name.lower().strip(), table)
-    if cache_key in _pubtator_cache:
-        return json.loads(_pubtator_cache[cache_key])
-    c = _get_pubtator_conn().cursor()
-    c.execute(f"SELECT * FROM {table} WHERE original_name=?", (cache_key[0],))
-    result = c.fetchone()
-    if result:
-        _pubtator_cache[cache_key] = result[1]
-        return json.loads(result[1])
-    return None
+    return _TERMS[table].get(name)
 
 
 def pubtator_add(name, table, standard_dict):
-    conn = _get_pubtator_conn()
-    c = conn.cursor()
-    normalized_name = name.lower().strip()
-    # Keep one authoritative mapping for each mention. This also lets a newly
-    # validated result replace a stale incompatible entry already on disk.
-    c.execute(f"DELETE FROM {table} WHERE original_name=?", (normalized_name,))
-    c.execute(f"INSERT INTO {table} VALUES (?, ?)", (normalized_name, standard_dict))
-    conn.commit()
-    _pubtator_cache[(normalized_name, table)] = standard_dict
+    # One mapping per mention: a newly validated result replaces a stale incompatible one.
+    _TERMS[table].put(name, standard_dict)
 
 
 def _as_augmented(term):
@@ -405,62 +225,52 @@ def _is_non_condition_term(term):
     return normalized_name in _NON_CONDITION_TERM_NAMES or normalized_name.startswith(_NON_CONDITION_TERM_PREFIXES)
 
 
-def _mesh_literal(value, preferred_language="en"):
-    """Return one string from a JSON-LD literal or list of literals."""
-    if isinstance(value, str):
-        return value
+@retry(7, 5)
+def _fetch_mesh_names(mesh_ids):
+    """({MeSH id: names, preferred name first}, ids NCBI reports it doesn't have) for `mesh_ids`."""
+    Entrez.email = GEO_EMAIL
+    if GEO_API_KEY:
+        Entrez.api_key = GEO_API_KEY
+    term = " OR ".join(f"{mesh_id}[MeSH Unique ID]" for mesh_id in mesh_ids)
+    handle = Entrez.esearch(db="mesh", term=term, retmax=len(mesh_ids), retmode="json")
+    found = json.loads(handle.read())["esearchresult"]
+    handle.close()
+    missing = {phrase.split("[")[0] for phrase in (found.get("errorlist") or {}).get("phrasesnotfound", [])}
+    names = {}
+    if uids := found["idlist"]:
+        handle = Entrez.esummary(db="mesh", id=",".join(uids), retmode="json")
+        result = json.loads(handle.read())["result"]
+        handle.close()
+        names = {result[uid]["ds_meshui"]: result[uid]["ds_meshterms"] for uid in result["uids"]}
+    return (
+        {mesh_id: names[mesh_id] for mesh_id in mesh_ids if names.get(mesh_id)},
+        missing.intersection(mesh_ids),
+    )
 
-    literals = []
-    for item in as_list(value):
-        if not isinstance(item, dict) or not item.get("@value"):
-            continue
-        literals.append(item)
 
-    if not literals:
-        return None
-    for item in literals:
-        if item.get("@language") == preferred_language:
-            return item["@value"]
-    for item in literals:
-        if not item.get("@language"):
-            return item["@value"]
-    return literals[0]["@value"]
+def _disease_mesh_ids(disease_annotations):
+    """MeSH ids get_disease_details can look up for these annotations, the COVID-19 remap target included."""
+    ids = {annotation["id"] for annotations in disease_annotations.values() for annotation in annotations}
+    if _COVID_MESH_ID in ids:
+        ids.add(_COVID_MESH_REPLACEMENT)
+    return {mesh_id.split(":")[-1] for mesh_id in ids if "MESH" in mesh_id}
 
 
-def _fetch_mesh_record(identifier):
-    """Fetch MeSH JSON, retrying only transient request failures."""
-    url = f"https://id.nlm.nih.gov/mesh/{identifier}.json"
-    for attempt in range(_MESH_REQUEST_ATTEMPTS):
+def _warm_mesh_names(mesh_ids):
+    """Cache the names of `mesh_ids` not cached yet. If NCBI fails, log it and leave them uncached.
+
+    An id NCBI neither names nor reports missing stays uncached and is asked again next batch.
+    """
+    mesh_ids = sorted(mesh_id for mesh_id in mesh_ids if _MESH_ID_RE.match(mesh_id))
+    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids, max_age=_MESH_MISS_SECONDS)
+    for chunk in batched([mesh_id for mesh_id in mesh_ids if mesh_id not in known], _MESH_CHUNK_SIZE):
         try:
-            response = requests.get(url, timeout=_MESH_TIMEOUT)
-            response.raise_for_status()
-        except requests.HTTPError as error:
-            status_code = error.response.status_code if error.response is not None else None
-            if status_code not in _MESH_RETRY_STATUSES or attempt + 1 == _MESH_REQUEST_ATTEMPTS:
-                raise
-            logger.warning(
-                "MeSH returned HTTP %s for %s; retrying in %ss",
-                status_code,
-                identifier,
-                _MESH_REQUEST_RETRY_SECONDS,
-            )
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if attempt + 1 == _MESH_REQUEST_ATTEMPTS:
-                raise
-            logger.warning(
-                "MeSH request failed for %s (%s); retrying in %ss",
-                identifier,
-                type(error).__name__,
-                _MESH_REQUEST_RETRY_SECONDS,
-            )
-        else:
-            # JSON decoding and schema errors are deterministic for a response;
-            # keep them outside the retry handlers so they fail immediately.
-            return response.json()
-
-        time.sleep(_MESH_REQUEST_RETRY_SECONDS)
-
-    raise RuntimeError("MeSH request retry loop ended unexpectedly")
+            names, missing = _fetch_mesh_names(chunk)
+        except Exception as error:
+            logger.warning("MeSH names unavailable for this batch, so its MeSH-only diseases are skipped: %s", error)
+            return
+        MESH_NAMES.put_many(names)
+        MESH_NAMES.miss_many(missing)
 
 
 def get_disease_details(identifier, original_name):
@@ -489,11 +299,12 @@ def get_disease_details(identifier, original_name):
                 non_mesh_result.get("name"),
             )
         else:
-            pubtator_add(original_name, "health_conditions", json.dumps(non_mesh_result))
+            pubtator_add(original_name, "health_conditions", non_mesh_result)
             return _as_augmented(non_mesh_result)
 
-    logger.debug("Fetching details for %s with ID %s", original_name, identifier)
-    disease_info = _fetch_mesh_record(identifier)
+    # add_citations fetched the batch's MeSH names before its records.
+    if not (names := MESH_NAMES.get(identifier)):
+        raise Exception(f"No MeSH name for {identifier}")
 
     standard_dict = {
         "@type": "DefinedTerm",
@@ -501,29 +312,15 @@ def get_disease_details(identifier, original_name):
         "inDefinedTermSet": "MeSH",
         "url": f"https://id.nlm.nih.gov/mesh/{identifier}.html",
         "isCurated": False,
+        "name": names[0],
     }
-    if terms := disease_info.get("terms"):
-        alternative_names = []
-        for term in terms:
-            if not isinstance(term, dict) or not (term_label := _mesh_literal(term.get("label"))):
-                continue
-            if term.get("preferred"):
-                standard_dict["name"] = term_label
-            else:
-                alternative_names.append(term_label)
-        if alternative_names:
-            standard_dict["alternateName"] = alternative_names
-    if label := _mesh_literal(disease_info.get("label")):
-        standard_dict["name"] = label
-    if "name" not in standard_dict:
-        raise Exception(f"No name found for {identifier}")
 
     if _is_non_condition_term(standard_dict) or not _term_matches_mention(standard_dict, original_name):
         logger.debug("Ignoring incompatible MeSH mapping for %s: %s", original_name, standard_dict.get("name"))
         _incompatible_disease_terms.add(cache_key)
         return None
 
-    pubtator_add(original_name, "health_conditions", json.dumps(standard_dict))
+    pubtator_add(original_name, "health_conditions", standard_dict)
     standard_dict["fromPMID"] = True
     return standard_dict
 
@@ -658,7 +455,7 @@ def update_record_species(rec, species_data):
                         standardized_dict.get("name"),
                     )
                     continue
-                pubtator_add(name, "species", json.dumps(standardized_dict))
+                pubtator_add(name, "species", standardized_dict)
                 standardized_dict = _as_augmented(standardized_dict)
 
             if any(spec.get("name", "").lower() == name.lower() for spec in rec.get("species", [])):
@@ -673,60 +470,6 @@ def update_record_species(rec, species_data):
                     logger.debug("Could not classify %s with ID %s", name, taxonomy_id)
                 rec["species"] = rec.get("species", []) + [standardized_dict]
             break
-
-
-# ---------------------------------------------------------------------------
-# Identifier conversion
-# ---------------------------------------------------------------------------
-@retry(7, 5)
-def _convert_pmc_chunk(pmc_ids, pmc_pmid):
-    base_url = (
-        "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/?tool=my_tool&email=my_email@example.com&format=json&"
-    )
-    request = requests.get(base_url + "ids=" + ",".join(pmc_ids)).json()
-    for record in request.get("records"):
-        if pmid := record.get("pmid"):
-            pmc_pmid[record.get("pmcid")] = str(pmid)
-    time.sleep(0.5)
-
-
-def _convert_pmcs(pmc_ids):
-    """Convert PMC ids to PMIDs, a couple hundred at a time."""
-    pmc_pmid = {}
-    for chunk in batched(sorted(set(pmc_ids)), _PMC_CHUNK_SIZE):
-        _convert_pmc_chunk(chunk, pmc_pmid)
-    return pmc_pmid
-
-
-@retry(7, 5)
-def _convert_doi(doi, doi_pmid):
-    """Resolve a DOI to a PMID via ESearch, caching the answer (including misses)."""
-    if doi in doi_pmid:
-        return
-
-    api_key = GEO_API_KEY
-    Entrez.email = GEO_EMAIL
-    if api_key:
-        Entrez.api_key = api_key
-
-    conn = _get_pmid_conn()
-    cur = conn.cursor()
-    cur.execute("SELECT pmid FROM doi_cache WHERE doi = ?", (doi,))
-    row = cur.fetchone()
-    if row is not None:
-        doi_pmid[doi] = row[0]  # may be None if previously resolved to nothing
-        return
-
-    handle = Entrez.esearch(db="pubmed", term=f"{doi}[DOI]", retmode="json")
-    data = json.loads(handle.read())
-    handle.close()
-    pmids = data.get("esearchresult", {}).get("idlist", [])
-    result_pmid = pmids[0] if pmids else None
-    doi_pmid[doi] = result_pmid
-
-    cur.execute("INSERT OR REPLACE INTO doi_cache (doi, pmid) VALUES (?, ?)", (doi, result_pmid))
-    conn.commit()
-    time.sleep(0.05 if api_key else 0.35)
 
 
 # ---------------------------------------------------------------------------
@@ -875,19 +618,12 @@ def _filter_valid_pmids(pmid_list):
 
 
 def cached_batch_get_pmid_eutils(pmid_list, email, api_key):
-    """`batch_get_pmid_eutils` backed by a SQLite cache of previous results."""
-    conn = _get_pmid_conn()
-    cur = conn.cursor()
-
+    """`batch_get_pmid_eutils` backed by a cache of previous results."""
     pmid_list = _filter_valid_pmids(pmid_list)
     if not pmid_list:
         return {}
 
-    cached_results = {}
-    for chunk in batched(pmid_list, _SQL_IN_CHUNK):
-        placeholders = ", ".join("?" * len(chunk))
-        cur.execute(f"SELECT pmid, data FROM eutils_cache WHERE pmid IN ({placeholders})", chunk)
-        cached_results.update({row[0]: orjson.loads(row[1]) for row in cur.fetchall()})
+    cached_results = PUBMED_RECORDS.get_many(pmid_list)
     uncached_pmids = [p for p in pmid_list if p not in cached_results]
 
     if cached_results:
@@ -896,12 +632,7 @@ def cached_batch_get_pmid_eutils(pmid_list, email, api_key):
     fresh_results = {}
     if uncached_pmids:
         fresh_results = batch_get_pmid_eutils(uncached_pmids, email, api_key)
-        for pmid, data in fresh_results.items():
-            cur.execute(
-                "INSERT OR REPLACE INTO eutils_cache (pmid, data) VALUES (?, ?)",
-                (str(pmid), orjson.dumps(data).decode("utf-8")),
-            )
-        conn.commit()
+        PUBMED_RECORDS.put_many(fresh_results)
 
     results = {**cached_results, **fresh_results}
     for info in results.values():
@@ -921,28 +652,30 @@ def cached_batch_get_pmid_eutils(pmid_list, email, api_key):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def _is_doi_stub(entry, enriched_doi):
-    """True when `entry` is the bare {"doi": ...} the parser left for this paper.
-
-    DOIs are case-insensitive, but registrars mint them in mixed case, so the
-    stub and the DOI E-utilities returns can differ only in casing.
-    """
-    return bool(enriched_doi) and isinstance(entry.get("doi"), str) and entry["doi"].lower() == enriched_doi
+def _pmid(value):
+    return str(value or "").strip().lstrip("0")
 
 
 def _attach_citation(rec, citation):
-    # citation entries have to be objects, and the record's own DOI stub for this
-    # paper is now redundant -- the enriched citation carries that DOI.
-    enriched_doi = (citation.get("doi") or "").lower()
-    kept = []
+    # The record's own entries for this paper (same DOI or PMID) merge into the
+    # PubMed citation; PubMed's values win. A merged citation is the source's, so
+    # it drops fromPMID. `citation` is shared across the batch.
+    citation = dict(citation)
+    doi, pmid = (citation.get("doi") or "").lower(), _pmid(citation.get("pmid"))
+    kept, merged = [], False
     for entry in as_list(rec.get("citation")):
         if not isinstance(entry, dict):
             logger.warning("Dropping non-object citation %r from %s", entry, rec.get("_id"))
             continue
-        if _is_doi_stub(entry, enriched_doi):
+        if (doi and str(entry.get("doi") or "").lower() == doi) or (pmid and _pmid(entry.get("pmid")) == pmid):
+            for key, value in entry.items():
+                citation.setdefault(key, value)
+            merged = True
             continue
         kept.append(entry)
 
+    if merged:
+        citation.pop("fromPMID", None)
     kept.append(citation)
     rec["citation"] = kept
 
@@ -952,17 +685,20 @@ def _attach_funding(rec, funding):
 
 
 def _collect_pmids(docs):
-    """Resolve every doc's pmcs / citation DOIs into its `pmids` field."""
-    pmc_ids = []
-    doi_pmid = {}
+    """Resolve every doc's pmcs / citation DOIs into its `pmids` field, from the article_ids collections.
+
+    A citation entry whose DOI resolves also gets the PMID, so `_attach_citation` matches it.
+    """
+    pmc_ids, dois = set(), set()
     for doc in docs:
         if pmcs := doc.get("pmcs"):
-            pmc_ids += [pmc.strip() for pmc in pmcs.split(",")]
+            pmc_ids.update(pmc.strip() for pmc in pmcs.split(","))
         for citation in dict_entries(doc, "citation"):
-            if doi := citation.get("doi"):
-                _convert_doi(doi, doi_pmid)
+            if doi := article_ids.normalize_doi(citation.get("doi")):
+                dois.add(doi)
 
-    pmc_pmid = _convert_pmcs(pmc_ids) if pmc_ids else {}
+    pmc_pmid = article_ids.pmids_for_pmcids(pmc_ids - {""})
+    doi_pmid = {doi: ids["pmid"] for doi, ids in article_ids.ids_for_dois(dois).items()}
 
     pmid_list = set()
     for doc in docs:
@@ -972,8 +708,9 @@ def _collect_pmids(docs):
             else:
                 logger.debug("There is an issue with this PMCID. PMCID: %s, rec_id: %s", pmc, doc["_id"])
         for citation in dict_entries(doc, "citation"):
-            if pmid := doi_pmid.get(citation.get("doi")):
+            if pmid := doi_pmid.get(article_ids.normalize_doi(citation.get("doi"))):
                 doc["pmids"] = doc.get("pmids") + "," + pmid if doc.get("pmids") else pmid
+                citation.setdefault("pmid", pmid)
         if pmids := doc.get("pmids"):
             pmid_list.update(pmid.strip() for pmid in pmids.split(","))
 
@@ -987,18 +724,21 @@ def add_citations(docs):
     a single request.
     """
     docs = list(docs)
-    _refresh_pubtator_dumps()
 
     pmid_list = _collect_pmids(docs)
     eutils_info = cached_batch_get_pmid_eutils(pmid_list, GEO_EMAIL, GEO_API_KEY) if pmid_list else {}
+    valid_pmids = {pmid for pmid in (raw.strip().lstrip("0") for raw in pmid_list) if _VALID_PMID_RE.match(pmid)}
+    annotations = pubtator_annotations(valid_pmids) if pmid_list else {}
+    if annotations:
+        _warm_mesh_names(_disease_mesh_ids(annotations["disease"]))
 
     for rec in docs:
         if pmids := rec.pop("pmids", None):
             # fixes issue where pmid numbers under 10 are read as 04 instead of 4
             pmids = sorted({pmid.strip().lstrip("0") for pmid in pmids.split(",")})
-            if species := get_data_for_pmids(pmids, "species"):
+            if species := get_data_for_pmids(pmids, annotations["species"]):
                 update_record_species(rec, species)
-            if diseases := get_data_for_pmids(pmids, "disease"):
+            if diseases := get_data_for_pmids(pmids, annotations["disease"]):
                 update_record_disease(rec, diseases)
 
             for pmid in pmids:

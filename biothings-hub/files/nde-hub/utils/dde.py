@@ -61,7 +61,7 @@ def process_csv_data(csv_content):
 
 @cache
 def load_properties():
-    """Fetch (once per upload) the ontology-per-property table."""
+    """Fetch (once per worker process) the ontology-per-property table."""
     properties = process_csv_data(requests.get(PROPERTIES_CSV_URL).text)
     logger.info("Loaded DDE term sets for %s properties", len(properties))
     return properties
