@@ -120,26 +120,17 @@ def _iso_date(value):
 
 
 def _temporal_coverage(root):
-    """Return TemporalIntervals from Collected dates and ranges and from Valid ranges (EDTF)."""
+    """Return TemporalIntervals from Collected dates and ranges."""
     intervals = []
-    for el in root.findall(f".//{NS}dates/{NS}date"):
-        date_type = el.get("dateType")
-        if date_type not in ("Collected", "Valid") or not el.text:
-            continue
-        start, sep, end = el.text.partition("/")
-        # a single Valid date is often the publication or validation date
-        if date_type == "Valid" and not sep:
-            continue
-        interval = {"@type": "TemporalInterval"}
+    for el in root.findall(f".//{NS}dates/{NS}date[@dateType='Collected']"):
+        start, sep, end = (el.text or "").partition("/")
+        interval = {"@type": "TemporalInterval", "temporalType": "collection"}
         if start_date := _iso_date(start):
             interval["startDate"] = start_date
         if end_date := _iso_date(end if sep else start):
             interval["endDate"] = end_date
-        if len(interval) == 1:
-            continue
-        if date_type == "Collected":
-            interval["temporalType"] = "collection"
-        intervals.append(interval)
+        if len(interval) > 2:
+            intervals.append(interval)
     return intervals
 
 
