@@ -527,12 +527,12 @@ def process_networks(networks, valid_network_ids):
             methods = re.split(r",(?![^()]*\))", properties_method)
             for method in methods:
                 method = method.strip()
-                if method in technique_lookup:
-                    measurement_technique = technique_lookup[method]
-                    identifier = (measurement_technique["name"], measurement_technique["url"])
-                    if identifier not in measurement_technique_identifiers:
-                        measurement_technique_list.append(measurement_technique)
-                        measurement_technique_identifiers.add(identifier)
+                # values not in technique_lookup go in as is, for the hub's curated mapping
+                measurement_technique = technique_lookup.get(method, {"@type": "DefinedTerm", "name": method})
+                identifier = (measurement_technique["name"], measurement_technique.get("url"))
+                if identifier not in measurement_technique_identifiers:
+                    measurement_technique_list.append(measurement_technique)
+                    measurement_technique_identifiers.add(identifier)
         if measurement_technique_list:
             output["measurementTechnique"] = measurement_technique_list
 
