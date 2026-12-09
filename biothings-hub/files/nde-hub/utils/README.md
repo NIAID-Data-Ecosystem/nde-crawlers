@@ -91,7 +91,7 @@ Order rules, from the comment above `STAGES`:
 | # | Stage → entry point | Runs on a batch when a record has | Lookup data | Does |
 |---|---|---|---|---|
 | 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species and diseases the record's text mentions; removes `pmids` and `pmcs` |
-| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces grants found in `nih_grants`; names the funders of grants without an identifier, other than PubMed grants, through Crossref |
+| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces grants found in `nih_grants`; names the funders of grants without an identifier, other than PubMed grants, through Crossref; drops a grant listed earlier (the same entry, or the same identifier and URL) |
 | 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Replaces values with cached standard terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
 | 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description`, and no taxonomy or no `healthCondition` ² | — | Mines the description with EXTRACT; keeps mentions that match a UniProt taxon or an ontology term |
 | 5 | [`measurement_technique`](measurement_technique.py) → `process_measurement_technique` | `measurementTechnique` | `<source>.csv` † | Replaces repository technique names with curated terms; `DELETE` drops a name; a `Field` column routes a name to `keywords` or another field |
@@ -117,7 +117,7 @@ Order rules, from the comment above `STAGES`:
 | `citation` | citations, mdc | citations appends the PubMed citation, merges the record's own entry for the same paper (DOI or PMID match) into it, without `fromPMID`, and drops non-object entries; mdc appends Primary papers when the record has no citation |
 | `citedBy` | mdc | Secondary papers appended; removed again when the record gains more than 300 and its BSON exceeds 15 MiB |
 | `interactionStatistic` | mdc | one reuse counter appended when the record has Secondary links |
-| `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces grants found in `nih_grants` and names other funders through Crossref |
+| `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces grants found in `nih_grants`, names other funders through Crossref and drops repeated grants |
 | `species`, `infectiousAgent` | citations, terms, descriptions | citations adds PubTator taxa; terms standardizes and moves values by classification; descriptions adds EXTRACT taxa |
 | `healthCondition` | citations, terms, descriptions | citations adds PubTator diseases; terms replaces values found in `health_condition_terms`; descriptions adds EXTRACT diseases and removes incompatible uncurated ones |
 | `measurementTechnique` | measurement_technique, nctid | names replaced by curated terms; NCIT terms appended |

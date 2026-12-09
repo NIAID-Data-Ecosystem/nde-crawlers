@@ -4,7 +4,9 @@ Runs whenever a batch of records carries `funding`:
 
   * `funding.identifier` is looked up in the funding cache and, on a hit, the
     whole entry is replaced with the curated NIH RePORTER grant,
-  * otherwise each `funding.funder` name is standardized against CrossRef.
+  * otherwise each `funding.funder` name is standardized against CrossRef,
+  * a grant listed earlier in the record (the same entry, or the same
+    identifier and URL) is dropped.
 
 Both lookups are cached (`cache.Cache`), so a repeat run costs no HTTP
 requests. The grant cache is populated offline by `update_funding` -- upload
@@ -112,6 +114,19 @@ def _ensure_funding_types(entry):
     return entry
 
 
+def _without_repeats(entries):
+    """`entries` without a grant listed earlier: the same entry, or the same identifier and URL."""
+    seen, kept = set(), []
+    for entry in entries:
+        keys = {json.dumps(entry, sort_keys=True)}
+        if isinstance(entry, dict) and entry.get("identifier") and entry.get("url"):
+            keys.add((str(entry["identifier"]), str(entry["url"])))
+        if not keys & seen:
+            seen |= keys
+            kept.append(entry)
+    return kept
+
+
 def standardize_funding(docs):
     """Standardize the funding of one batch of records."""
     docs = list(docs)
@@ -151,6 +166,8 @@ def standardize_funding(docs):
             except Exception as e:
                 logger.error("ERROR standardizing funder for %s, skipping: %s", doc.get("_id", "unknown id"), e)
 
+        # citations appends PubMed grants without checking the record's own.
+        entries = _without_repeats(entries)
         doc["funding"] = entries if isinstance(funding, list) else entries[0]
         yield doc
 
