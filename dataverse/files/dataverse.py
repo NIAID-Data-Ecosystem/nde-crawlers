@@ -1151,12 +1151,6 @@ class Dataverse(NDEDatabase):
                                 }
                         dataset.pop("creator", None)
 
-                    # an affiliation the export names by its ROR URL
-                    for data_dict in dataset.get("author") or []:
-                        affiliation = data_dict.get("affiliation") if isinstance(data_dict, dict) else None
-                        if isinstance(affiliation, dict) and (ror := self._ror_url(affiliation.get("name"))):
-                            affiliation.setdefault("identifier", ror)
-
                     if dataset.get("publisher") is None:
                         dataset.pop("publisher", None)
                         if dataset.get("provider"):
