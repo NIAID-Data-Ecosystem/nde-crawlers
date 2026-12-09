@@ -147,21 +147,7 @@ class BeiSpider(scrapy.Spider):
         ):
             output["title"] = title[0]
 
-        tables = (
-            '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
-            ' | //*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblPSItemDetails"]'
-        )
-        cells = response.xpath(
-            f'({tables})//tr[td/*[contains(@style, "float: right")][normalize-space()=$label]]/td[last()]',
-            label="Publications Citing this Reagent:",
-        )
+        cells = response.xpath('//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblPublicationsValue"]')
         if publications := [block for cell in cells for block in self.cell_blocks(cell)]:
             output["publications"] = publications
-
-        links = [
-            {"url": a.xpath("@href").get().strip(), "text": " ".join(self.clean_texts(a.xpath(".//text()").getall()))}
-            for a in response.xpath(f"({tables})//a[@href]")
-        ]
-        if links:
-            output["links"] = links
         yield output

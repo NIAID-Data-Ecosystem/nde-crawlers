@@ -36,36 +36,21 @@ def insert_value(d, key, value, extend=False):
 
 
 PMID_RE = re.compile(r"PubMed:\s*(\d+)")
-DOI_RE = re.compile(r"\b10\.\d{4,9}/\S+")
-# NCBI record pages linked from the item tables. A BioSample link can be another catalog item's isolate.
-NCBI_RECORD_RE = re.compile(r"ncbi\.nlm\.nih\.gov/(?:biosample|nuccore|nucleotide|bioproject|sra|Traces/sra)\b", re.I)
-ACCESSION_RE = re.compile(r"[A-Z]+_?\d+(?:\.\d+)?")
 
 
 def storage_temperature(text):
-    """QuantitativeValue for "Store at:"; numbers only for "N°C", "N°C or colder..." and "N°C to M°C"."""
+    """QuantitativeValue for "Store at:"; numbers only for "N°C" and "N°C or colder"."""
     temperature = {"@type": "QuantitativeValue", "name": text}
-    if match := re.fullmatch(r"(-?\d+)\s*°C", text):
-        temperature.update(value=int(match[1]), unitText="°C")
-    # Skip texts with a second temperature, e.g. "-20°C or colder, and -80°C after reconstitution".
-    elif text.count("°C") == 1 and (match := re.match(r"(-?\d+)\s*°C or colder\b", text)):
-        temperature.update(maxValue=int(match[1]), unitText="°C")
-    elif match := re.fullmatch(r"(-?\d+)\s*°C to (-?\d+)\s*°C", text):
-        low, high = sorted((int(match[1]), int(match[2])))
-        temperature.update(minValue=low, maxValue=high, unitText="°C")
+    if match := re.fullmatch(r"(-?\d+)\s*°C( or colder)?", text):
+        temperature.update({"maxValue" if match[2] else "value": int(match[1]), "unitText": "°C"})
     return temperature
 
 
 def publication(text):
     """Citation object for one citing publication."""
-    entry = {"@type": "CreativeWork", "citation": text}
     if match := PMID_RE.search(text):
-        entry["pmid"] = match[1]
-    if match := DOI_RE.search(text):
-        entry["doi"] = match[0].rstrip(".,;")
-    if "pmid" in entry or "doi" in entry:
-        entry["@type"] = "ScholarlyArticle"
-    return entry
+        return {"@type": "ScholarlyArticle", "citation": text, "pmid": match[1]}
+    return {"@type": "CreativeWork", "citation": text}
 
 
 class BeiItemProcessorPipeline:
@@ -97,8 +82,6 @@ class BeiItemProcessorPipeline:
         # Page title is the catalog number followed by the product title.
         if name := re.sub(rf"^{re.escape(_id)}\s*", "", item.get("title", ""), flags=re.I):
             insert_value(output, "name", name)
-        elif name := item.get("Product Name:") or item.get("Designations:"):
-            insert_value(output, "name", name)
 
         if keywords := item.get("Biosafety Level:"):
             try:
@@ -122,7 +105,7 @@ class BeiItemProcessorPipeline:
                 insert_value(output, "sampleAvailability", False)
 
 
-        if name := item.get("Store at:") or item.get("Storage Temperature:"):
+        if name := item.get("Store at:"):
             insert_value(output, "sampleStorageTemperature", storage_temperature(name))
 
         if name := item.get("Contributor:"):
@@ -139,13 +122,6 @@ class BeiItemProcessorPipeline:
 
         if license := item.get("Restrictions On Use:"):
             insert_value(output, "license", license)
-
-        for link in item.get("links", []):
-            if NCBI_RECORD_RE.search(link["url"]):
-                related = {"@type": "CreativeWork", "url": re.sub(r"^http://", "https://", link["url"])}
-                if ACCESSION_RE.fullmatch(link["text"]):
-                    related["identifier"] = link["text"]
-                insert_value(output, "isRelatedTo", related)
 
         if credit_text := item.get("References:"):
             insert_value(output, "creditText", credit_text, extend=True)
