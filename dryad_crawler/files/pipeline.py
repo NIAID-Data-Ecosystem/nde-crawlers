@@ -39,20 +39,6 @@ METRICS = {
 YEAR_RANGE = re.compile(r"([0-9]{4})\s*[-–/]\s*([0-9]{4})")
 
 
-def year_intervals(keywords):
-    """A TemporalInterval per distinct year-range keyword with start <= end <= the current year."""
-    intervals = []
-    for keyword in keywords:
-        if not isinstance(keyword, str) or not (match := YEAR_RANGE.fullmatch(keyword.strip())):
-            continue
-        start, end = match.groups()
-        if int(start) <= int(end) <= datetime.date.today().year:
-            interval = {"@type": "TemporalInterval", "startDate": start, "endDate": end}
-            if interval not in intervals:
-                intervals.append(interval)
-    return intervals
-
-
 def format_size(size_bytes):
     """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
     try:
@@ -84,20 +70,6 @@ class DryadItemProcessorPipeline:
             date_only = date_string.split("T")[0].split()[0]
             return datetime.datetime.fromisoformat(date_only).date().isoformat()
         return None
-
-    def related_work(self, work):
-        """The CreativeWork for one API relatedWorks entry, or None without an identifier."""
-        identifier = (work.get("identifier") or "").strip()
-        if not identifier:
-            return None
-        entry = {"@type": "CreativeWork"}
-        if identifier.startswith("http"):
-            entry["url"] = identifier
-        if (work.get("identifierType") or "").casefold() == "doi":
-            entry["identifier"] = DOI_URL.sub("", identifier)
-        elif "url" not in entry:
-            entry["identifier"] = identifier
-        return entry
 
     def process_item(self, item: dict, spider):
         last_part = item.pop("@id").split("/")[-1]
@@ -137,8 +109,12 @@ class DryadItemProcessorPipeline:
 
         if keywords := item.pop("keywords", None):
             output["keywords"] = keywords
-            if temporal_coverage := year_intervals(keywords):
-                output["temporalCoverage"] = temporal_coverage
+            if ranges := dict.fromkeys(
+                match.groups() for keyword in keywords if (match := YEAR_RANGE.fullmatch(keyword))
+            ):
+                output["temporalCoverage"] = [
+                    {"@type": "TemporalInterval", "startDate": start, "endDate": end} for start, end in ranges
+                ]
 
         # we want to convert author.sameAs to author.url. If orcid url then convert to author.identifier
         if authors := item.pop("creator", None):
@@ -191,7 +167,11 @@ class DryadItemProcessorPipeline:
                 output["citation"] = {"@type": "CreativeWork", "url": citation}
 
         for work in item.pop("relatedWorks", None) or []:
-            if (field := RELATED_WORKS.get(work.get("relationship"))) and (entry := self.related_work(work)):
+            field = RELATED_WORKS.get(work.get("relationship"))
+            if field and (link := work.get("identifier") or "").startswith("http"):
+                entry = {"@type": "CreativeWork", "url": link}
+                if work.get("identifierType") == "DOI":
+                    entry["identifier"] = DOI_URL.sub("", link)
                 output.setdefault(field, []).append(entry)
 
         if license_obj := item.pop("license", None):
@@ -232,15 +212,12 @@ class DryadItemProcessorPipeline:
             fds = []
             for funder in funding:
                 fd = {"@type": "MonetaryGrant"}
-                organization = {"@type": "Organization"}
                 if name := funder.get("organization"):
-                    organization["name"] = name
-                # the funder's ROR id or Crossref Funder ID, per identifierType
-                if funder_id := funder.get("identifier"):
-                    organization["identifier"] = funder_id
-                if len(organization) > 1:
-                    fd["funder"] = organization
-                if (award_uri := funder.get("awardURI")) and award_uri.startswith("http"):
+                    fd["funder"] = {"@type": "Organization", "name": name}
+                    # the funder's ROR id or Crossref Funder ID, per identifierType
+                    if funder_id := funder.get("identifier"):
+                        fd["funder"]["identifier"] = funder_id
+                if award_uri := funder.get("awardURI"):
                     fd["url"] = award_uri
                 if identifier := funder.get("awardNumber"):
                     fd["identifier"] = identifier
