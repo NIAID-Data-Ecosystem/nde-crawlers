@@ -26,7 +26,7 @@ class BeiSpider(scrapy.Spider):
         }
     }
 
-    start_urls = ["https://www.beiresources.org/Catalog.aspx?f_instockflag=In+Stock%23%7e%23Temporarily+Out+of+Stock%23%7e%23Made%2bto%2bOrder&pagesize=100"]
+    start_urls = ["https://www.beiresources.org/Catalog.aspx?f_instockflag=In+Stock%23%7e%23Temporarily+Out+of+Stock%23%7e%23Made%2bto%2bOrder%23%7e%23Discontinued&pagesize=100"]
 
     def build_form_payload(self, response):
         form = response.xpath("//form[@id='Form']")
