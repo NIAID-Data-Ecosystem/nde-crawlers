@@ -368,23 +368,11 @@ def process_networks(networks, valid_network_ids):
 
         health_condition_list = []
         if disease := get_value("disease"):
-            # link text -> DOID number, from links like ...?obo_id=DOID%3A12347
-            doids = {
-                strip_html_tags(link_text).strip(): doid
-                for doid, link_text in re.findall(
-                    r"<a\s[^>]*href=[\"'][^\"']*DOID(?:%3A|:|_)(\d+)[^>]*>(.*?)</a>", disease, re.IGNORECASE
-                )
-            }
             disease_text = strip_html_tags(disease)
             for item in disease_text.split(","):
                 cleaned_name = item.strip()
                 if cleaned_name:
-                    health_condition = {"@type": "DefinedTerm", "name": cleaned_name}
-                    if doid := doids.get(cleaned_name):
-                        health_condition["identifier"] = doid
-                        health_condition["inDefinedTermSet"] = "DOID"
-                        health_condition["url"] = f"http://purl.obolibrary.org/obo/DOID_{doid}"
-                    health_condition_list.append(health_condition)
+                    health_condition_list.append({"@type": "DefinedTerm", "name": cleaned_name})
         if properties_disease := get_value("diseases_id"):
             for disease_item in properties_disease:
                 cleaned_name = strip_html_tags(disease_item).strip()
