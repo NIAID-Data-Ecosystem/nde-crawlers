@@ -103,21 +103,13 @@ class LINCS:
                 document.pop("centerurl")
                 document.pop("centerfullname")
 
-            if "funding" in document:
-                # One string may hold several grants: "NIH 1U54HG006097-01; NIH 1U54HL127365-01".
-                funding = document.pop("funding")
-                if isinstance(funding, str):
-                    funding = funding.split(";")
-                grants = [{"@type": "MonetaryGrant", "identifier": grant.strip()} for grant in funding if grant.strip()]
-                if grants:
-                    document["funding"] = grants if len(grants) > 1 else grants[0]
+            # One string may hold several grants: "NIH 1U54HG006097-01; NIH 1U54HL127365-01".
+            if funding := document.pop("funding", None):
+                grants = [{"@type": "MonetaryGrant", "identifier": grant.strip()} for grant in funding.split(";")]
+                document["funding"] = grants if len(grants) > 1 else grants[0]
 
-            if "publication" in document:
-                publication = document.pop("publication")
-                if isinstance(publication, list):
-                    publication = ",".join(str(pmid) for pmid in publication)
-                if publication:
-                    document["pmids"] = str(publication)
+            if publication := document.pop("publication", None):
+                document["pmids"] = publication
 
             if "datemodified" in document:
                 try:
@@ -168,19 +160,15 @@ class LINCS:
 
             # Assay format: "Biochemical" or "Cell based".
             if assay_format := document.pop("assayformat", None):
-                techniques = document.setdefault("measurementTechnique", [])
-                if assay_format not in [technique["name"] for technique in techniques]:
-                    techniques.append({"@type": "DefinedTerm", "name": assay_format})
+                document.setdefault("measurementTechnique", []).append({"@type": "DefinedTerm", "name": assay_format})
 
             if "size" in document:
                 # One byte count per data-level package.
-                sizes = document.pop("size")
-                if isinstance(sizes, str):
-                    sizes = [sizes]
-                distribution = []
-                for size in dict.fromkeys(sizes):
-                    if content_size := format_size(size):
-                        distribution.append({"@type": "DataDownload", "contentSize": content_size})
+                distribution = [
+                    {"@type": "DataDownload", "contentSize": content_size}
+                    for content_size in map(format_size, document.pop("size"))
+                    if content_size
+                ]
                 if distribution:
                     document["distribution"] = distribution if len(distribution) > 1 else distribution[0]
 
