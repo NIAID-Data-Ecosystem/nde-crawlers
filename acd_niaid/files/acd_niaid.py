@@ -207,6 +207,10 @@ def parse():
             result["nctid"] = nct_number
         if condition := study.get("condition"):
             result["healthCondition"] = {"@type": "DefinedTerm", "name": _clean_health_condition_name(condition)}
+        # ACD's study type ("Interventional", "Observational", ...) as given. The measurement_technique
+        # stage maps it once "mt mappings" has an acd_niaid_new tab.
+        if category := (study.get("category") or "").strip():
+            result["measurementTechnique"] = [{"@type": "DefinedTerm", "name": category}]
         result["mainEntityOfPage"] = study.get("clinical_trial_website")
 
         citation_url = study.get("publications")
