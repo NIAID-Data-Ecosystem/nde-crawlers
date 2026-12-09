@@ -227,12 +227,17 @@ def _related_work(id_type, value, field, work_type):
 
 
 def _funder_identifier(el):
-    """Return a ROR id as its URL, else the funderIdentifier as given; None if empty."""
+    """Return a ROR id as its URL, a Crossref Funder ID without its 10.13039/ prefix, else the value as given.
+
+    None if empty. CrossRef's funders API gives the unprefixed form, which the hub's funding stage writes.
+    """
     value = (el.text or "").strip().rstrip("/")
     if not value:
         return None
     if (el.get("funderIdentifierType") or "").upper() == "ROR" or "ror.org/" in value:
         return "https://ror.org/" + value.rsplit("/", 1)[-1]
+    if "10.13039/" in value:
+        return value.rsplit("10.13039/", 1)[-1]
     return value
 
 
