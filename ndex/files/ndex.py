@@ -361,11 +361,10 @@ def process_networks(networks, valid_network_ids):
         if network_set := valid_network_ids.get(external_id):
             output["isPartOf"] = dict(network_set)
 
-        author = {"@type": "Person"}
-        if author_name := get_value("author", "rightsHolder", "owner", "bel:author", "Author"):
-            author["name"] = strip_html_tags(author_name)
-        if author:
-            output["author"] = author
+        author_name = get_value("author", "rightsHolder", "owner", "bel:author", "Author")
+        # some account names (owner) are personal e-mail addresses
+        if author_name and not re.fullmatch(r"\S+@\S+\.\S+", author_name.strip()):
+            output["author"] = {"@type": "Person", "name": strip_html_tags(author_name)}
 
         health_condition_list = []
         if disease := get_value("disease"):
