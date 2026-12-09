@@ -60,7 +60,6 @@ PUBLICATION_TYPES = {
 }
 # Fields whose index mapping has `doi`; the others take a DOI as `identifier`.
 DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
-DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 # Zenodo's dates are EDTF level 0: YYYY, YYYY-MM, YYYY-MM-DD or a range "a/b"
 ISO_DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\S*)?)?)?")
 
@@ -142,15 +141,14 @@ def _spatial_coverage(root):
         name = location.findtext(f"./{NS}geoLocationPlace")
         if name and name.strip():
             place["name"] = name.strip()
+        # DataCite's schema requires numeric, in-range coordinates
         point = location.find(f"./{NS}geoLocationPoint")
         if point is not None:
-            try:
-                latitude = float(point.findtext(f"./{NS}pointLatitude"))
-                longitude = float(point.findtext(f"./{NS}pointLongitude"))
-            except (TypeError, ValueError):
-                latitude = longitude = None
-            if latitude is not None and -90 <= latitude <= 90 and -180 <= longitude <= 180:
-                place["geo"] = {"@type": "GeoCoordinates", "latitude": latitude, "longitude": longitude}
+            place["geo"] = {
+                "@type": "GeoCoordinates",
+                "latitude": float(point.findtext(f"./{NS}pointLatitude")),
+                "longitude": float(point.findtext(f"./{NS}pointLongitude")),
+            }
         if len(place) > 1:
             places.append(place)
     return places
@@ -161,7 +159,7 @@ def _is_publication(general, id_type, value):
     if general:
         return general in PUBLICATION_TYPES
     if id_type == "DOI":
-        return not DOI_PREFIX.sub("", value).lower().startswith("10.5281/zenodo.")
+        return not value.lower().startswith("10.5281/zenodo.")
     return id_type == "arXiv"
 
 
@@ -171,9 +169,8 @@ def _related_work(id_type, value, field, work_type):
     if id_type == "URL":
         work["url"] = value
     elif id_type == "DOI":
-        doi = DOI_PREFIX.sub("", value)
-        work["doi" if field in DOI_FIELDS else "identifier"] = doi
-        work["url"] = "https://doi.org/" + doi
+        work["doi" if field in DOI_FIELDS else "identifier"] = value
+        work["url"] = "https://doi.org/" + value
     elif id_type == "arXiv":
         arxiv_id = value.removeprefix("arXiv:")
         work["identifier"] = "arXiv:" + arxiv_id
@@ -181,21 +178,6 @@ def _related_work(id_type, value, field, work_type):
     else:
         return None
     return work
-
-
-def _funder_identifier(el):
-    """Return a ROR id as its URL, a Crossref Funder ID without its 10.13039/ prefix, else the value as given.
-
-    None if empty. CrossRef's funders API gives the unprefixed form, which the hub's funding stage writes.
-    """
-    value = (el.text or "").strip().rstrip("/")
-    if not value:
-        return None
-    if (el.get("funderIdentifierType") or "").upper() == "ROR" or "ror.org/" in value:
-        return "https://ror.org/" + value.rsplit("/", 1)[-1]
-    if "10.13039/" in value:
-        return value.rsplit("10.13039/", 1)[-1]
-    return value
 
 
 def _apply_version(output, root, url):
@@ -415,8 +397,11 @@ def build_doc(content, record_id, types, missing_types):
         award_number = funder.find(f".//{NS}awardNumber")
         if funder_identifier is not None or funder_name is not None:
             funding = {"@type": "MonetaryGrant", "funder": {"@type": "Organization"}}
-            if funder_identifier is not None and (identifier := _funder_identifier(funder_identifier)):
-                funding["funder"]["identifier"] = identifier
+            if funder_identifier is not None and (identifier := funder_identifier.text):
+                # a ROR id as its URL; a Crossref Funder ID in CrossRef's form, which the funding stage writes
+                if funder_identifier.get("funderIdentifierType") == "ROR":
+                    identifier = "https://ror.org/" + identifier
+                funding["funder"]["identifier"] = identifier.removeprefix("10.13039/")
             if funder_name is not None:
                 funding["funder"]["name"] = funder_name.text
         if award_title is not None:
