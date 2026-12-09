@@ -91,7 +91,7 @@ Order rules, from the comment above `STAGES`:
 | # | Stage → entry point | Runs on a batch when a record has | Lookup data | Does |
 |---|---|---|---|---|
 | 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species and diseases the record's text mentions; removes `pmids` and `pmcs` |
-| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces grants found in `nih_grants`; names the funders of grants without an identifier, other than PubMed grants, through Crossref; drops a grant listed earlier (the same entry, or the same identifier and URL) |
+| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces a grant whose identifier is an NIH project number with NIH RePORTER's grant, keeping `fromPMID` on a PubMed grant; names the funders of grants without an identifier, other than PubMed grants, through Crossref; drops a grant listed earlier (the same entry, or the same identifier and URL) |
 | 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Replaces values with cached standard terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
 | 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description`, and no taxonomy or no `healthCondition` ² | — | Mines the description with EXTRACT; keeps mentions that match a UniProt taxon or an ontology term |
 | 5 | [`measurement_technique`](measurement_technique.py) → `process_measurement_technique` | `measurementTechnique` | `<source>.csv` † | Replaces repository technique names with curated terms; `DELETE` drops a name; a `Field` column routes a name to `keywords` or another field |
@@ -117,7 +117,7 @@ Order rules, from the comment above `STAGES`:
 | `citation` | citations, mdc | citations appends the PubMed citation, merges the record's own entry for the same paper (DOI or PMID match) into it, without `fromPMID`, and drops non-object entries; mdc appends Primary papers when the record has no citation |
 | `citedBy` | mdc | Secondary papers appended; removed again when the record gains more than 300 and its BSON exceeds 15 MiB |
 | `interactionStatistic` | mdc | one reuse counter appended when the record has Secondary links |
-| `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces grants found in `nih_grants`, names other funders through Crossref and drops repeated grants |
+| `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces NIH grants with RePORTER's grant, names other funders through Crossref and drops repeated grants |
 | `species`, `infectiousAgent` | citations, terms, descriptions | citations adds PubTator taxa the record doesn't already list by name; terms standardizes and moves values by classification; descriptions adds EXTRACT taxa |
 | `healthCondition` | citations, terms, descriptions | citations adds PubTator diseases the record doesn't already list by name; terms replaces values found in `health_condition_terms`; descriptions adds EXTRACT diseases, removes incompatible ones, and standardizes the source's uncurated ones without `fromEXTRACT`; of two entries with the same identifier, the source's is kept over PubTator's, and PubTator's over EXTRACT's |
 | `measurementTechnique` | measurement_technique, nctid | names replaced by curated terms; NCIT terms appended |
@@ -138,7 +138,7 @@ Order rules, from the comment above `STAGES`:
 
 | Property on an added value | Set by |
 |---|---|
-| `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms the record didn't list |
+| `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms the record didn't list; funding keeps it on a PubMed grant it replaces |
 | `fromEXTRACT: true` | descriptions: terms EXTRACT found in the description |
 | `fromNCT: true` | nctid |
 | `fromGPT: true` | topic_category |
@@ -204,7 +204,7 @@ flowchart LR
 
 - One table per `Cache("<table>")`, with rows `(key PRIMARY KEY, value, updated)`. `value` is JSON, or NULL for a miss: the question was asked and got no answer. `updated` is the write time in epoch seconds.
 - `put_many` stores answers; an answer replaces a miss. `miss_many` records misses; a miss replaces only an expired answer.
-- Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (nctid's fallback when ClinicalTrials.gov fails).
+- Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (the fallback of nctid when ClinicalTrials.gov fails, and of funding when RePORTER fails).
 - `items()` returns answers of any age: `terms` builds its in-memory lookup from them and fetches nothing itself.
 - `normalize=True` (the default) lower-cases and strips keys on write and read.
 - Reads go to the file every time; a row one worker writes is seen by the next read. Exception: `terms` loads `pubtator_species_terms` and `health_condition_terms` into memory once per upload, so it misses rows written later in that upload.
@@ -223,7 +223,7 @@ flowchart LR
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
 | `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | asked again after 90 days |
 | `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
-| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | `funding.update_sqlite_db` | funding | never expires: the hub doesn't call `update_funding` |
+| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | funding | funding | miss: RePORTER has no project for the NIH project number; asked again after 90 days. Answers 365 days; older ones used when RePORTER fails |
 | `crossref_funders` | funder name | `Organization` | `funding.standardize_funder` (funding, citations) | same | a name with no match is stored as a name-only answer; errors are not stored. 365 days |
 | `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | fetched again after 365 days |
 | `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | fetched again after 365 days |
@@ -233,8 +233,6 @@ flowchart LR
 | `crossref_works` | DOI ᴺ | Crossref description | mdc | mdc | miss: Crossref has no work; asked again after 90 days. Answers 365 days |
 
 ᴺ normalized key.
-
-No stage writes `nih_grants`: `funding.update_funding` fetches a grant from NIH RePORTER and `funding.update_sqlite_db` stores it; call them from a script.
 
 ### Lookup collections
 
@@ -327,7 +325,7 @@ flowchart TD
 | NCBI E-utilities ESummary, `db=pubmed` | `eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi` | mdc | `pubmed_summaries` | `GEO_EMAIL`, `GEO_API_KEY` |
 | Crossref works | `api.crossref.org/works` | mdc | `crossref_works` | `GEO_EMAIL` as `mailto` |
 | Crossref funders | `api.crossref.org/funders` | funding, citations | `crossref_funders` | — |
-| NIH RePORTER | `api.reporter.nih.gov/v2/projects/search` | `funding.update_funding` (not called by the hub) | `nih_grants` | — |
+| NIH RePORTER | `api.reporter.nih.gov/v2/projects/search` | funding | `nih_grants` | — |
 | UniProt taxonomy | `rest.uniprot.org/taxonomy/<id>` | terms, descriptions, citations, dde | `species_details`, `taxon_details`, `pubtator_species_terms` | — |
 | BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects`, `pubtator_rejects` | — |
 | EXTRACT | `tagger.jensenlab.org/GetEntities` | descriptions | `extract_species`, `extract_disease` | — |

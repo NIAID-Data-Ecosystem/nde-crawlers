@@ -2,19 +2,20 @@
 
 Runs whenever a batch of records carries `funding`:
 
-  * `funding.identifier` is looked up in the funding cache and, on a hit, the
-    whole entry is replaced with the curated NIH RePORTER grant,
+  * a `funding.identifier` that is an NIH project number is looked up in NIH
+    RePORTER and, on a match, the whole entry is replaced with RePORTER's grant,
   * otherwise each `funding.funder` name is standardized against CrossRef,
   * a grant listed earlier in the record (the same entry, or the same
     identifier and URL) is dropped.
 
 Both lookups are cached (`cache.Cache`), so a repeat run costs no HTTP
-requests. The grant cache is populated offline by `update_funding` -- upload
-never calls the RePORTER API itself.
+requests.
 """
 
 import json
 import re
+import time
+from itertools import batched
 
 import requests
 from config import logger
@@ -25,9 +26,41 @@ from .common import as_list
 # normalize=False: both tables are keyed by the caller's own spelling -- grants by
 # `_funding_key` (which strips every space, not just the ends) and funders by the
 # raw name the source supplied.
-# filled only by update_funding, which the hub doesn't call, so it never expires
-FUNDING_LOOKUP = Cache("nih_grants", normalize=False, max_age=None)
+FUNDING_LOOKUP = Cache("nih_grants", normalize=False)
 FUNDERS = Cache("crossref_funders", normalize=False)
+
+REPORTER_URL = "https://api.reporter.nih.gov/v2/projects/search"
+# [application type][activity code] IC serial[-support year[suffix]], e.g. 1R35GM130311-01A1.
+# The group names are RePORTER's `project_num_split` fields.
+_PROJECT_NUM = re.compile(
+    r"(?P<appl_type_code>\d)?(?P<activity_code>[A-Z][A-Z0-9]{2})?\s*(?P<ic_code>[A-Z]{2})(?P<serial_num>\d{6})"
+    r"(?:-?(?P<support_year>\d{2})(?P<suffix_code>[A-Z]\d{1,2})?)?"
+)
+_REPORTER_FIELDS = [
+    "ApplId",
+    "FiscalYear",
+    "ProjectNum",
+    "ProjectNumSplit",
+    "ProjectTitle",
+    "ProjectStartDate",
+    "ProjectEndDate",
+    "FullFoa",
+    "ProgramOfficers",
+    "AwardAmount",
+    "AgencyIcFundings",
+    "AgencyIcAdmin",
+]
+# Project numbers per request. A page holds at most 500 results; paging stops at offset 14,999.
+_REPORTER_REQUEST_SIZE = 500
+_REPORTER_PAGE = 500
+_REPORTER_MAX_RESULTS = 15000
+# RePORTER asks for at most one request a second.
+_REPORTER_PAUSE = 1
+_ATTEMPTS = 5
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RETRY_SECONDS = 5
+_MAX_RETRY_AFTER = 120
+_TIMEOUT = (10, 120)
 
 
 def _funding_key(identifier):
@@ -139,7 +172,12 @@ def standardize_funding(docs):
         if isinstance(entry, dict) and entry.get("identifier")
     }
     funding_cache = FUNDING_LOOKUP.get_many(funding_ids)
-    logger.debug("Found %s of %s funding records in the cache", len(funding_cache), len(funding_ids))
+    if unknown := funding_ids - funding_cache.keys() - FUNDING_LOOKUP.misses(funding_ids):
+        answered = _reporter_grants(unknown)
+        funding_cache |= {key: grant for key, grant in answered.items() if grant}
+        # An id RePORTER didn't answer for keeps its cached grant, whatever its age.
+        funding_cache |= FUNDING_LOOKUP.get_many(unknown - answered.keys(), any_age=True)
+    logger.debug("NIH grants for %s of %s funding identifiers", len(funding_cache), len(funding_ids))
 
     for doc in docs:
         funding = doc.get("funding")
@@ -155,9 +193,9 @@ def standardize_funding(docs):
             if identifier := entry.get("identifier"):
                 # A curated grant replaces the whole entry; a miss leaves it untouched.
                 if cached := funding_cache.get(_funding_key(identifier)):
-                    entries[i] = _ensure_funding_types(cached)
-                else:
-                    logger.debug("Not in cache: %s, skipping API lookup", _funding_key(identifier))
+                    cached = _ensure_funding_types(cached)
+                    # A PubMed grant stays marked as one.
+                    entries[i] = dict(cached, fromPMID=True) if entry.get("fromPMID") else cached
                 continue
             if entry.get("fromPMID"):
                 # citations standardized its funder from the PubMed agency name.
@@ -174,131 +212,123 @@ def standardize_funding(docs):
 
 
 # ---------------------------------------------------------------------------
-# Offline cache population (NIH RePORTER)
+# NIH RePORTER grants
 # ---------------------------------------------------------------------------
-def update_sqlite_db(funding_id, new_funding):
-    """Store a curated grant in the funding cache."""
-    logger.debug("Updating funding information for %s in the funding cache.", funding_id)
-    FUNDING_LOOKUP.put(_funding_key(funding_id), new_funding)
+def _project_num(key):
+    """The parts of NIH project number `key`, read without "NIH" and without a dash before a letter; else None."""
+    return _PROJECT_NUM.fullmatch(re.sub(r"-(?=[A-Z])", "", key.upper().replace("NIH", "").strip()))
 
 
-def is_valid_nih_funding_id(funding_id):
-    """Quick plausibility check that filters European grants, prose and markdown junk."""
-    stripped = funding_id.strip()
+def _reporter_grants(keys):
+    """{key: grant, or None when RePORTER has no match} for the `keys` that are NIH project numbers.
 
-    # Too short or too long to be a real project number
-    if len(stripped) < 5 or len(stripped) > 50:
-        return False
-    # Non-ASCII means European/foreign grant IDs
-    if not stripped.isascii():
-        return False
-    # Must contain at least one digit
-    if not re.search(r"\d", stripped):
-        return False
-    # Starts with junk characters
-    if stripped[0] in "\"'#_":
-        return False
-    # Too many words -- it's a description, not an ID
-    if len(stripped.split()) > 4:
-        return False
-    # After the same cleanup update_funding does, should be alphanumeric
-    return stripped.replace("NIH", "").replace("-", "").replace(" ", "").isalnum()
+    Answers and misses are stored. After a failed request the remaining keys are left out.
+    """
+    by_project = {}
+    for key in keys:
+        if parts := _project_num(key):
+            # Every fiscal year of the project: the activity code if given, IC and serial number.
+            project = (parts["activity_code"] or "") + parts["ic_code"] + parts["serial_num"]
+            by_project.setdefault(project, []).append((key, parts))
 
-
-def update_funding(funding_id):
-    """Fetch the parent project for `funding_id` from NIH RePORTER."""
-    if not is_valid_nih_funding_id(funding_id):
-        logger.debug("INVALID FUNDING ID FOR %s", funding_id)
-        return None
-
-    funding_id = funding_id.replace("NIH", "")
-    # Remove dashes between alphanumeric segments (e.g. U01-HL -> U01HL)
-    # but keep the suffix dash before digits (e.g. -01, -01A1)
-    funding_id = re.sub(r"-(?=[A-Za-z])", "", funding_id)
-
-    data = []
-    offset = 0
-    count = 0
-    while True:
-        count += 1
-        params = {
-            "criteria": {"project_nums": [funding_id]},
-            "include_fields": [
-                "ProjectTitle",
-                "ApplId",
-                "SubprojectId",
-                "FiscalYear",
-                "Organization",
-                "ProjectNum",
-                "OrgCountry",
-                "ProjectNumSplit",
-                "PrincipalInvestigators",
-                "AllText",
-                "FullStudySection",
-                "ProjectStartDate",
-                "ProjectEndDate",
-                "FullFoa",
-                "ProgramOfficers",
-                "AwardAmount",
-                "AgencyIcFundings",
-                "AgencyIcAdmin",
-            ],
-            "offset": offset,
-            "limit": 500,
-            "sort_field": "fiscal_year",
-            "sort_order": "asc",
-        }
-        response = requests.post("https://api.reporter.nih.gov/v2/projects/search", json=params)
+    answered = {}
+    for projects in batched(sorted(by_project), _REPORTER_REQUEST_SIZE):
         try:
-            funding_data = response.json()
-        except Exception as e:
-            logger.error("ERROR for %s request, skipping: %s", count, e)
-            continue
-        if funding_data == ["Invalid project number"]:
-            logger.debug("INVALID PROJECT NUMBER FOR %s", funding_id)
-            return None
-        if funding_data["meta"]["total"] == 0:
-            logger.debug("NO RESULTS FOUND FOR %s", funding_id)
-            return None
-        data.extend(funding_data["results"])
-        offset += 500
-        if offset >= funding_data["meta"]["total"]:
+            rows = _reporter_search(list(projects))
+        except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+            # ValueError: not JSON; KeyError, TypeError: JSON without `meta` or `results`.
+            logger.warning("NIH RePORTER failed (%r); the batch's remaining grants are left as they are", error)
             break
+        by_serial = {}
+        for row in rows:
+            split = row.get("project_num_split") or {}
+            by_serial.setdefault((split.get("ic_code"), split.get("serial_num")), []).append(row)
+        for project in projects:
+            for key, parts in by_project[project]:
+                candidates = by_serial.get((parts["ic_code"], parts["serial_num"]), [])
+                row = _first_year_project([row for row in candidates if _matches(parts, row)])
+                answered[key] = build_funding_dict(row) if row else None
 
-    logger.debug("FOUND %s RESULTS FOR %s", len(data), funding_id)
-    year = data[0]["fiscal_year"]
-    parent = [obj for obj in data if obj["fiscal_year"] == year and obj["subproject_id"] is None]
+    if answered:
+        FUNDING_LOOKUP.put_many({key: grant for key, grant in answered.items() if grant})
+        FUNDING_LOOKUP.miss_many([key for key, grant in answered.items() if not grant])
+        found = sum(1 for grant in answered.values() if grant)
+        logger.info("NIH RePORTER: %s of %s project numbers found", found, len(answered))
+    return answered
 
-    if not parent:
-        logger.debug("NO PARENT PROJECT FOUND FOR %s", funding_id)
+
+def _matches(parts, row):
+    """True when RePORTER's `row` is the project, or the year of it, that `parts` names."""
+    split = row.get("project_num_split") or {}
+    return all(value is None or split.get(field) == value for field, value in parts.groupdict().items())
+
+
+def _first_year_project(rows):
+    """The project of the earliest fiscal year: the largest award, then a new application (type 1), then the first."""
+    if not rows:
         return None
-    if len(parent) == 1:
-        logger.debug("FOUND PARENT PROJECT FOR %s", funding_id)
-        return build_funding_dict(parent[0])
-
-    logger.debug("MULTIPLE PARENT PROJECTS FOUND FOR %s", funding_id)
-    parent = sorted(
-        (i for i in parent if i["award_amount"] is not None),
-        key=lambda x: x["award_amount"],
-        reverse=True,
-    )
-    if not parent:
-        logger.debug("NO PARENT PROJECTS WITH AWARD AMOUNT FOUND FOR %s", funding_id)
+    year = min(row["fiscal_year"] for row in rows)
+    first = [row for row in rows if row["fiscal_year"] == year]
+    if len(first) == 1:
+        return first[0]
+    awarded = [row for row in first if row.get("award_amount") is not None]
+    if not awarded:
         return None
+    largest = max(row["award_amount"] for row in awarded)
+    top = [row for row in awarded if row["award_amount"] == largest]
+    return next((row for row in top if row["project_num_split"].get("appl_type_code") == "1"), top[0])
 
-    largest_amount_parents = [i for i in parent if i["award_amount"] == parent[0]["award_amount"]]
-    if len(largest_amount_parents) == 1:
-        logger.debug("USING LARGEST AWARD AMOUNT PARENT FOR %s", funding_id)
-        return build_funding_dict(largest_amount_parents[0])
 
-    logger.debug("MULTIPLE PARENTS WITH LARGEST AMOUNT FOUND FOR %s", funding_id)
-    for large_parent in largest_amount_parents:
-        split = large_parent.get("project_num_split")
-        if split is not None and split["appl_type_code"] == "1":
-            logger.debug("USING PARENT WITH APPLICATION TYPE 1 FOR %s", funding_id)
-            return build_funding_dict(large_parent)
-    logger.debug("NO PARENT WITH APPLICATION TYPE 1 FOUND FOR %s, USING FIRST INDEX", funding_id)
-    return build_funding_dict(largest_amount_parents[0])
+def _reporter_search(project_nums):
+    """RePORTER's projects for `project_nums`, subprojects left out."""
+    rows = []
+    for offset in range(0, _REPORTER_MAX_RESULTS, _REPORTER_PAGE):
+        body = _reporter_post(
+            {
+                "criteria": {"project_nums": project_nums, "exclude_subprojects": True},
+                "include_fields": _REPORTER_FIELDS,
+                "offset": offset,
+                "limit": _REPORTER_PAGE,
+                # Unique per row. Pages sorted by fiscal_year repeat some rows and skip others.
+                "sort_field": "appl_id",
+                "sort_order": "asc",
+            }
+        )
+        total = body["meta"]["total"]
+        if total > _REPORTER_MAX_RESULTS and len(project_nums) > 1:
+            # Results past the 15,000th can't be paged to: search each half.
+            half = len(project_nums) // 2
+            return _reporter_search(project_nums[:half]) + _reporter_search(project_nums[half:])
+        rows += body["results"]
+        if offset + _REPORTER_PAGE >= total:
+            break
+    return rows
+
+
+def _reporter_post(body):
+    """RePORTER's JSON answer to `body`, retrying connection errors and 429/5xx (honoring Retry-After)."""
+    for attempt in range(1, _ATTEMPTS + 1):
+        time.sleep(_REPORTER_PAUSE)
+        try:
+            response = requests.post(REPORTER_URL, json=body, timeout=_TIMEOUT)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if attempt == _ATTEMPTS:
+                raise
+            reason, delay = type(error).__name__, _RETRY_SECONDS * attempt
+        else:
+            if response.status_code not in _RETRY_STATUSES or attempt == _ATTEMPTS:
+                response.raise_for_status()
+                return response.json()
+            reason, delay = f"HTTP {response.status_code}", _retry_after(response, _RETRY_SECONDS * attempt)
+        logger.warning("NIH RePORTER failed (%s); retrying in %ss", reason, delay)
+        time.sleep(delay)
+
+
+def _retry_after(response, default):
+    try:
+        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
+    except (KeyError, ValueError):
+        return default
 
 
 def build_funding_dict(funding_info):
@@ -312,9 +342,13 @@ def build_funding_dict(funding_info):
         funding_dict["name"] = project_title
 
     funders = []
+    admin = (funding_info.get("agency_ic_admin") or {}).get("name")
     for ic_funding in funding_info.get("agency_ic_fundings") or []:
+        # Some ICs have no name, e.g. RL (BRH) on 5U01FD007223-05.
+        if not ic_funding.get("name"):
+            continue
         standardized_funder_dict = standardize_funder(ic_funding["name"])
-        if standardized_funder_dict["name"] == funding_info.get("agency_ic_admin", {}).get("name"):
+        if standardized_funder_dict["name"] == admin:
             if employees := _build_employees(funding_info.get("program_officers")):
                 standardized_funder_dict["employee"] = employees
         funders.append(standardized_funder_dict)

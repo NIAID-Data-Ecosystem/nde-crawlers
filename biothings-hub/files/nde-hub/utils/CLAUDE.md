@@ -32,6 +32,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | EXTRACT | a request fails: connection errors, timeouts, 429 and 5xx after 4 attempts; other HTTP errors at once | record skipped; asked again after 1 hour |
 | EXTRACT | 3 consecutive service failures, or HTTP 403 | circuit open for 1 hour: records skipped, nothing stored |
 | Crossref funders | error | funder kept by name, not stored |
+| NIH RePORTER (funding) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | the batch's grants not yet answered: cached grants used whatever their age, otherwise left as they are; nothing stored for them |
 | PubMed ESummary, Crossref works (mdc) | a chunk fails | its papers added as DOI-only entries, not stored |
 | ClinicalTrials.gov (nctid) | fails 3 times, 10 s apart | cached designs used whatever their age; otherwise nothing added |
 | OLS (nctid) | error | name `NCIT Term <id>`, not stored |
