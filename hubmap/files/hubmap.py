@@ -96,10 +96,22 @@ INGEST_REPOSITORIES = {"ingest-pipeline", "ingest-validation-tools"}
 # A metadata key holding a protocol DOI: preparation_protocol_doi, library_construction_protocols_io_doi, ...
 PROTOCOL_KEY = re.compile(r"protocols?(_io)?_doi$")
 GITHUB_REPOSITORY = re.compile(r"https?://github\.com/+([^/\s]+)/([^/\s]+?)(?:\.git)?/*")
-# An antibody's imaging channel or dye ("Channel:0:1", "Cycle2_CH2", "Alexaflour 488", "Cy3 (mouse)")
-# rather than its target.
-CHANNEL_LABEL = re.compile(r"channel|cycle\s*\d|^ch\s*\d|alexa|fluor|\bcy\d|dylight|\batto\b|\bfitc\b", re.IGNORECASE)
-ANTIBODY_WORDS = re.compile(r"^anti[-\s]+|\s+antibody$", re.IGNORECASE)
+# An antibody's imaging channel or dye ("Channel:0:1", "Cycle2_CH2", "C12", "Alexaflour 488", "AF488", "9_Cy3",
+# "Cy3 (mouse)") rather than its target.
+CHANNEL_LABEL = re.compile(
+    r"channel|cycle\s*\d|^ch\s*\d|^c\d+$|alexa|fluor|(?<![a-z])af\s*\d{3}|(?<![a-z])cy\d|dylight|\batto\b|\bfitc\b",
+    re.IGNORECASE,
+)
+ANTIBODY_WORDS = re.compile(r"^anti[-\s]+|\s*antibody$", re.IGNORECASE)
+# An empty cell in a lab's antibodies file: "NA", "N/A", "#NA", "none".
+PANEL_PLACEHOLDER = re.compile(r"#?n/?a|none|null|-+", re.IGNORECASE)
+# The hgnc_symbol column holds a gene symbol ("PTPRC") in most panels, and HGNC ids in some
+# ("HGNC:8759", "HGNC:1675, HGNC:1673").
+HGNC_IDS = re.compile(r"(?:HGNC:\s*\d+[\s,;]*)+", re.IGNORECASE)
+# A panel row for a reagent or stain rather than a protein target ("Biotin", WGA, a lectin membrane stain).
+NOT_A_PROTEIN = re.compile(r"biotin|wga|dapi|hoechst(?:\s*\d+)?|draq\d|dsdna|blank\s*\d*|empty", re.IGNORECASE)
+# A UniProtKB accession, as https://www.uniprot.org/help/accession_numbers gives its format.
+UNIPROT_ACCESSION = re.compile(r"(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\d+)?")
 
 
 def format_size(size_bytes):
@@ -275,11 +287,19 @@ def get_publications():
     return by_dataset
 
 
+def _panel_text(value):
+    """A cell of a lab's antibodies file as text, or "" when it's empty or a placeholder ("NA", "N/A")."""
+    text = str(_first_text(value) or "").strip()
+    return "" if PANEL_PLACEHOLDER.fullmatch(text) else text
+
+
 def _antibody_variables(uuid):
     """'<target> protein abundance' for each antibody in a dataset's panel, from the entity API.
 
-    The target is the lab's antibody name or channel when it names one, otherwise the UniProt
-    accession every panel entry has.
+    The target is the lab's antibody name; else its channel, when that names the target rather than a
+    dye or channel number; else the gene symbol; else the UniProt accession. Only a well-formed
+    accession is linked to UniProt. Rows with neither a name nor an accession, and reagent or stain
+    rows ("Biotin", "DAPI"), are skipped.
     """
     try:
         resp = requests.get(ENTITY_API.format(uuid), timeout=60)
@@ -292,23 +312,25 @@ def _antibody_variables(uuid):
     for antibody in _ensure_list(antibodies):
         if not isinstance(antibody, dict):
             continue
-        if not (accession := re.split(r"[\s,;]+", str(antibody.get("uniprot_accession_number") or "").strip())[0]):
-            continue
-        target = ANTIBODY_WORDS.sub("", str(_first_text(antibody.get("antibody_name")) or "")).strip()
-        channel = str(_first_text(antibody.get("channel_id")) or "").strip()
-        if not target and channel and not CHANNEL_LABEL.search(channel):
+        accession = re.split(r"[\s,;]+", _panel_text(antibody.get("uniprot_accession_number")))[0]
+        if not UNIPROT_ACCESSION.fullmatch(accession):
+            accession = ""
+        target = ANTIBODY_WORDS.sub("", _panel_text(antibody.get("antibody_name"))).strip()
+        channel = _panel_text(antibody.get("channel_id"))
+        if not target and not CHANNEL_LABEL.search(channel):
             target = channel
-        name = f"{target or accession} protein abundance"
-        variables.setdefault(
-            name.casefold(),
-            {
-                "@type": "DefinedTerm",
-                "name": name,
-                "identifier": accession,
-                "inDefinedTermSet": "UniProt",
-                "url": f"https://www.uniprot.org/uniprotkb/{accession}",
-            },
-        )
+        symbol = _panel_text(antibody.get("hgnc_symbol"))
+        if not target and not HGNC_IDS.fullmatch(symbol):
+            target = symbol
+        target = target or accession
+        if not target or NOT_A_PROTEIN.fullmatch(target):
+            continue
+        variable = {"@type": "DefinedTerm", "name": f"{target} protein abundance"}
+        if accession:
+            variable["identifier"] = accession
+            variable["inDefinedTermSet"] = "UniProt"
+            variable["url"] = f"https://www.uniprot.org/uniprotkb/{accession}"
+        variables.setdefault(variable["name"].casefold(), variable)
     return list(variables.values())
 
 
@@ -1052,13 +1074,16 @@ def parse_datasets(datasets, collections=None, publications=None):
 
         # "RNA", "Protein", "Nucleic acid + protein"
         analyte_class = _first_text(metadata.get("analyte_class")) or _first_text(dataset_metadata.get("analyte_class"))
-        if analyte_class:
-            analytes = [part.strip() for part in str(analyte_class).split(" + ") if part.strip()]
+        analytes = [part.strip() for part in str(analyte_class or "").split(" + ") if part.strip()]
+        if analytes:
             output["variableMeasured"] = [
                 {"@type": "DefinedTerm", "name": f"{analyte[:1].upper()}{analyte[1:]}"} for analyte in analytes
             ]
-        # The proteins a multiplexed imaging dataset's antibody panel targets.
-        if uuid and (dataset_metadata.get("number_of_antibodies") or dataset_metadata.get("antibodies_path")):
+        # The proteins a multiplexed imaging dataset's antibody panel targets. Autofluorescence datasets
+        # ("Endogenous fluorophore") have an antibodies file too, of placeholder rows or another dataset's panel.
+        has_panel = dataset_metadata.get("number_of_antibodies") or dataset_metadata.get("antibodies_path")
+        measures_protein = not analytes or any(analyte.casefold() == "protein" for analyte in analytes)
+        if uuid and has_panel and measures_protein:
             if antibody_variables := _antibody_variables(uuid):
                 output["variableMeasured"] = output.get("variableMeasured", []) + antibody_variables
 
