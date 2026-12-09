@@ -375,7 +375,7 @@ def parse_sample(sample):
             if is_null(value):
                 continue
 
-            if key in ("host", "host species"):
+            if key in ("host", "host species", "natural_host"):
                 clean_value, host_taxid = _split_taxonomy_id_bracket(value)
                 host_entry = {"@type": "DefinedTerm", "name": clean_value}
                 if host_taxid:
@@ -515,8 +515,6 @@ def parse_sample(sample):
                 )
             elif key == "sample_volume_or_weight_for_dna_extraction":
                 insert_value(output, "sampleQuantity", parse_value_unit(value))
-            elif key == "natural_host":
-                insert_value(output, "species", parse_ontology_term(value))
             elif key == "sample_collection_method":
                 insert_value(output, "collectionMethod", value)
             elif key == "height":
