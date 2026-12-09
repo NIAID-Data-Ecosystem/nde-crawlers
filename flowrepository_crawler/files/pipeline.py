@@ -36,7 +36,6 @@ class FlowRepositoryItemProcessorPipeline:
         url = item.pop("url")
         updated_at = item.pop("updated_at", None)
         download_url = item.pop("download_url", None)
-        project = item.pop("project", None)
         # convert keys that are not organizations or manuscripts
         for key, value in item.items():
             if key != "Organizations:" and key != "Manuscripts:":
@@ -154,9 +153,6 @@ class FlowRepositoryItemProcessorPipeline:
             }
             if output.get("dateModified"):
                 output["distribution"]["dateModified"] = output["dateModified"]
-
-        if project:
-            output["isPartOf"] = {"@type": "CreativeWork", "name": project}
 
         if keywords := item.pop("Keywords:", None):
             keywords = keywords.strip("[]").split("] [")
