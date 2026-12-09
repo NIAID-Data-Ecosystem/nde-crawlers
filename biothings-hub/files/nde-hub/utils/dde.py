@@ -61,7 +61,7 @@ def process_csv_data(csv_content):
 
 @cache
 def load_properties():
-    """Fetch (once per upload) the ontology-per-property table."""
+    """Fetch (once per worker process) the ontology-per-property table."""
     properties = process_csv_data(requests.get(PROPERTIES_CSV_URL).text)
     logger.info("Loaded DDE term sets for %s properties", len(properties))
     return properties
@@ -95,7 +95,12 @@ def health_condition_func(health_condition, term_set):
         return _health_condition_cache[key]
 
     if term_set in HEALTH_CONDITION_TERM_SETS:
-        if result := query_condition(health_condition.get("name")):
+        try:
+            result = query_condition(health_condition.get("name"))
+        except requests.RequestException as error:
+            logger.warning("Ontology lookup failed for %s: %s", health_condition.get("name"), error)
+            result = None
+        if result:
             health_condition.update(result)
             health_condition.update(_curated_by())
             _health_condition_cache[key] = health_condition

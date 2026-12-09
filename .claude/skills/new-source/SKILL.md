@@ -167,7 +167,7 @@ Three files:
 
 ### 7. Standardizers
 
-`@nde_upload_wrapper` (in [biothings-hub/files/nde-hub/utils/pipeline.py](biothings-hub/files/nde-hub/utils/pipeline.py)) runs the same pipeline for every source. Each stage checks the records in front of it — and, for the curated-file stages, whether that source has a lookup file on disk — and skips itself if there is nothing to do. Uploaders do not import or call these.
+`@nde_upload_wrapper` (in [biothings-hub/files/nde-hub/utils/pipeline.py](biothings-hub/files/nde-hub/utils/pipeline.py)) runs the same pipeline for every source. Each stage checks the records in front of it — and, for the curated-file stages, whether that source has a lookup file on disk; for `mdc`, whether its lookup collection is loaded — and skips itself if there is nothing to do. Uploaders do not import or call these.
 
 | Stage | Runs when a record has | What it does |
 |---|---|---|
@@ -180,6 +180,7 @@ Three files:
 | `additional_type` | an `isBasedOn` or `hasPart` `additionalType` **and** `utils/additional_type_lookup/<source>.tsv` | Maps the repository's labels to ontology DefinedTerms; drops `DELETE` labels |
 | `topic_category` | `/data/nde-hub/topic_categories/<source>.json` | Adds curated EDAM topics |
 | `disambiguating_description` | `/data/nde-hub/disambiguating_descriptions/<source>.csv` | Adds the curated summary (ImmPort's CSV is refreshed from the "GPT Summary Generation" sheet; the others are local only) |
+| `mdc` | `@type` `Dataset` **and** a loaded `mdc` lookup collection (the `mdc` hub source) | Make Data Count links: Primary papers → `citation` (only when the record has none), Secondary → `citedBy`, and a reuse `interactionStatistic`. Needs the `article_ids_doi` collection when a Dataset has links |
 | `lineage` | always | `_meta.lineage` for the taxonomy browser |
 | `corrections` | always | Curated `sourceOrganization` corrections, matched by record `_id` or funding identifier |
 | `catalog_identifier` | `includedInDataCatalog` | Sets each catalog's `identifier` to its short ResourceCatalog identifier (e.g. `immport`) from `utils/catalog_identifier_lookup.tsv`, keyed by catalog `name`. A new catalog name needs a row there; the identifier comes from the RepoMetaCuration sheet |
@@ -190,7 +191,7 @@ The pipeline collects repository-wide statistics for every active stage (`Pipeli
 
 Two optional settings on the uploader change the pipeline:
 
-- `post_process(self, doc)` — the source's last word on a record, after every stage but before `lineage`, `corrections` and `catalog_identifier`. Return the document, or `None` to drop it. Use it for source-specific fixups or filtering (see [bei](biothings-hub/files/nde-hub/hub/dataload/sources/bei/uploader.py), [pdb](biothings-hub/files/nde-hub/hub/dataload/sources/pdb/uploader.py), [covid_radx](biothings-hub/files/nde-hub/hub/dataload/sources/covid_radx/uploader.py)).
+- `post_process(self, doc)` — the source's last word on a record, after every stage but before `mdc`, `lineage`, `corrections` and `catalog_identifier`. Return the document, or `None` to drop it. Use it for source-specific fixups or filtering (see [bei](biothings-hub/files/nde-hub/hub/dataload/sources/bei/uploader.py), [pdb](biothings-hub/files/nde-hub/hub/dataload/sources/pdb/uploader.py), [covid_radx](biothings-hub/files/nde-hub/hub/dataload/sources/covid_radx/uploader.py)).
 - `skip_stages = ("descriptions",)` — opt out of a stage. Use it when a source's volume makes a stage's per-record API calls impractical, not to express a metadata decision.
 
 **When to override `load_data`:** only when the records don't come straight out of `data.ndjson` — a custom parser ([ncbi_geo](biothings-hub/files/nde-hub/hub/dataload/sources/ncbi_geo/gse_uploader.py)), per-file jobs ([biostudies](biothings-hub/files/nde-hub/hub/dataload/sources/biostudies/uploader.py)), or source-restricted curation ([dde](biothings-hub/files/nde-hub/hub/dataload/sources/dde/uploader.py), [vivli](biothings-hub/files/nde-hub/hub/dataload/sources/vivli/uploader.py)). Then keep `@nde_upload_wrapper` on it and yield plain dicts:

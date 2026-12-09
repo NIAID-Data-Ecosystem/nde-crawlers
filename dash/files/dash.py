@@ -146,21 +146,15 @@ def parse_study_info(study_info):
                 if url is not None and validators.url(url):
                     if "pubmed" in url:
                         pmids.append(url.split("/")[-1])
-                    elif "PMC" in url:
-                        pmc_regex = re.compile(r"PMC\d+")
-                        pmcids.append(pmc_regex.search(url).group(0))
+                    elif pmc := re.search(r"PMC\d+", url):
+                        pmcids.append(pmc.group(0))
                     else:
                         citation_dict["url"] = url
-            if len(pmcids) > 0:
-                url = f'https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/?ids={",".join(pmcids)}&format=json'
-                try:
-                    data = requests.get(url).json()
-                    pmcids = [obj["pmid"] for obj in data["records"]]
-                except Exception:
-                    logger.error(f'PMC ID conversion failed for {study_dict["name"]}')
-                pmids.extend(pmcids)
-            if len(pmids) > 0:
+            if pmids:
                 study_dict["pmids"] = ",".join(pmids)
+            # The hub's citations stage resolves PMC ids to PMIDs.
+            if pmcids:
+                study_dict["pmcs"] = ",".join(pmcids)
 
     if bool(citation_dict):
         study_dict["citation"] = citation_dict

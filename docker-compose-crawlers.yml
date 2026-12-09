@@ -258,8 +258,6 @@ services:
     build:
       context: ndex
       dockerfile: Dockerfile
-      args:
-        buildtime_variable: ${NDEX_EMAIL}
     volumes:
       - data:/data
   node-crawler:
