@@ -1,6 +1,5 @@
 import json
 import logging
-import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -70,23 +69,6 @@ def with_oai_retries(call):
             delay = OAI_RETRY_DELAY * 2 ** (attempt - 1)
             logger.warning(f"OAI-PMH request failed: {e!r}. Retrying in {delay}s ({attempt}/{OAI_MAX_ATTEMPTS})")
             time.sleep(delay)
-
-
-def format_size(size_bytes):
-    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
-    try:
-        size = float(size_bytes)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(size) or size <= 0:
-        return None
-    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
-        if size < 1000 or unit == "PB":
-            break
-        size /= 1000
-    if unit == "bytes":
-        return f"{int(size)} bytes"
-    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def parse():
@@ -190,9 +172,8 @@ def parse():
                     if content_details := file.get("content_details"):
                         if content_type := content_details.get("content_type"):
                             distribution_obj["encodingFormat"] = content_type
-                        # content_details.size is in bytes.
-                        if content_size := format_size(content_details.get("size")):
-                            distribution_obj["contentSize"] = content_size
+                        if size := content_details.get("size"):
+                            distribution_obj["contentSize"] = size
                         if created_date := content_details.get("created_date"):
                             distribution_obj["dateModified"] = parser.parse(created_date).strftime("%Y-%m-%d")
                         if download_url := content_details.get("download_url"):
