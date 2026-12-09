@@ -181,33 +181,22 @@ class FlowRepositoryItemProcessorPipeline:
 
         # format the description
         description = ""
-        # Do not include these in the description or funding; compared without a trailing "."
-        none_list = [
-            "none",
-            "n/a",
-            "na",
-            "n.a",
-            "-",
-            "non",
-            "not disclosed",
-            "see linked paper",
-            "see manuscript",
-            "see linked manuscript",
-        ]
+        # Do not include these in the description
+        none_list = ["none", "n/a", "see linked paper", "not disclosed"]
         if purpose := item.pop("Purpose:", None):
-            if purpose.rstrip(".").casefold() not in none_list:
+            if purpose.casefold() not in none_list:
                 description = description + purpose
 
         if conclusion := item.pop("Conclusion:", None):
-            if conclusion.rstrip(".").casefold() not in none_list:
+            if conclusion.casefold() not in none_list:
                 description = description + "\nConclusion: \n" + conclusion
 
         if notes := item.pop("Comments:", None):
-            if notes.rstrip(".").casefold() not in none_list:
+            if notes.casefold() not in none_list:
                 description = description + "\n Notes: \n" + notes
 
         if qc := item.pop("Quality control:", None):
-            if qc.rstrip(".").casefold() not in none_list:
+            if qc.casefold() not in none_list:
                 description = description + " " + qc
 
         if description:
@@ -215,7 +204,7 @@ class FlowRepositoryItemProcessorPipeline:
 
         # TODO Funding is under one string and there's no clear delimiter. We will keep it as if its only one funder for now.
         if funding := item.pop("Funding:", None):
-            if funding.rstrip(".").casefold() not in none_list:
+            if funding.casefold() not in none_list:
                 output["funding"] = {"@type": "MonetaryGrant", "description": funding}
 
         # pop unneeded values
