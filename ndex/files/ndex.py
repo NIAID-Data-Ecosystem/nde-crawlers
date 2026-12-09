@@ -238,10 +238,7 @@ def process_reference(ref: str) -> tuple:
         r"(?:https?://(?:dx\.)?(?:doi\.org)/)?(10\.\d{4,9}/[-._;()/:A-Z0-9%]+)", clean_ref, re.IGNORECASE
     )
     if doi_match:
-        doi = doi_match.group(1)
-        # drop trailing punctuation and an unmatched closing parenthesis, e.g. "(Doi: 10.1093/brain/awae272)"
-        while doi[-1] in ".;" or (doi[-1] == ")" and doi.count(")") > doi.count("(")):
-            doi = doi[:-1]
+        doi = doi_match.group(1).rstrip(".;")
         logger.info(f"Found DOI: {doi}")
 
     # Look for any other URLs in the cleaned reference.
