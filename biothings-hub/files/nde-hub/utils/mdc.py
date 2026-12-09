@@ -1,8 +1,8 @@
 """Article→dataset citations from Make Data Count (MDC).
 
 Runs for Dataset records once the `mdc` source is uploaded. A
-record's `_id`, `identifier` and `doi`, and its URL for SRA accessions, are
-looked up in the source's collection:
+record's `_id`, `identifier` and `doi`, its URL for SRA accessions, and the
+Zenodo versions in its `sameAs` are looked up in the source's collection:
 
   * Primary papers are added to `citation` when the record has none,
   * Secondary (reuse) papers are added to `citedBy`,
@@ -49,6 +49,8 @@ ACCESSION_REPOSITORIES = frozenset(
 # GenBank/ENA/DDBJ rows are kept for SRA studies and runs only.
 SRA_REPOSITORY = "GenBank/ENA/DDBJ"
 SRA_ACCESSION = re.compile(r"[SED]R[PXRS]\d+", re.IGNORECASE)
+# A Zenodo record's versions, listed in `sameAs`; MDC links many datasets by a version DOI.
+ZENODO_RECORD = re.compile(r"https?://zenodo\.org/records?/(\d+)")
 
 EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 CROSSREF_URL = "https://api.crossref.org/works"
@@ -157,13 +159,16 @@ def dataset_key(value):
 
 
 def record_keys(doc):
-    """Lookup keys of a record: its `_id`, identifiers, DOIs and SRA accession URL."""
+    """Lookup keys of a record: its `_id`, identifiers, DOIs, SRA accession URL and Zenodo version DOIs."""
     keys = {dataset_key(value) for value in [doc.get("_id"), *as_list(doc.get("identifier")), *as_list(doc.get("doi"))]}
     for url in as_list(doc.get("url")):
         if isinstance(url, str):
             segment = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
             if SRA_ACCESSION.fullmatch(segment):
                 keys.add(segment.casefold())
+    for url in as_list(doc.get("sameAs")):
+        if isinstance(url, str) and (match := ZENODO_RECORD.fullmatch(url.strip())):
+            keys.add(f"10.5281/zenodo.{match.group(1)}")
     keys.discard(None)
     return keys
 
