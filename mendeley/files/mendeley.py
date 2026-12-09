@@ -151,17 +151,14 @@ def parse():
                         author_obj["familyName"] = last_name
                     if first_name and last_name:
                         author_obj["name"] = first_name + " " + last_name
-                    if orcid_id := (contributor.get("orcid_id") or "").strip():
-                        author_obj["identifier"] = (
-                            orcid_id if orcid_id.startswith("http") else "https://orcid.org/" + orcid_id
-                        )
+                    # orcid_id is a bare ORCID iD; ror_id is a full ROR URL.
+                    if orcid_id := contributor.get("orcid_id"):
+                        author_obj["identifier"] = "https://orcid.org/" + orcid_id
                     institution = contributor.get("institution") or {}
                     if institution_name := institution.get("name"):
                         author_obj["affiliation"] = {"@type": "Organization", "name": institution_name}
-                        if ror_id := (institution.get("ror_id") or "").strip():
-                            author_obj["affiliation"]["identifier"] = (
-                                ror_id if ror_id.startswith("http") else "https://ror.org/" + ror_id
-                            )
+                        if ror_id := institution.get("ror_id"):
+                            author_obj["affiliation"]["identifier"] = ror_id
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
