@@ -88,7 +88,7 @@ class FlowRepositoryItemProcessorPipeline:
         if author_name := item.pop("Primary researcher:", None):
             author = {"@type": "Person", "name": author_name}
             # if there is a Primary research then attach aff names
-            if aff_names := item.pop("Organizations:", None):
+            if aff_names := [name for name in item.pop("Organizations:", None) or [] if name != "None"]:
                 affiliations = []
                 for aff_name in aff_names:
                     affiliation = {"@type": "Organization", "name": aff_name}
