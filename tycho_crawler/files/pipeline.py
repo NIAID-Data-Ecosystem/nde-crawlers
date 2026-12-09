@@ -339,7 +339,8 @@ class TychoItemProcessorPipeline:
                             f_list.append(f)
                 if f_list:
                     grant["funder"] = f_list
-                if len(grant) > 1:
+                # DATS repeats some grants (e.g. KH.20927009)
+                if len(grant) > 1 and grant not in grants:
                     grants.append(grant)
 
             if grants:
