@@ -159,15 +159,14 @@ def record_generator():
         if release_policy := _record_dict["attributes"].pop("release_policy"):
             _record_dict["usageInfo"] = {"@type": "CreativeWork", "description": _strip_tags(release_policy)}
 
-        # tablexs.Contacts
-        _record_dict["author"] = [
-            {
-                "@type": "Person",
-                "name": _dict.pop("contact_name"),
-                "affiliation": {"@type": "Organization", "name": str(_dict.pop("affiliation"))},
-            }
-            for _dict in _record_dict["tables"]["Contacts"]
-        ]
+        # tables.Contacts; empty affiliations are omitted
+        authors = []
+        for _dict in _record_dict["tables"]["Contacts"]:
+            author = {"@type": "Person", "name": _dict.pop("contact_name")}
+            if affiliation := (_dict.pop("affiliation") or "").strip():
+                author["affiliation"] = {"@type": "Organization", "name": affiliation}
+            authors.append(author)
+        _record_dict["author"] = authors
 
         date_updated = _version_date(_record_dict["attributes"]["version"])
 
