@@ -27,9 +27,6 @@ _PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 # comes out different between the two parses.
 _DATE_DEFAULTS = (datetime(2000, 1, 1), datetime(2001, 2, 2))
 
-# grant_information: "<grant title> (<grant number>)".
-_GRANT = re.compile(r"(?P<name>.*?)\s*\((?P<identifier>[^()]*\d[^()]*)\)")
-
 _CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov/"
 
 _ACTT_STUDY = {
@@ -92,19 +89,6 @@ def _temporal_coverage(study):
     if not interval:
         return None
     return {"@type": "TemporalInterval", "temporalType": "study date", **interval}
-
-
-def _grant(grant_information):
-    """A MonetaryGrant from grant_information, or None."""
-    text = (grant_information or "").strip()
-    if not text:
-        return None
-    if match := _GRANT.fullmatch(text):
-        grant = {"@type": "MonetaryGrant", "identifier": match["identifier"].strip()}
-        if name := match["name"].strip():
-            grant["name"] = name
-        return grant
-    return {"@type": "MonetaryGrant", "name": text}
 
 
 def _actt_links(nct_number):
@@ -179,12 +163,8 @@ def parse():
         result["temporalCoverage"] = _temporal_coverage(study)
 
         result["additionalType"] = study.get("data_available")
-        funding = []
         if creator := study.get("creator"):
-            funding.append({"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": creator}})
-        if grant := _grant(study.get("grant_information")):
-            funding.append(grant)
-        result["funding"] = funding
+            result["funding"] = [{"@type": "MonetaryGrant", "funder": {"@type": "Organization", "name": creator}}]
         if nct_number and nct_number != "N/A":
             result["nctid"] = nct_number
         if condition := study.get("condition"):
