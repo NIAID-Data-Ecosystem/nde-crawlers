@@ -1,6 +1,5 @@
 import datetime
 import logging
-import os
 import re
 
 import ndex2.client as nc
@@ -154,53 +153,21 @@ def strip_html_tags(text: str) -> str:
     return re.sub(r"<[^>]*>", "", text)
 
 
-def convert_to_pmid(identifier: str) -> str:
-    """
-    Given an identifier (PMID, DOI, or URL), use the NCBI ID Converter API
-    to convert it to a PMID if possible.
-
-    If the identifier is already numeric (assumed to be a PMID), it's returned as is.
-    """
-    # If already a numeric PMID, return it
-    if identifier.isdigit():
-        return identifier
-
-    base_url = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
-    email = os.environ.get("NDEX_EMAIL")
-    params = {"ids": identifier, "format": "json", "tool": "niaid-data-ecosystem", "email": email}
-    try:
-        logger.info(f"Converting identifier {identifier} to PMID")
-        response = requests.get(base_url, params=params, timeout=10)
-        if response.status_code == 200:
-            data = response.json()
-            records = data.get("records", [])
-            logger.info(f"Received {len(records)} records for identifier {identifier}")
-            if records:
-                logger.info(f"Records: {records}")
-                # The API returns a list of records; we take the first one.
-                record = records[0]
-                pmid = record.get("pmid")
-                if pmid:
-                    logger.info(f"Converted {identifier} to PMID: {pmid}")
-                    return str(pmid)
-    except Exception as e:
-        print(f"Error converting identifier {identifier}: {e}")
-    return None
-
-
 def process_reference(ref: str) -> tuple:
     """
-    Processes a reference string to extract identifiers and converts them
-    to PMIDs (if possible). Also extracts any extra URL or non-PubMed identifiers.
-    If no identifier matches are found but there is still text remaining (after
-    stripping any HTML), then that text is returned as a description.
+    Extracts identifiers from a reference string. The hub's citations stage
+    resolves PMC ids and citation DOIs to PMIDs.
 
     Returns a tuple of:
       - PMIDs (as a comma-separated string)
+      - PMC ids (as a comma-separated string)
+      - DOI (if any)
       - Extra URL found (if any)
       - A fallback description (if no identifiers/URLs were found)
     """
     pmid_set = set()
+    pmc_set = set()
+    doi = None
     extra_url = None
     logger.info(f"Processing reference: {ref}")
 
@@ -220,11 +187,8 @@ def process_reference(ref: str) -> tuple:
         r'href=["\']https?://(?:www\.)?ncbi\.nlm\.nih\.gov/pmc/articles/PMC(\d+)(?:/?)["\']', ref, re.IGNORECASE
     )
     if pmc_url_match:
-        found_pmcid = pmc_url_match.group(1)
-        logger.info(f"Found PMC URL PMCID: {found_pmcid}")
-        pmid_from_pmcid = convert_to_pmid(found_pmcid)
-        if pmid_from_pmcid:
-            pmid_set.add(pmid_from_pmcid)
+        logger.info(f"Found PMC URL PMCID: PMC{pmc_url_match.group(1)}")
+        pmc_set.add(f"PMC{pmc_url_match.group(1)}")
 
     # Strip HTML tags from the reference
     clean_ref = re.sub(r"<[^>]+>", "", ref)
@@ -239,22 +203,16 @@ def process_reference(ref: str) -> tuple:
     # Look for a textual PMCID.
     pmcid_match = re.search(r"PMCID[:\s]*PMC(\d+)", clean_ref, re.IGNORECASE)
     if pmcid_match:
-        found_pmcid = pmcid_match.group(1)
-        logger.info(f"Found textual PMCID: {found_pmcid}")
-        pmid_from_pmcid = convert_to_pmid(found_pmcid)
-        if pmid_from_pmcid:
-            pmid_set.add(pmid_from_pmcid)
+        logger.info(f"Found textual PMCID: PMC{pmcid_match.group(1)}")
+        pmc_set.add(f"PMC{pmcid_match.group(1)}")
 
     # Look for a DOI (allowing for URL-encoded characters and optional dx.).
     doi_match = re.search(
         r"(?:https?://(?:dx\.)?(?:doi\.org)/)?(10\.\d{4,9}/[-._;()/:A-Z0-9%]+)", clean_ref, re.IGNORECASE
     )
     if doi_match:
-        found_doi = doi_match.group(1)
-        logger.info(f"Found DOI: {found_doi}")
-        pmid_from_doi = convert_to_pmid(found_doi)
-        if pmid_from_doi:
-            pmid_set.add(pmid_from_doi)
+        doi = doi_match.group(1)
+        logger.info(f"Found DOI: {doi}")
 
     # Look for any other URLs in the cleaned reference.
     url_match = re.search(r'(https?://[^\s"<]+)', clean_ref, re.IGNORECASE)
@@ -267,12 +225,12 @@ def process_reference(ref: str) -> tuple:
 
     # If no identifiers or URLs were found, use the remaining cleaned reference as a description.
     description = ""
-    if not pmid_set and not extra_url:
+    if not pmid_set and not pmc_set and not extra_url:
         remaining_text = clean_ref.strip()
         if remaining_text:
             description = remaining_text
 
-    return ",".join(sorted(pmid_set)), extra_url, description
+    return ",".join(sorted(pmid_set)), ",".join(sorted(pmc_set)), doi, extra_url, description
 
 
 def process_networks(networks, valid_network_ids):
@@ -383,17 +341,28 @@ def process_networks(networks, valid_network_ids):
             output["species"] = species_list
 
         if reference := get_value("reference"):
-            pmids, extra_url, desc = process_reference(reference)
+            pmids, pmcs, doi, extra_url, desc = process_reference(reference)
             if pmids:
                 output["pmids"] = pmids
+            if pmcs:
+                output["pmcs"] = pmcs
+            citations = []
+            if doi:
+                citations.append({"@type": "ScholarlyArticle", "doi": doi})
             if extra_url:
-                output["citation"] = {
-                    "@type": "CreativeWork",
-                    "url": extra_url,
-                    "description": f"{output['name']} is found accessible at {extra_url}",
-                }
+                citations.append(
+                    {
+                        "@type": "CreativeWork",
+                        "url": extra_url,
+                        "description": f"{output['name']} is found accessible at {extra_url}",
+                    }
+                )
+            elif desc and doi:
+                citations[0]["description"] = desc
             elif desc:
-                output["citation"] = {"@type": "CreativeWork", "description": desc}
+                citations.append({"@type": "CreativeWork", "description": desc})
+            if citations:
+                output["citation"] = citations if len(citations) > 1 else citations[0]
 
         # Process other related fields (still added as isRelatedTo)
         is_related_to_list = []
