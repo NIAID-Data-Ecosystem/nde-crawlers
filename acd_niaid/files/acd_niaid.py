@@ -27,9 +27,6 @@ _PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 # comes out different between the two parses.
 _DATE_DEFAULTS = (datetime(2000, 1, 1), datetime(2001, 2, 2))
 
-# An ISO date at year, month or day precision, with an optional time part.
-_ISO_DATE = re.compile(r"(\d{4}(?:-\d{2}){0,2})(?:T.*)?")
-
 # grant_information: "<grant title> (<grant number>)".
 _GRANT = re.compile(r"(?P<name>.*?)\s*\((?P<identifier>[^()]*\d[^()]*)\)")
 
@@ -85,27 +82,12 @@ def _to_iso_date(value):
     return first.date().isoformat()
 
 
-def _to_partial_iso_date(value):
-    """The date part of an ISO date or timestamp, at its own precision ("2019", "2019-05", "2019-05-01"), or None."""
-    value = str(value or "").strip()
-    if not value:
-        return None
-    if match := _ISO_DATE.fullmatch(value):
-        try:
-            dateutil.parser.isoparse(match.group(1))
-            return match.group(1)
-        except ValueError:
-            pass
-    logger.warning("Not an ISO date: %r", value)
-    return None
-
-
 def _temporal_coverage(study):
     """The study's start and completion dates as a TemporalInterval, or None."""
     interval = {}
-    if start := _to_partial_iso_date(study.get("study_start_date")):
+    if start := _to_iso_date(study.get("study_start_date")):
         interval["startDate"] = start
-    if end := _to_partial_iso_date(study.get("study_completion_date")):
+    if end := _to_iso_date(study.get("study_completion_date")):
         interval["endDate"] = end
     if not interval:
         return None
