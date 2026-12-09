@@ -416,6 +416,10 @@ def build_doc(content, record_id, types, missing_types):
         elif right_uri:
             output["license"] = right_uri
 
+    # creativeWorkStatus: the depositor marked the record as replaced by another
+    if root.find(f".//{NS}relatedIdentifier[@relationType='IsObsoletedBy']") is not None:
+        output["creativeWorkStatus"] = "Retired"
+
     # citation, citedBy, isBasedOn, isBasisFor, hasPart
     related = {}
     pmids = []
