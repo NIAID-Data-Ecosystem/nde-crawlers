@@ -95,7 +95,12 @@ def health_condition_func(health_condition, term_set):
         return _health_condition_cache[key]
 
     if term_set in HEALTH_CONDITION_TERM_SETS:
-        if result := query_condition(health_condition.get("name")):
+        try:
+            result = query_condition(health_condition.get("name"))
+        except requests.RequestException as error:
+            logger.warning("Ontology lookup failed for %s: %s", health_condition.get("name"), error)
+            result = None
+        if result:
             health_condition.update(result)
             health_condition.update(_curated_by())
             _health_condition_cache[key] = health_condition

@@ -91,7 +91,7 @@ Order rules, from the comment above `STAGES`:
 | # | Stage → entry point | Runs on a batch when a record has | Lookup data | Does |
 |---|---|---|---|---|
 | 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species and diseases the record's text mentions; removes `pmids` and `pmcs` |
-| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces grants found in `nih_grants`; names the funders of grants without an identifier through Crossref |
+| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces grants found in `nih_grants`; names the funders of grants without an identifier, other than PubMed grants, through Crossref |
 | 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Replaces values with cached standard terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
 | 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description`, and no taxonomy or no `healthCondition` ² | — | Mines the description with EXTRACT; keeps mentions that match a UniProt taxon or an ontology term |
 | 5 | [`measurement_technique`](measurement_technique.py) → `process_measurement_technique` | `measurementTechnique` | `<source>.csv` † | Replaces repository technique names with curated terms; `DELETE` drops a name; a `Field` column routes a name to `keywords` or another field |
@@ -117,7 +117,7 @@ Order rules, from the comment above `STAGES`:
 | `citation` | citations, mdc | citations appends the PubMed citation, merges the record's own entry for the same paper (DOI or PMID match) into it, without `fromPMID`, and drops non-object entries; mdc appends Primary papers when the record has no citation |
 | `citedBy` | mdc | Secondary papers appended; removed again when the record gains more than 300 and its BSON exceeds 15 MiB |
 | `interactionStatistic` | mdc | one reuse counter appended when the record has Secondary links |
-| `funding` | citations, funding | citations appends PubMed grants; funding replaces grants found in `nih_grants` and names funders through Crossref |
+| `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces grants found in `nih_grants` and names other funders through Crossref |
 | `species`, `infectiousAgent` | citations, terms, descriptions | citations adds PubTator taxa; terms standardizes and moves values by classification; descriptions adds EXTRACT taxa |
 | `healthCondition` | citations, terms, descriptions | citations adds PubTator diseases; terms replaces values found in `health_condition_terms`; descriptions adds EXTRACT diseases and removes incompatible uncurated ones |
 | `measurementTechnique` | measurement_technique, nctid | names replaced by curated terms; NCIT terms appended |
@@ -216,20 +216,20 @@ flowchart LR
 | `mesh_names` | MeSH id | names, preferred first | citations | citations | miss: ESearch reports the id not found; asked again after 90 days |
 | `pubtator_species_terms` | mention ᴺ | species term | citations | citations, terms | — |
 | `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | — |
-| `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; permanent |
-| `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; permanent |
+| `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; asked again after 90 days |
+| `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; asked again after 90 days |
 | `extract_species`, `extract_disease` | record `_id`, lower-cased | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour |
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | permanent |
 | `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | permanent |
-| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | `funding.update_sqlite_db`, `migrate_caches` | funding | — |
+| `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
+| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | `funding.update_sqlite_db` | funding | — |
 | `crossref_funders` | funder name | `Organization` | `funding.standardize_funder` (funding, citations) | same | a name with no match is stored as a name-only answer; errors are not stored |
-| `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | — |
-| `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | — |
+| `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | fetched again after 365 days |
+| `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | fetched again after 365 days |
 | `trial_designs` | NCT id | `designModule` | nctid | nctid | fetched again after 30 days; older rows used when ClinicalTrials.gov fails or leaves the trial out |
 | `ncit_names` | NCIT IRI | label | nctid | nctid | failures not stored |
 | `pubmed_summaries` | PMID ᴺ | ESummary description | mdc | mdc | no misses |
 | `crossref_works` | DOI ᴺ | Crossref description | mdc | mdc | miss: Crossref has no work; asked again after 90 days |
-| `doi_pmid`, `doi_pubmed_ids`, `migrated_from` | — | — | `migrate_caches` (`doi_pubmed_ids` created empty) | nothing | — |
 
 ᴺ normalized key.
 
@@ -328,7 +328,7 @@ flowchart TD
 | Crossref funders | `api.crossref.org/funders` | funding, citations | `crossref_funders` | — |
 | NIH RePORTER | `api.reporter.nih.gov/v2/projects/search` | `funding.update_funding` (not called by the hub) | `nih_grants` | — |
 | UniProt taxonomy | `rest.uniprot.org/taxonomy/<id>` | terms, descriptions, citations, dde | `species_details`, `taxon_details`, `pubtator_species_terms` | — |
-| BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects` | — |
+| BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects`, `pubtator_rejects` | — |
 | EXTRACT | `tagger.jensenlab.org/GetEntities` | descriptions | `extract_species`, `extract_disease` | — |
 | MyTaxon, through `biothings_client` | taxon client | lineage | `taxon_lineage`, `taxon_parent` | — |
 | ClinicalTrials.gov API v2 | `clinicaltrials.gov/api/v2/studies` | nctid; `clinical_trials` (vivli) | `trial_designs` (nctid only) | — |

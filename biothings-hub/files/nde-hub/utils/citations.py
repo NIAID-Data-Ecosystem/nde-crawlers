@@ -23,6 +23,7 @@ from datetime import datetime
 from itertools import batched
 from typing import Dict, Iterable, Optional
 
+import requests
 from Bio import Entrez, Medline
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
@@ -43,6 +44,9 @@ from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, q
 PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
 # MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
 MESH_NAMES = Cache("mesh_names", normalize=False)
+# "<MeSH or taxon id>|<mention>" for PubTator pairs whose term doesn't match the mention, as misses
+PUBTATOR_REJECTS = Cache("pubtator_rejects")
+_REJECT_SECONDS = 90 * 86400
 _TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
 
 # PubTator3 annotations by entity type, as uploaded by the `pubtator` source:
@@ -161,8 +165,6 @@ _NON_CONDITION_TERM_NAMES = frozenset(
 )
 _NON_CONDITION_TERM_PREFIXES = ("how often experienced ", "obsolete ")
 
-_incompatible_disease_terms = set()
-
 
 # ---------------------------------------------------------------------------
 # PubTator annotations
@@ -276,9 +278,9 @@ def _warm_mesh_names(mesh_ids):
 def get_disease_details(identifier, original_name):
     """Standardize a disease from its MeSH id, preferring an existing ontology term."""
     identifier = identifier.split(":")[-1]
-    cache_key = (identifier, original_name.casefold().strip())
+    reject_key = f"{identifier}|{original_name}"
 
-    if cache_key in _incompatible_disease_terms:
+    if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
         return None
 
     if lookup_result := pubtator_lookup(original_name, "health_conditions"):
@@ -291,7 +293,14 @@ def get_disease_details(identifier, original_name):
         )
 
     logger.debug("Converting %s from MeSH %s to standard format", original_name, identifier)
-    if non_mesh_result := query_condition(original_name, identifier):
+    try:
+        non_mesh_result = query_condition(original_name, identifier)
+        ontologies_answered = True
+    except requests.RequestException as error:
+        # Without the ontologies' answer, the MeSH term is used but not cached.
+        logger.debug("Ontology lookup failed for %s: %s", original_name, error)
+        non_mesh_result, ontologies_answered = None, False
+    if non_mesh_result:
         if _is_non_condition_term(non_mesh_result) or not _term_matches_mention(non_mesh_result, original_name):
             logger.debug(
                 "Ignoring incompatible ontology mapping for %s: %s",
@@ -317,10 +326,12 @@ def get_disease_details(identifier, original_name):
 
     if _is_non_condition_term(standard_dict) or not _term_matches_mention(standard_dict, original_name):
         logger.debug("Ignoring incompatible MeSH mapping for %s: %s", original_name, standard_dict.get("name"))
-        _incompatible_disease_terms.add(cache_key)
+        if ontologies_answered:
+            PUBTATOR_REJECTS.miss_many([reject_key])
         return None
 
-    pubtator_add(original_name, "health_conditions", standard_dict)
+    if ontologies_answered:
+        pubtator_add(original_name, "health_conditions", standard_dict)
     standard_dict["fromPMID"] = True
     return standard_dict
 
@@ -440,6 +451,9 @@ def update_record_species(rec, species_data):
                     continue
                 standardized_dict = _as_augmented(lookup_result)
             else:
+                reject_key = f"{taxonomy_id}|{name}"
+                if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
+                    continue
                 try:
                     standardized_dict = get_species_details(name, taxonomy_id)
                 except Exception as e:
@@ -454,6 +468,7 @@ def update_record_species(rec, species_data):
                         name,
                         standardized_dict.get("name"),
                     )
+                    PUBTATOR_REJECTS.miss_many([reject_key])
                     continue
                 pubtator_add(name, "species", standardized_dict)
                 standardized_dict = _as_augmented(standardized_dict)

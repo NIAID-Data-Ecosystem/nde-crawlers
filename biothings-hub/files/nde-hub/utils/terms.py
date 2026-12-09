@@ -10,8 +10,8 @@ is resolved in this order:
   3. UniProt taxonomy, when the record supplies a numeric NCBI taxon id,
   4. text2term against ncbitaxon, for names with no usable identifier.
 
-Names that resolve to nothing are remembered in a negative cache so later runs
-don't retry them. Species are split into `species` (hosts) and
+Names that resolve to nothing are remembered in a negative cache, so runs in
+the next 90 days don't retry them. Species are split into `species` (hosts) and
 `infectiousAgent` from their UniProt lineage.
 """
 
@@ -54,6 +54,7 @@ SPECIES_TERMS = Cache("pubtator_species_terms")
 HEALTH_CONDITION_TERMS = Cache("health_condition_terms")
 # Species resolved here or by descriptions; a miss is a name that resolved to nothing.
 SPECIES_DETAILS = Cache("species_details")
+_MISS_SECONDS = 90 * 86400
 
 _lookup_cache = None
 _identifier_resolutions = {}
@@ -175,14 +176,15 @@ _ONTOLOGY_URL_BY_PREFIX = {
 
 
 def _retry_request(url, retries=7):
+    """JSON from `url`. Raises requests.RequestException when the service can't be reached or never answers JSON."""
     for _ in range(retries):
-        response = requests.get(url)
+        response = requests.get(url, timeout=30)
         try:
             return response.json()
         except json.decoder.JSONDecodeError:
             logger.debug("Retrying...")
-    logger.debug("Failed to decode JSON")
-    return None
+    response.raise_for_status()
+    raise requests.exceptions.InvalidJSONError(f"No JSON from {url}")
 
 
 def process_synonyms(synonym_field):
@@ -209,7 +211,7 @@ def create_return_object(hit, alternate_names, original_name):
         },
     }
     if alternate_names:
-        standard_dict["alternateName"] = list(set(alternate_names))
+        standard_dict["alternateName"] = list(dict.fromkeys(alternate_names))
     return standard_dict
 
 
@@ -254,13 +256,18 @@ def _query_condition_identifier(health_condition, ontology_id):
             match_condition=False,
             match_source=f"ontology id {canonical_id}",
         )
+    except requests.RequestException:
+        raise
     except Exception as e:
         logger.debug("An error occurred while querying %s by id %s: %s", base_url, canonical_id, e)
     return None
 
 
 def query_condition(health_condition, mesh_id=None, *, ontology_id=None):
-    """Look a health condition up by ontology id or MONDO/HPO/DOID/NCIT text."""
+    """Look a health condition up by ontology id or MONDO/HPO/DOID/NCIT text.
+
+    Returns None when nothing matches. Raises requests.RequestException when an ontology API fails.
+    """
     logger.debug('Querying for "%s"...', health_condition)
     if ontology_id:
         result = _query_condition_identifier(health_condition, ontology_id)
@@ -285,6 +292,8 @@ def query_condition(health_condition, mesh_id=None, *, ontology_id=None):
                 data = _retry_request(f"{base_url}/query?q={query}&limit=1000")
                 if result := _handle_response(data, health_condition, base_url):
                     return result
+        except requests.RequestException:
+            raise
         except Exception as e:
             logger.debug("An error occurred while querying %s: %s", base_url, e)
     logger.debug("Unable to find %s", health_condition)
@@ -395,7 +404,7 @@ def _add_uniprot_names(standard_dict, species_info, original_name):
 
     alternative_names.extend(species_info.get("otherNames") or [])
     if alternative_names:
-        standard_dict["alternateName"] = list(set(alternative_names))
+        standard_dict["alternateName"] = list(dict.fromkeys(alternative_names))
 
 
 # ---------------------------------------------------------------------------
@@ -551,7 +560,7 @@ def _resolve_species(unstandardized):
         return {}
 
     resolved = SPECIES_DETAILS.get_many(unstandardized)
-    negative_cache = SPECIES_DETAILS.misses(unstandardized)
+    negative_cache = SPECIES_DETAILS.misses(unstandardized, max_age=_MISS_SECONDS)
 
     need_uniprot = []
     need_text2term = []
