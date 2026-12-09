@@ -133,7 +133,6 @@ class TychoItemProcessorPipeline:
         if description := metadata.get("description"):
             output["description"] = description
 
-        year_interval = None
         if dates := metadata.get("dates"):
             if not isinstance(metadata["dates"], list):
                 dates = [metadata["dates"]]
@@ -141,13 +140,6 @@ class TychoItemProcessorPipeline:
                 if date.get("date") and date.get("type") and date["type"].get("value"):
                     if date["type"]["value"].casefold() == "available":
                         output["datePublished"] = date["date"]
-                    # Year-only interval, used only when isAbout has no gregorian interval
-                    elif date["type"]["value"].casefold() == "intervalequals":
-                        year_interval = {
-                            "@type": "TemporalInterval",
-                            "startDate": date["date"].split("-")[0],
-                            "endDate": date["date"].split("-")[1],
-                        }
                     elif date["type"]["value"].casefold() == "created":
                         output["dateCreated"] = date["date"]
 
@@ -468,8 +460,6 @@ class TychoItemProcessorPipeline:
                         else:
                             output["temporalCoverage"] = [tc]
 
-        if year_interval and not output.get("temporalCoverage"):
-            output["temporalCoverage"] = [year_interval]
         if keywords:
             output["keywords"] = keywords
         if ia_list:
