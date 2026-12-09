@@ -355,19 +355,8 @@ class TychoItemProcessorPipeline:
         if is_based_on_list:
             output["isBasedOn"] = is_based_on_list
 
-        credit_text = ""
-        if acknowledgements := metadata.get("acknowledgements"):
-            if not isinstance(metadata["acknowledgements"], list):
-                acknowledgements = [metadata["acknowledgements"]]
-            for acknowledgement in acknowledgements:
-                if acknowledgement.get("name"):
-                    credit_text += acknowledgement["name"] + ", "
-
-        if title := metadata.get("title"):
-            credit_text += title + "(version 2.0, April 1, 2018): Project Tycho data release, "
-
-        credit_text += "DOI: " + metadata["identifier"]["identifier"]
-        output["creditText"] = item.get("credit_text") or credit_text
+        if credit_text := item.get("credit_text"):
+            output["creditText"] = credit_text
 
         ia_list = []
         hc_list = []
