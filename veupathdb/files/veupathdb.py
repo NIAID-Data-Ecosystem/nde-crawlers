@@ -21,6 +21,9 @@ VERSION_DATE_PATTERN = re.compile(
     r"^(?:(?P<year>(?:19|20)\d{2})(?:[-_](?P<month>\d{1,2})(?:[-_](?P<day>\d{1,2}))?)?"
     r"|(?P<month_first>\d{1,2})-(?P<year_last>(?:19|20)\d{2}))(?:_|$)"
 )
+RELEASE_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}")
+# VEuPathDB's release date for datasets loaded before release history was kept (UniDB 1.0), not a real date
+PLACEHOLDER_RELEASE = "2005-01-01"
 
 
 def _strip_tags(text):
@@ -38,6 +41,16 @@ def _version_date(version):
             return None
         return "-".join(f"{int(part):02d}" for part in (year, month, day) if part)
     return None
+
+
+def _release_date(value):
+    """The YYYY-MM-DD date `value` starts with; None for the 2005-01-01 placeholder or no valid date."""
+    if not (match := RELEASE_DATE_PATTERN.match(value or "")) or match.group() == PLACEHOLDER_RELEASE:
+        return None
+    try:
+        return datetime.date.fromisoformat(match.group()).isoformat()
+    except ValueError:
+        return None
 
 
 def _accession(url):
@@ -87,7 +100,7 @@ def _get_with_retries(url, timeout=REQUEST_TIMEOUT, retries=MAX_RETRIES):
 
 def record_generator():
     # API call that returns a list of all available data records
-    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["primary_key","organism_prefix","eupath_release","newcategory","summary","contact","wdk_weight","version","institution","build_number_introduced","pmids_download","release_policy","short_attribution","type","genecount","description","short_display_name"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","References","HyperLinks","GeneTypeCounts","TranscriptTypeCounts","AssociatedDatasets"],"attributeFormat":"text"}'
+    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["primary_key","organism_prefix","eupath_release","newcategory","summary","contact","wdk_weight","version","institution","build_number_introduced","pmids_download","release_policy","short_attribution","type","genecount","description","short_display_name","caveat","protocol"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","References","HyperLinks","GeneTypeCounts","TranscriptTypeCounts","AssociatedDatasets"],"attributeFormat":"text"}'
     # send and retrieve request call
     request = _get_with_retries(api_command)
     json_records = request.json()
@@ -117,7 +130,7 @@ def record_generator():
         _record_dict["identifier"] = _record_dict["id"][0]["value"]
 
         # get pmid for, set as string for helper function
-        pmids_list = [_dict.pop("pmid") for _dict in _record_dict["tables"]["Publications"]]
+        pmids_list = [pmid for _dict in _record_dict["tables"]["Publications"] if (pmid := _dict.pop("pmid"))]
         if pmids_list:
             if len(pmids_list) == 1:
                 _record_dict["pmids"] = pmids_list[0]
@@ -130,7 +143,12 @@ def record_generator():
         description = _record_dict["attributes"].pop("description") or ""
         if " ".join(_strip_tags(summary).split()) in " ".join(_strip_tags(description).split()):
             summary = ""
-        if description := "\n\n".join(part for part in (summary, description) if part):
+        description = "\n\n".join(part for part in (summary, description) if part)
+        # caveat and protocol are appended unless the description already has them; usage is not mapped
+        for extra in (_record_dict["attributes"].pop("caveat"), _record_dict["attributes"].pop("protocol")):
+            if extra and " ".join(_strip_tags(extra).split()) not in " ".join(_strip_tags(description).split()):
+                description = "\n\n".join(part for part in (description, extra) if part)
+        if description:
             _record_dict["description"] = description
 
         if technique := _record_dict["attributes"].pop("type"):
@@ -161,27 +179,30 @@ def record_generator():
             authors.append(author)
         _record_dict["author"] = authors
 
-        date_updated = _version_date(_record_dict["attributes"]["version"])
-
-        # tables.GenomeHistory
-        release_dates = [hit["release_date"] for hit in _record_dict["tables"]["GenomeHistory"]]
-        # if multiple dates passed, keep the most recent date
+        # tables.DatasetHistory and GenomeHistory: the dataset's and its genome's releases in VEuPathDB
+        release_dates = sorted(
+            date
+            for table in ("DatasetHistory", "GenomeHistory")
+            for hit in _record_dict["tables"][table]
+            if (date := _release_date(hit["release_date"]))
+        )
+        # datePublished: the first release, else the provider's version date (tables.Version)
+        version_dates = [_version_date(hit["version"]) for hit in _record_dict["tables"]["Version"]]
         if release_dates:
-            try:
-                iso_list = [datetime.datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in release_dates]
-                if date_updated:
-                    iso_list.append(date_updated)
-                date_updated = sorted(iso_list)[-1]
-            except Exception:
-                logging.debug("[INFO] BAD DATE FROM _record_dict['tables']['Version']: %s" % release_dates)
-
-        if date_updated:
-            _record_dict["dateModified"] = date_updated
-
-        # tables.Version
-        published_dates = [_version_date(hit["version"]) for hit in _record_dict["tables"]["Version"]]
-        if published_dates and all(published_dates):
-            _record_dict["datePublished"] = min(published_dates)
+            _record_dict["datePublished"] = release_dates[0]
+        elif version_dates and all(version_dates):
+            _record_dict["datePublished"] = min(version_dates)
+        # dateModified: the latest release, current release (eupath_release) or version date
+        modified_dates = release_dates + [
+            date
+            for date in (
+                _release_date(_record_dict["attributes"]["eupath_release"]),
+                _version_date(_record_dict["attributes"]["version"]),
+            )
+            if date
+        ]
+        if modified_dates:
+            _record_dict["dateModified"] = max(modified_dates)
 
         # organism "ALL" marks reference resources that span all organisms
         species = [
