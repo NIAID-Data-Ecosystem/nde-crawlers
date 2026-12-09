@@ -133,8 +133,8 @@ def parse_degrees(text, parse_hemisphere):
 def parse_temperature(text):
     """
     Parse a temperature string like "-80℃", "10C", or "10F" into:
-      {"value": -80, "unitText": "Celsius"}
-      {"value": 10, "unitText": "Fahrenheit"}
+      {"@type": "QuantitativeValue", "value": -80, "unitText": "Celsius"}
+      {"@type": "QuantitativeValue", "value": 10, "unitText": "Fahrenheit"}
     Returns None if not parseable.
     """
     if text is None:
@@ -149,7 +149,7 @@ def parse_temperature(text):
             unit = "Celsius"
         else:
             unit = "Fahrenheit"
-        return {"value": float(m.group(1)), "unitText": unit}
+        return {"@type": "QuantitativeValue", "value": float(m.group(1)), "unitText": unit}
     return None
 
 

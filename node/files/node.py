@@ -242,7 +242,7 @@ def parse():
             s = {
                 "@type": "SampleCollection",
                 "itemListElement": [],
-                "aggregateElement": {},
+                "aggregateElement": {"@type": "Sample"},
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
             dates_published = []
