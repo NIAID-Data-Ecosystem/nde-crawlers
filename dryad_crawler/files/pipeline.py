@@ -179,23 +179,9 @@ class DryadItemProcessorPipeline:
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
 
-        # API locations: place names and points; bounding boxes have no NDE property
-        spatial_coverage = []
-        for location in item.pop("locations", None) or []:
-            area = {"@type": "AdministrativeArea"}
-            if place := location.get("place"):
-                area["name"] = place
-            point = location.get("point") or {}
-            if point.get("latitude") is not None and point.get("longitude") is not None:
-                area["geo"] = {
-                    "@type": "GeoCoordinates",
-                    "latitude": point["latitude"],
-                    "longitude": point["longitude"],
-                }
-            if len(area) > 1:
-                spatial_coverage.append(area)
-        if spatial_coverage:
-            output["spatialCoverage"] = spatial_coverage
+        # API location place names; points (about 100 datasets) and boxes are not mapped
+        if places := [location["place"] for location in item.pop("locations", None) or [] if location.get("place")]:
+            output["spatialCoverage"] = [{"@type": "AdministrativeArea", "name": place} for place in places]
 
         # primary article; its doi feeds the hub's PubMed citations stage
         if citation := item.pop("citation", None):
