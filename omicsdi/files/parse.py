@@ -12,6 +12,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("nde-logger")
 
+# Two parse defaults that differ in year, month and day: a date missing any part parses differently.
+DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
+
 
 # Strip trailing "(ncbitaxon:NNNN)" so we can use NNNN as the identifier and
 # look up the canonical name. The match is case-insensitive — OmicsDI emits
@@ -181,8 +184,9 @@ def parse(record, dataset_name, _id, url):
         for key, output_field in date_fields.items():
             if date_value := dates.get(key):
                 try:
-                    parsed_date = date_parse(date_value, ignoretz=True).date().isoformat()
-                    output[output_field] = parsed_date
+                    first, second = (date_parse(date_value, ignoretz=True, default=d) for d in DATE_DEFAULTS)
+                    if first == second:
+                        output[output_field] = first.date().isoformat()
                 except Exception as e:
                     logger.error(f"Error parsing date for {key}: {e}")
 
