@@ -23,19 +23,6 @@ API_RETRIES = 4
 API_BACKOFF = 15
 
 
-def author_key(author):
-    """A Person's names and affiliation, case-folded."""
-    names = (author.get("givenName"), author.get("familyName"), (author.get("affiliation") or {}).get("name"))
-    return tuple(str(name or "").casefold() for name in names)
-
-
-def add_author(output, author):
-    """Add a Person to output's authors unless one that differs only in letter case is there."""
-    authors = output.get("author", [])
-    if author_key(author) not in {author_key(a) for a in (authors if isinstance(authors, list) else [authors])}:
-        insert_value(output, "author", author)
-
-
 def format_size(size_bytes):
     """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
     try:
@@ -227,7 +214,7 @@ def parse():
                 insert_value(author, "affiliation", {"@type": "Organization", "name": name})
             if author:
                 author["@type"] = "Person"
-                add_author(output, author)
+                insert_value(output, "author", author)
 
             table_info = api_data(
                 session, f"https://www.biosino.org/node/api/app/project/getExpAndSampleTable/{project_id}"
@@ -341,7 +328,7 @@ def parse():
                                     insert_value(author, "affiliation", {"@type": "Organization", "name": name})
                                 if author:
                                     author["@type"] = "Person"
-                                    add_author(output, author)
+                                    insert_value(output, "author", author)
 
                             # library_selection (PCR, RANDOM, cDNA, ...) is how fragments were selected, not a technique.
                             if attributes := exp.get("attributes"):
