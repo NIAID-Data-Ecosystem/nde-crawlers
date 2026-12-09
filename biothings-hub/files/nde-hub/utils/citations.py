@@ -7,7 +7,8 @@ Runs whenever a batch of records carries `pmids`, `pmcs` or a `citation.doi`:
   * PMIDs are batch-queried against NCBI E-utilities for citation + funding
     metadata (cached, so repeat runs skip NCBI entirely),
   * species and diseases PubTator annotated on those PMIDs are added to the
-    record when the term also appears in its title / abstract / description.
+    record when the term also appears in its title / abstract / description,
+    unless the record already lists a term by that name.
     The annotations are read from the `pubtator` source's collections.
 
 Helpful links used to write this module:
@@ -335,12 +336,10 @@ def get_disease_details(identifier, original_name):
 # ---------------------------------------------------------------------------
 # Adding PubTator species / diseases to a record
 # ---------------------------------------------------------------------------
-def remove_first_by_name(lst, target):
-    target_lower = target.lower()
-    for i, item in enumerate(lst):
-        if item.get("name", "").lower() == target_lower:
-            lst.pop(i)
-            break
+def _lists_name(rec, fields, name):
+    """True when the record already lists a term named `name` in one of `fields`."""
+    name = name.lower()
+    return any(str(entry.get("name") or "").lower() == name for field in fields for entry in dict_entries(rec, field))
 
 
 _BACDIVE_CATALOG_NAME = "bacterial diversity metadatabase (bacdive)"
@@ -394,6 +393,10 @@ def update_record_disease(rec, disease_data):
                 logger.debug("Skipping non-specific disease mention %r in %s", name, rec.get("_id"))
                 continue
 
+            if _lists_name(rec, ("healthCondition",), name):
+                # The record's own term for this condition stays.
+                break
+
             logger.debug("Adding %s to record %s", name, rec["_id"])
             try:
                 standardized_dict = get_disease_details(mesh_id, name)
@@ -403,8 +406,6 @@ def update_record_disease(rec, disease_data):
             if not standardized_dict:
                 continue
 
-            if any(d.get("name", "").lower() == name.lower() for d in rec.get("healthCondition", [])):
-                remove_first_by_name(rec["healthCondition"], name)
             rec["healthCondition"] = rec.get("healthCondition", []) + [standardized_dict]
             break
 
@@ -437,6 +438,10 @@ def update_record_species(rec, species_data):
                 logger.debug("Blacklisted: %s in record: %s, skipping", name, rec["_id"])
                 continue
 
+            if _lists_name(rec, ("species", "infectiousAgent"), name):
+                # The record's own term for this taxon stays.
+                break
+
             if lookup_result := pubtator_lookup(name, "species"):
                 if not _species_term_matches_mention(lookup_result, name):
                     logger.debug(
@@ -468,11 +473,6 @@ def update_record_species(rec, species_data):
                     continue
                 pubtator_add(name, "species", standardized_dict)
                 standardized_dict = _as_augmented(standardized_dict)
-
-            if any(spec.get("name", "").lower() == name.lower() for spec in rec.get("species", [])):
-                remove_first_by_name(rec["species"], name)
-            elif any(spec.get("name", "").lower() == name.lower() for spec in rec.get("infectiousAgent", [])):
-                remove_first_by_name(rec["infectiousAgent"], name)
 
             if standardized_dict.get("classification") == "infectiousAgent":
                 rec["infectiousAgent"] = rec.get("infectiousAgent", []) + [standardized_dict]

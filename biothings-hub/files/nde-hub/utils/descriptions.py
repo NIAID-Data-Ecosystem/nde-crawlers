@@ -1165,7 +1165,10 @@ def _insert_disease(doc_list, disease_mapping):
         for disease in doc["healthCondition"]:
             original_name = (disease.get("name") or "").lower()
             identifier = disease.get("identifier")
-            if original_name in preserved_names or (identifier and identifier in preserved_identifiers):
+            if disease.get("fromPMID") or (
+                disease.get("fromEXTRACT")
+                and (original_name in preserved_names or (identifier and identifier in preserved_identifiers))
+            ):
                 continue
             standardized = disease_mapping.get(_disease_mapping_key(disease))
             if not standardized:
@@ -1186,7 +1189,11 @@ def _insert_disease(doc_list, disease_mapping):
                     doc.get("_id"),
                 )
                 continue
-            updated.append(dict(standardized, originalName=disease["name"]))
+            term = dict(standardized, originalName=disease["name"])
+            if not disease.get("fromEXTRACT"):
+                # The source's own condition, standardized here.
+                term.pop("fromEXTRACT", None)
+            updated.append(term)
 
         if conditions := preserved + updated:
             doc["healthCondition"] = conditions
@@ -1196,7 +1203,10 @@ def _insert_disease(doc_list, disease_mapping):
 
 
 def _standardize_extracted_diseases(doc_list):
-    """Standardize the health conditions of every record that has uncurated ones."""
+    """Standardize EXTRACT's health conditions and the source's uncurated ones.
+
+    The source's stay the source's: no `fromEXTRACT`, and kept when no ontology term matches.
+    """
 
     disease_lookups = set()
     for doc in doc_list:
@@ -1279,7 +1289,9 @@ def _standardize_extracted_diseases(doc_list):
             kept = [
                 disease
                 for disease in doc["healthCondition"]
-                if disease.get("isCurated") is not None or _disease_mapping_key(disease) not in incompatible_lookups
+                if not disease.get("fromEXTRACT")
+                or disease.get("isCurated") is not None
+                or _disease_mapping_key(disease) not in incompatible_lookups
             ]
             if kept:
                 doc["healthCondition"] = kept
@@ -1291,8 +1303,12 @@ def _standardize_extracted_diseases(doc_list):
     return _insert_disease(doc_list, disease_mapping)
 
 
+def _origin_rank(disease):
+    return 2 if disease.get("fromEXTRACT") else 1 if disease.get("fromPMID") else 0
+
+
 def _dedupe_diseases(doc_list):
-    """Unify duplicate health conditions, preferring PMID-derived terms then ontology rank."""
+    """Unify duplicate health conditions: the source's term, then PubTator's, then EXTRACT's, then by ontology rank."""
     for doc in doc_list:
         if "healthCondition" not in doc:
             continue
@@ -1305,10 +1321,10 @@ def _dedupe_diseases(doc_list):
                 unique_map[key] = disease
                 continue
 
-            if existing.get("fromPMID") is True:
-                continue
-            if disease.get("fromPMID") is True:
-                unique_map[key] = disease
+            new_rank, existing_rank = _origin_rank(disease), _origin_rank(existing)
+            if new_rank != existing_rank:
+                if new_rank < existing_rank:
+                    unique_map[key] = disease
                 continue
 
             new_priority = ONTOLOGY_PRIORITY.get(disease.get("inDefinedTermSet"), 999)

@@ -118,8 +118,8 @@ Order rules, from the comment above `STAGES`:
 | `citedBy` | mdc | Secondary papers appended; removed again when the record gains more than 300 and its BSON exceeds 15 MiB |
 | `interactionStatistic` | mdc | one reuse counter appended when the record has Secondary links |
 | `funding` | citations, funding | citations appends PubMed grants and names their funders; funding replaces grants found in `nih_grants`, names other funders through Crossref and drops repeated grants |
-| `species`, `infectiousAgent` | citations, terms, descriptions | citations adds PubTator taxa; terms standardizes and moves values by classification; descriptions adds EXTRACT taxa |
-| `healthCondition` | citations, terms, descriptions | citations adds PubTator diseases; terms replaces values found in `health_condition_terms`; descriptions adds EXTRACT diseases and removes incompatible uncurated ones |
+| `species`, `infectiousAgent` | citations, terms, descriptions | citations adds PubTator taxa the record doesn't already list by name; terms standardizes and moves values by classification; descriptions adds EXTRACT taxa |
+| `healthCondition` | citations, terms, descriptions | citations adds PubTator diseases the record doesn't already list by name; terms replaces values found in `health_condition_terms`; descriptions adds EXTRACT diseases, removes incompatible ones, and standardizes the source's uncurated ones without `fromEXTRACT`; of two entries with the same identifier, the source's is kept over PubTator's, and PubTator's over EXTRACT's |
 | `measurementTechnique` | measurement_technique, nctid | names replaced by curated terms; NCIT terms appended |
 | `keywords`, other fields named in `Field` (e.g. `variableMeasured`) | measurement_technique | a row's `Field` routes the value there: `keywords` gets the name, any other field the term; only `keywords` is tracked |
 | `isBasedOn`, `hasPart` | additional_type | each entry's `additionalType` replaced or removed |
@@ -138,8 +138,8 @@ Order rules, from the comment above `STAGES`:
 
 | Property on an added value | Set by |
 |---|---|
-| `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms |
-| `fromEXTRACT: true` | descriptions |
+| `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms the record didn't list |
+| `fromEXTRACT: true` | descriptions: terms EXTRACT found in the description |
 | `fromNCT: true` | nctid |
 | `fromGPT: true` | topic_category |
 | `fromMDC: true` | mdc: papers and the counter |
