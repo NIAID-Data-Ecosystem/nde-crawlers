@@ -525,7 +525,7 @@ class Dataverse(NDEDatabase):
             if id_number := cls._subfield(publication, "publicationIDNumber"):
                 if id_type == "doi":
                     citation["doi"] = cls._doi_from_url(id_number) or id_number.removeprefix("doi:")
-                elif id_type == "pmid":
+                elif id_type == "pmid" and id_number.isdigit():
                     citation["@type"] = "ScholarlyArticle"
                     citation["pmid"] = id_number
                 elif id_type == "url":
@@ -1249,6 +1249,9 @@ class Dataverse(NDEDatabase):
                             dataset["citation"] = cit_list
                         else:
                             dataset.pop("citation", None)
+                        # the hub's citations stage reads PMIDs from "pmids" only
+                        if pmids := [entry["pmid"] for entry in cit_list if entry.get("pmid")]:
+                            dataset["pmids"] = ",".join(dict.fromkeys(pmids))
 
                     dataset["includedInDataCatalog"] = {
                         "@type": "DataCatalog",
