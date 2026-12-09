@@ -396,13 +396,7 @@ def process_networks(networks, valid_network_ids):
             if doi:
                 citations.append({"@type": "ScholarlyArticle", "doi": doi})
             if extra_url:
-                citations.append(
-                    {
-                        "@type": "CreativeWork",
-                        "url": extra_url,
-                        "description": f"{output['name']} is found accessible at {extra_url}",
-                    }
-                )
+                citations.append({"@type": "CreativeWork", "url": extra_url})
             # the reference text becomes a description only when the reference has no identifier
             elif desc and not doi:
                 citations.append({"@type": "CreativeWork", "description": desc})
