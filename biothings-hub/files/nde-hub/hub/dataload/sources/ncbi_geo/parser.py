@@ -550,15 +550,17 @@ def parse_gse(data_folder):
 
         if relations := item.get("!Series_relation"):
             relations = relations if isinstance(relations, list) else [relations]
-            # "SubSeries of: GSE248798" names the SuperSeries this series belongs to.
-            if superseries := [r.split(": ", 1)[1] for r in relations if r.startswith("SubSeries of: ")]:
-                output["isPartOf"] = [
-                    {
-                        "@type": "Dataset",
-                        "identifier": acc,
-                        "url": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + acc,
-                    }
-                    for acc in superseries
-                ]
+            # "SubSeries of: GSE248798" names the SuperSeries this series belongs to;
+            # a SuperSeries lists each of its SubSeries as "SuperSeries of: GSE252444".
+            for label, field in (("SubSeries of: ", "isPartOf"), ("SuperSeries of: ", "hasPart")):
+                if series := [r.split(": ", 1)[1] for r in relations if r.startswith(label)]:
+                    output[field] = [
+                        {
+                            "@type": "Dataset",
+                            "identifier": acc,
+                            "url": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + acc,
+                        }
+                        for acc in series
+                    ]
 
         yield output
