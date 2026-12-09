@@ -151,14 +151,16 @@ class TychoItemProcessorPipeline:
                     elif date["type"]["value"].casefold() == "created":
                         output["dateCreated"] = date["date"]
 
+        # storedIn.dates "Created" is the repository's date (2013-11-28); DataCite has the dataset's
+        if date_created := item.get("date_created"):
+            output["dateCreated"] = date_created
+
         if stored := metadata.get("storedIn"):
             if dates := stored.get("dates"):
                 for date in dates:
                     if date.get("date") and date.get("type") and date["type"].get("value"):
                         if date["type"]["value"].casefold() == "available":
                             output["datePublished"] = date["date"]
-                        elif date["type"]["value"].casefold() == "created":
-                            output["dateCreated"] = date["date"]
 
             if licenses := stored.get("licenses"):
                 if not isinstance(metadata["storedIn"]["licenses"], list):

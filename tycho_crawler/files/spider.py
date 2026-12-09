@@ -56,8 +56,10 @@ class TychoSpider(scrapy.Spider):
             'normalize-space(//h4[normalize-space()="Citation"]/following-sibling::p[2])'
         ).get()
 
-        # DataCite awardNumber by awardTitle; the XML is HTML-escaped inside <script id="download-datacite-xml">
+        # DataCite awardNumber by awardTitle and Created date; the XML is HTML-escaped inside
+        # <script id="download-datacite-xml">
         award_numbers = {}
+        date_created = None
         if datacite_xml := response.xpath('//script[@id="download-datacite-xml"]/text()').get():
             datacite = scrapy.Selector(text=html.unescape(datacite_xml).strip(), type="xml")
             datacite.remove_namespaces()
@@ -66,6 +68,7 @@ class TychoSpider(scrapy.Spider):
                 number = reference.xpath("normalize-space(awardNumber)").get()
                 if title and number:
                     award_numbers[title] = number
+            date_created = datacite.xpath('normalize-space(//dates/date[@dateType="Created"])').get() or None
 
         # Try new format: metadata embedded in <script id="download-dats-json">
         metadata_script = response.xpath('//script[@id="download-dats-json"]/text()').get()
@@ -96,5 +99,6 @@ class TychoSpider(scrapy.Spider):
             "zenodo_url": zenodo_link,
             "credit_text": credit_text,
             "award_numbers": award_numbers,
+            "date_created": date_created,
             "metadata": metadata,
         }
