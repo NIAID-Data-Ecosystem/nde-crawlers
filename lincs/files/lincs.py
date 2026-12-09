@@ -226,15 +226,9 @@ class LINCS:
                 document.pop("tool")
                 document.pop("toollink")
             if "protocol" in document:
-                protocols = document.pop("protocol")
-                # Some values list several URLs separated by "; ".
-                if isinstance(protocols, str):
-                    protocols = protocols.split("; ")
-                for protocol in protocols:
-                    if protocol.strip():
-                        document.setdefault("isBasedOn", []).append(
-                            {"@type": "CreativeWork", "url": protocol.strip(), "name": "protocol"}
-                        )
+                document.setdefault("isBasedOn", []).append(
+                    {"@type": "CreativeWork", "url": document.pop("protocol"), "name": "protocol"}
+                )
 
             # Only change isRelatedTo: initially set it based on datasetgroup, then update later.
             # Some EDS datasets list themselves as their group.
