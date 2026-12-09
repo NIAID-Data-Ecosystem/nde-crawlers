@@ -237,8 +237,8 @@ class LINCS:
                         )
 
             # Only change isRelatedTo: initially set it based on datasetgroup, then update later.
-            if "datasetgroup" in document:
-                rt_id = document.pop("datasetgroup")
+            # Some EDS datasets list themselves as their group.
+            if (rt_id := document.pop("datasetgroup", None)) and rt_id != document.get("identifier"):
                 document["isRelatedTo"] = {
                     "@type": "CreativeWork",
                     "_id": rt_id.lower(),
