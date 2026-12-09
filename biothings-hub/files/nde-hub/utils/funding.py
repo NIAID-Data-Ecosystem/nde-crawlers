@@ -143,6 +143,9 @@ def standardize_funding(docs):
                 else:
                     logger.debug("Not in cache: %s, skipping API lookup", _funding_key(identifier))
                 continue
+            if entry.get("fromPMID"):
+                # citations standardized its funder from the PubMed agency name.
+                continue
             try:
                 _standardize_funders(entry)
             except Exception as e:

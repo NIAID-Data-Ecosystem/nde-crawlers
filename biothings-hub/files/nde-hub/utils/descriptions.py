@@ -225,8 +225,9 @@ EXTRACT_RESPONSES = {
     _SPECIES_TYPE: Cache("extract_species", normalize=False),
     _DISEASE_TYPE: Cache("extract_disease", normalize=False),
 }
-# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure.
+# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure, retried after 90 days.
 TAXON_DETAILS = Cache("taxon_details", normalize=False)
+_TAXON_MISS_SECONDS = 90 * 86400
 # Rejected species mention/candidate keys and disease lookup keys, as misses.
 REJECTED_SPECIES = Cache("description_species_rejects", normalize=False)
 REJECTED_DISEASES = Cache("health_condition_rejects")
@@ -749,6 +750,7 @@ def _insert_species(doc_list, species_mapping):
                 continue
             # `lineage` is only used to filter; it never belongs in the record.
             new_obj = {key: value for key, value in new_obj.items() if key != "lineage"}
+            new_obj["originalName"] = name
             identifier = new_obj.get("identifier")
             classification = new_obj.get("classification")
             if classification == "infectiousAgent":
@@ -925,7 +927,7 @@ def _load_candidate_taxa(identifiers):
         return {}, set()
 
     started = time.monotonic()
-    failed_ids = TAXON_DETAILS.misses(identifiers)
+    failed_ids = TAXON_DETAILS.misses(identifiers, max_age=_TAXON_MISS_SECONDS)
     details_by_id = TAXON_DETAILS.get_many(set(identifiers) - failed_ids)
     missing = [
         identifier for identifier in identifiers if identifier not in failed_ids and identifier not in details_by_id
@@ -1169,7 +1171,7 @@ def _insert_disease(doc_list, disease_mapping):
                     doc.get("_id"),
                 )
                 continue
-            updated.append(standardized)
+            updated.append(dict(standardized, originalName=disease["name"]))
 
         if conditions := preserved + updated:
             doc["healthCondition"] = conditions
@@ -1228,7 +1230,9 @@ def _standardize_extracted_diseases(doc_list):
             else:
                 disease_details = query_condition(disease_name)
         except Exception as e:
+            # Dropped from this batch's records but not remembered: an outage is not a rejection.
             logger.debug("An error occurred while processing %s: %s", disease_name, e)
+            incompatible_lookups.add(mapping_key)
             continue
 
         if not disease_details:

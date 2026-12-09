@@ -28,7 +28,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | PubMed EFetch | fails 7 times, 30 s apart | upload fails |
 | MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
 | UniProt | error | the mention is skipped, or the value kept unresolved |
-| BioThings ontology APIs | network error | treated as no match; descriptions stores the mention, or its ontology id, in `health_condition_rejects` (no expiry) |
+| BioThings ontology APIs | network error, or no JSON after 7 tries | nothing cached for the mention: descriptions skips it, citations uses the MeSH term, dde keeps the term as given |
 | EXTRACT | a request fails: connection errors, timeouts, 429 and 5xx after 4 attempts; other HTTP errors at once | record skipped; asked again after 1 hour |
 | EXTRACT | 3 consecutive service failures, or HTTP 403 | circuit open for 1 hour: records skipped, nothing stored |
 | Crossref funders | error | funder kept by name, not stored |
@@ -36,7 +36,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | ClinicalTrials.gov (nctid) | fails 3 times, 10 s apart | cached designs used whatever their age; otherwise nothing added |
 | OLS (nctid) | error | name `NCIT Term <id>`, not stored |
 | OLS or term URL (measurement_technique) | error | name from the CSV |
-| MyTaxon | lookup of the record's new taxa fails | upload fails |
+| MyTaxon | lookup of the record's new taxa, or taxa cached over 365 days ago, fails | upload fails |
 | MyTaxon | lookup of ancestors' parents fails | logged |
 | text2term (terms) | error | logged; names stay unresolved |
 | text2term (topic_category) | error | upload fails |
