@@ -237,7 +237,6 @@ def parse():
             aggregate_element = {"@type": "Sample"}
             if samples := metadata.get("samples"):
                 keywords = []
-                health_conditions = []
                 for sample in samples:
                     if eff_organs := sample.get("effectiveOrgan"):
                         for eff_organ in eff_organs:
@@ -252,14 +251,14 @@ def parse():
                             if organ_part is not None:
                                 keywords.append(organ_part)
                     if diseases := sample.get("disease"):
+                        health_conditions = []
                         for disease in diseases:
-                            if disease is None:
-                                continue
-                            term = {"@type": "DefinedTerm", "name": "healthy" if disease == "normal" else disease}
-                            if term not in health_conditions:
-                                health_conditions.append(term)
-                if len(health_conditions):
-                    output["healthCondition"] = health_conditions
+                            if disease == "normal":
+                                health_conditions.append({"@type": "DefinedTerm", "name": "healthy"})
+                            elif disease is not None:
+                                health_conditions.append({"@type": "DefinedTerm", "name": disease})
+                        if len(health_conditions):
+                            output["healthCondition"] = health_conditions
                 if len(keywords):
                     output["keywords"] = list(set(keywords))
 
