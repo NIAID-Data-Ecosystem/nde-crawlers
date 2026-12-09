@@ -537,10 +537,6 @@ class Dataverse(NDEDatabase):
         if citations:
             output["citation"] = citations
 
-        # controlled vocabularies only: "Other" points to a free-text *Other* field, not used
-        organisms = cls._values(fields.get("studyAssayOrganism"))
-        if species := [{"@type": "DefinedTerm", "name": name} for name in organisms if name.lower() != "other"]:
-            output["species"] = species
         # the technology used for a measurement (studyAssayMeasurementType is what was measured)
         techniques = cls._values(fields.get("studyAssayTechnologyType"))
         if measurement_techniques := [
