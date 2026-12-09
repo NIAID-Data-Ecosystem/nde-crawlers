@@ -419,9 +419,8 @@ def process_networks(networks, valid_network_ids):
                         "description": f"{output['name']} is found accessible at {extra_url}",
                     }
                 )
-            elif desc and doi:
-                citations[0]["description"] = desc
-            elif desc:
+            # the reference text becomes a description only when the reference has no identifier
+            elif desc and not doi:
                 citations.append({"@type": "CreativeWork", "description": desc})
             if citations:
                 output["citation"] = citations if len(citations) > 1 else citations[0]
