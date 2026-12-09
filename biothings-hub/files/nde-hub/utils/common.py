@@ -2,8 +2,10 @@
 
 import functools
 import os
+import re
 import time
 import traceback
+from datetime import date
 
 import orjson
 from config import logger
@@ -102,3 +104,41 @@ def dict_entries(doc, field):
     for entry in as_list(doc.get(field)):
         if isinstance(entry, dict):
             yield entry
+
+
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
+
+
+def partial_date(year, month=None, day=None):
+    """ISO date of only the parts given, or None if they are not a real date."""
+    try:
+        date(year, month or 1, day or 1)
+    except (TypeError, ValueError):
+        return None
+    if month is None:
+        return f"{year:04d}"
+    if day is None:
+        return f"{year:04d}-{month:02d}"
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def pubmed_date(pubdate):
+    """The parts of a PubMed date it states: '2016 Oct 14', '2019 Mar', '2019'.
+
+    Seasons and month ranges keep only the year, day ranges the month. Nothing is filled in.
+    """
+    parts = pubdate.split()
+    if not parts or not re.fullmatch(r"\d{4}", parts[0]):
+        return None
+    year = int(parts[0])
+    month = _MONTHS.get(parts[1].casefold()) if len(parts) > 1 else None
+    if not month or parts[2:3] == ["-"]:
+        return partial_date(year)
+    if len(parts) > 2 and parts[2].isdigit():
+        return partial_date(year, month, int(parts[2])) or partial_date(year, month)
+    return partial_date(year, month)

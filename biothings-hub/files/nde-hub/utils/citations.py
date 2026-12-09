@@ -19,7 +19,6 @@ import json
 import re
 import time
 import urllib.error
-from datetime import datetime
 from itertools import batched
 from typing import Dict, Iterable, Optional
 
@@ -29,7 +28,7 @@ from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries, retry
+from .common import as_list, dict_entries, pubmed_date, retry
 from .funding import standardize_funder
 from .term_matching import (
     is_ambiguous_short_mention as _is_ambiguous_short_mention,
@@ -490,52 +489,6 @@ def update_record_species(rec, species_data):
 # ---------------------------------------------------------------------------
 # E-utilities
 # ---------------------------------------------------------------------------
-def _get_pub_date(date: str):
-    """Turn a MedLine publication date such as "2000 Spring" into an ISO date.
-
-    https://www.nlm.nih.gov/bsd/mms/medlineelements.html#dp
-
-    Seasons use the metrological start (Winter: Dec 1, Spring: Mar 1,
-    Summer: Jun 1, Fall: Sep 1). Y/M/D-D takes the first day, Y/M or Y/M-M the
-    first day of that month, Y or Y-Y the first day of that year.
-    TODO: Not important since only one instance so far but fix edge case "2016 11-12"
-    """
-    months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    seasons = {"spring": " mar 1", "summer": " jun 1", "fall": " sep 1", "winter": " dec 1"}
-
-    s_date = date.lower().split()
-    date_len = len(s_date)
-    # if length is 1 can either be year or year-year
-    if date_len == 1:
-        return datetime.strptime(s_date[0].split("-")[0], "%Y").date().isoformat()
-    # if length is 2 can either be year season or year month or year month-month
-    if date_len == 2:
-        if s_date[1][:3] in months:
-            return datetime.strptime(s_date[0] + " " + s_date[1][:3], "%Y %b").date().isoformat()
-        if season := seasons.get(s_date[1]):
-            return datetime.strptime(s_date[0] + season, "%Y %b %d").date().isoformat()
-        logger.warning("Need to update isoformat transformation: %s", date)
-        return None
-    # if length is 3 should be year month day or year month day-day or year month-month day
-    if date_len == 3:
-        year = s_date[0]
-        og_month = s_date[1].split("-")[0]
-        day = s_date[2].split("-")[0]
-        month = next((month for month in months if month in og_month), None)
-        if month and day.isdigit():
-            return datetime.strptime(year + " " + month + " " + day, "%Y %b %d").date().isoformat()
-        if month and day[:3] in months:
-            # malformed month-range like "2005 Feb Nov" -- use the starting month
-            return datetime.strptime(year + " " + month, "%Y %b").date().isoformat()
-        logger.warning("Need to update isoformat transformation: %s", date)
-        return None
-    # exception case there are quite a few entries with this case "2020 Jan - Feb"
-    if date_len == 4 and s_date[1] in months and s_date[3] in months and s_date[2] == "-":
-        return datetime.strptime(s_date[0] + " " + s_date[1], "%Y %b").date().isoformat()
-    logger.warning("Need to update isoformat transformation: %s", date)
-    return None
-
-
 def _parse_citation(record):
     citation = {}
     if name := record.get("TI"):
@@ -550,9 +503,8 @@ def _parse_citation(record):
             break
     if journal_name := record.get("JT"):
         citation["journalName"] = journal_name
-    if date_published := record.get("DP"):
-        if date := _get_pub_date(date_published):
-            citation["datePublished"] = date
+    if date_published := pubmed_date(record.get("DP") or ""):
+        citation["datePublished"] = date_published
 
     # make an empty list if there is some kind of author
     if record.get("AU") or record.get("CN"):

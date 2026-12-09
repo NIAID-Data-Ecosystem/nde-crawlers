@@ -21,7 +21,6 @@ import html
 import re
 import time
 from collections import Counter
-from datetime import date
 from itertools import batched
 from urllib.parse import urlparse
 
@@ -31,7 +30,7 @@ from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries
+from .common import as_list, dict_entries, partial_date, pubmed_date
 
 # Links uploaded by the `mdc` source, one document per link.
 COLLECTION = "mdc"
@@ -71,12 +70,6 @@ _PMCID = re.compile(r"\bPMC\d+\b", re.IGNORECASE)
 # Crossref titles carry JATS/HTML markup and entities.
 _MARKUP = re.compile(r"<[^>]+>")
 _SPACES = re.compile(r"\s+")
-_MONTHS = {
-    name: number
-    for number, name in enumerate(
-        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
-    )
-}
 
 _ESUMMARY_SIZE = 200
 _CROSSREF_SIZE = 100
@@ -263,36 +256,6 @@ def _text(value):
     return _SPACES.sub(" ", html.unescape(_MARKUP.sub("", value))).strip()
 
 
-def _partial_date(year, month=None, day=None):
-    """ISO date of only the parts given, or None if they are not a real date."""
-    try:
-        date(year, month or 1, day or 1)
-    except (TypeError, ValueError):
-        return None
-    if month is None:
-        return f"{year:04d}"
-    if day is None:
-        return f"{year:04d}-{month:02d}"
-    return f"{year:04d}-{month:02d}-{day:02d}"
-
-
-def _pubmed_date(pubdate):
-    """The parts of a PubMed date it states: '2016 Oct 14', '2019 Mar', '2019'.
-
-    Seasons and ranges keep only the year. Nothing is filled in.
-    """
-    parts = pubdate.split()
-    if not parts or not re.fullmatch(r"\d{4}", parts[0]):
-        return None
-    year = int(parts[0])
-    month = _MONTHS.get(parts[1].casefold()) if len(parts) > 1 else None
-    if not month:
-        return _partial_date(year)
-    if len(parts) > 2 and parts[2].isdigit():
-        return _partial_date(year, month, int(parts[2])) or _partial_date(year, month)
-    return _partial_date(year, month)
-
-
 def _pubmed_description(summary):
     """pmid, doi, pmcid, name, journalName, datePublished and author of one ESummary record."""
     if not isinstance(summary, dict) or summary.get("error") or not summary.get("uid"):
@@ -307,7 +270,7 @@ def _pubmed_description(summary):
         description["name"] = title
     if journal := _text(summary.get("fulljournalname") or summary.get("source") or ""):
         description["journalName"] = journal
-    if published := _pubmed_date(summary.get("pubdate") or ""):
+    if published := pubmed_date(summary.get("pubdate") or ""):
         description["datePublished"] = published
     authors = [
         {"@type": "Organization" if author.get("authtype") == "CollectiveName" else "Person", "name": author["name"]}
@@ -331,7 +294,7 @@ def _crossref_description(work):
         if not isinstance(part, int):
             break
         parts.append(part)
-    if parts and (published := _partial_date(*parts)):
+    if parts and (published := partial_date(*parts)):
         description["datePublished"] = published
     return description
 
