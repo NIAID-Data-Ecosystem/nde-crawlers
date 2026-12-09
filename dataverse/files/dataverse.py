@@ -537,13 +537,6 @@ class Dataverse(NDEDatabase):
         if citations:
             output["citation"] = citations
 
-        # the technology used for a measurement (studyAssayMeasurementType is what was measured)
-        techniques = cls._values(fields.get("studyAssayTechnologyType"))
-        if measurement_techniques := [
-            {"@type": "DefinedTerm", "name": name} for name in techniques if name.lower() != "other"
-        ]:
-            output["measurementTechnique"] = measurement_techniques
-
         temporal_coverage = []
         for field, start, end, temporal_type in (
             ("timePeriodCovered", "timePeriodCoveredStart", "timePeriodCoveredEnd", None),
