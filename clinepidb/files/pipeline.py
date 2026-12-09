@@ -1,4 +1,3 @@
-import contextlib
 import datetime
 import json
 import logging
@@ -59,15 +58,6 @@ _WHO_SEPARATOR = re.compile(r",\s*(?=[A-Z])")
 # Age ranges such as "0 - 18 months", "0-28 days", "0 - 2,680 days", "0.5 - 72 years".
 _AGE_RANGE = re.compile(r"^\s*(\d[\d,]*(?:\.\d+)?)\s*-\s*(\d[\d,]*(?:\.\d+)?)\s*([A-Za-z]+)\s*$")
 _TAG = re.compile(r"<[^>]+>")
-
-
-@contextlib.contextmanager
-def _logged(identifier, section):
-    """Log and swallow an exception so one failing section leaves the rest of the record intact."""
-    try:
-        yield
-    except Exception as e:
-        logger.error("identifier:%s: %s: %s", identifier, section, e)
 
 
 def _strip_tags(value):
@@ -309,7 +299,7 @@ def record_generator():
             }
         )
 
-        with _logged(record["identifier"], "attributes"):
+        try:
             # attributes
             measurement_technique = record["attributes"].pop("Study_Design")
             if measurement_technique:
@@ -334,11 +324,7 @@ def record_generator():
             # iso_version_date = datetime.datetime.strptime(version_date, "%Y-%m-%d").date().isoformat()
             # record['version'] = {str( record['attributes'].pop('eupath_release'))}
 
-            study_access = record["attributes"]["study_access"]
-            if cond_acc := cond_acc_dict.get((study_access or "").lower()):
-                record["conditionsOfAccess"] = cond_acc
-            else:
-                logger.warning("identifier:%s: unmapped study_access %r", record["identifier"], study_access)
+            record["conditionsOfAccess"] = cond_acc_dict[record["attributes"]["study_access"].lower()]
 
             years = _split_csv(record["attributes"].pop("Years") or _get_study_characteristic_value(record, "Years"))
             if years:
@@ -356,7 +342,6 @@ def record_generator():
                     policy_url = "https://clinepidb.org/ce/app" + policy_url
                 record["usageInfo"] = {"@type": "CreativeWork", "url": policy_url}
 
-        with _logged(record["identifier"], "sample"):
             # # Sample metadata (minimal Sample object inside Dataset)
             # base_sample_type = {
             #     "@type": "DefinedTerm",
@@ -453,7 +438,6 @@ def record_generator():
                 sample.pop("sampleType")
             record["sample"] = sample
 
-        with _logged(record["identifier"], "Publications"):
             # tables.Publications -- helper function to create citations
             pmid_list = [hit.pop("pmid") for hit in record["tables"]["Publications"]]
 
@@ -463,7 +447,6 @@ def record_generator():
                 else:
                     record["pmids"] = ",".join(pmid_list)
 
-        with _logged(record["identifier"], "DownloadVersion"):
             # tables.DowloadVersion
             date_dict = {
                 "JAN": "01",
@@ -492,7 +475,7 @@ def record_generator():
             )
             if release_dates:
                 # Version 1 is the first site release listing the study; Prerelease data are still unreleased
-                if (record["attributes"].get("study_access") or "").lower() != "prerelease":
+                if record["attributes"]["study_access"].lower() != "prerelease":
                     record["datePublished"] = release_dates[0]
                 recent_date = release_dates[-1]
                 record["distribution"] = {
@@ -501,7 +484,6 @@ def record_generator():
                     "name": distr_dic[recent_date].pop("dataset_name"),
                 }
 
-        with _logged(record["identifier"], "Contacts"):
             # tables.Contacts -- multiple
             record["author"] = [
                 {
@@ -512,7 +494,6 @@ def record_generator():
                 for hit in record["tables"]["Contacts"]
             ]
 
-        with _logged(record["identifier"], "HyperLinks"):
             # tables.HyperLinks
             hl_list = []
             for dict_ in record["tables"]["HyperLinks"]:
@@ -531,19 +512,17 @@ def record_generator():
             if hl_list:
                 record["isBasedOn"] = hl_list
 
-        with _logged(record["identifier"], "isRelatedTo"):
             # tables.AssociatedDatasets: other ClinEpiDB studies sharing a publication; keep current, distinct ones
             related = {}
             for hit in record["tables"]["AssociatedDatasets"]:
                 related_id = hit.get("associated_dataset_id")
-                if related_id in study_ids and related_id != record["identifier"] and related_id not in related:
+                if related_id in study_ids and related_id not in related:
                     related[related_id] = {"@type": "Dataset", "identifier": related_id, "url": STUDY_URL + related_id}
                     if hit.get("display_name"):
                         related[related_id]["name"] = _strip_tags(hit["display_name"])
             if related:
                 record["isRelatedTo"] = list(related.values())
 
-        with _logged(record["identifier"], "variableMeasured"):
             # Get variableMeasured
             eda_study_id = record["attributes"]["eda_study_id"]
             study_url = "https://clinepidb.org/eda/studies/%s" % eda_study_id
@@ -554,6 +533,9 @@ def record_generator():
             study_data = study_response.json()
             variableMeasured = get_variableMeasured(study_data["study"]["rootEntity"])
             record["variableMeasured"] = variableMeasured
+
+        except Exception as e:
+            logger.error("identifier:" + record["identifier"] + ": " + str(e))
 
         # Remove excess data
         record.pop("attributes")
