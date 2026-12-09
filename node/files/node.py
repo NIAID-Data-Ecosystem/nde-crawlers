@@ -232,7 +232,6 @@ def parse():
                 "aggregateElement": {"@type": "Sample"},
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
-            dates_published = []
             for sample in get_samples(get_list_page, table_info, project_id):
                 parsed_sample = parse_sample(sample)
                 if parsed_sample:
@@ -261,13 +260,9 @@ def parse():
                     s["numberOfItems"]["value"] += 1
                     add_aggregate_element(s["aggregateElement"], parsed_sample)
                     add_project_terms(output, parsed_sample)
-                    if date_published := parsed_sample.get("datePublished"):
-                        dates_published.append(date_published)
 
             if s.get("itemListElement"):
                 output["sample"] = s
-            if dates_published:
-                output["datePublished"] = min(dates_published)
 
             if table_info.get("expTables"):
                 for exp_table in table_info["expTables"]:
