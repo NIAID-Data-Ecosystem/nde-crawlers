@@ -33,15 +33,13 @@ def _get_client():
 LINEAGES = Cache("taxon_lineage", normalize=False)
 # taxid -> its parent's taxid, or None
 PARENTS = Cache("taxon_parent", normalize=False)
-# Rows older than this are fetched again, so taxonomy changes reach the records.
-_MAX_AGE = 365 * 86400
 
 
 def _load_cached(taxon_ids: Set[int], cache: dict, table: Cache):
     """Load `table` rows for the taxon ids not already in `cache`."""
     missing_ids = set(taxon_ids) - set(cache)
     if missing_ids:
-        cache.update({int(taxid): value for taxid, value in table.get_many(missing_ids, max_age=_MAX_AGE).items()})
+        cache.update({int(taxid): value for taxid, value in table.get_many(missing_ids).items()})
 
 
 def _load_cached_lineages(taxon_ids: Set[int], lineage_cache: dict):

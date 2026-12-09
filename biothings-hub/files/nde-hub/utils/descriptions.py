@@ -70,7 +70,6 @@ _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 _EXTRACT_MAX_ATTEMPTS = 4
 _EXTRACT_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_EXTRACT_FAILURE_TTL_SECONDS = 60 * 60
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
 _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 60 * 60
 
@@ -220,15 +219,14 @@ ADVANCED_DROP_RULES = {
 
 ONTOLOGY_PRIORITY = {"MONDO": 0, "HPO": 1, "DOID": 2, "NCIT": 3}
 
-# Record _id -> EXTRACT's TSV response; a miss is a failed request, retried after
-# _EXTRACT_FAILURE_TTL_SECONDS.
+# Record _id -> EXTRACT's TSV response, kept: asking again would resend every record. A miss is a
+# failed request, retried after an hour.
 EXTRACT_RESPONSES = {
-    _SPECIES_TYPE: Cache("extract_species", normalize=False),
-    _DISEASE_TYPE: Cache("extract_disease", normalize=False),
+    _SPECIES_TYPE: Cache("extract_species", normalize=False, max_age=None, miss_age=3600),
+    _DISEASE_TYPE: Cache("extract_disease", normalize=False, max_age=None, miss_age=3600),
 }
-# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure, retried after 90 days.
+# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure.
 TAXON_DETAILS = Cache("taxon_details", normalize=False)
-_TAXON_MISS_SECONDS = 90 * 86400
 # Rejected species mention/candidate keys and disease lookup keys, as misses.
 REJECTED_SPECIES = Cache("description_species_rejects", normalize=False)
 REJECTED_DISEASES = Cache("health_condition_rejects")
@@ -496,7 +494,7 @@ def _extract_entities(doc_list):
         ids_by_type = {_SPECIES_TYPE: species_ids, _DISEASE_TYPE: disease_ids}
         cached_by_type = {kind: EXTRACT_RESPONSES[kind].get_many(ids) for kind, ids in ids_by_type.items()}
         failed_by_type = {
-            kind: EXTRACT_RESPONSES[kind].misses(ids, max_age=_EXTRACT_FAILURE_TTL_SECONDS)
+            kind: EXTRACT_RESPONSES[kind].misses(ids)
             for kind, ids in ids_by_type.items()
         }
         pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
@@ -944,7 +942,7 @@ def _load_candidate_taxa(identifiers):
         return {}, set()
 
     started = time.monotonic()
-    failed_ids = TAXON_DETAILS.misses(identifiers, max_age=_TAXON_MISS_SECONDS)
+    failed_ids = TAXON_DETAILS.misses(identifiers)
     details_by_id = TAXON_DETAILS.get_many(set(identifiers) - failed_ids)
     missing = [
         identifier for identifier in identifiers if identifier not in failed_ids and identifier not in details_by_id

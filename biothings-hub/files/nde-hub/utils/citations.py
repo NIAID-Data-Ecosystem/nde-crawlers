@@ -39,13 +39,12 @@ from .term_matching import (
 )
 from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, query_condition
 
-# PMID -> its E-utilities citation and funding
-PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
+# PMID -> its E-utilities citation and funding; fetched again after 90 days, as PubMed adds DOIs and grants
+PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False, max_age=90 * 86400)
 # MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
 MESH_NAMES = Cache("mesh_names", normalize=False)
 # "<MeSH or taxon id>|<mention>" for PubTator pairs whose term doesn't match the mention, as misses
 PUBTATOR_REJECTS = Cache("pubtator_rejects")
-_REJECT_SECONDS = 90 * 86400
 _TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
 
 # PubTator3 annotations by entity type, as uploaded by the `pubtator` source:
@@ -77,8 +76,6 @@ _VALID_PMID_RE = re.compile(r"^[1-9]\d{0,8}$")
 # MeSH ids per ESearch + ESummary pair.
 _MESH_CHUNK_SIZE = 200
 _MESH_ID_RE = re.compile(r"^[CD]\d{6,9}$")
-# A MeSH id NCBI reported missing is asked again after 90 days.
-_MESH_MISS_SECONDS = 90 * 86400
 
 # PubTator sometimes annotates these as diseases for COVID-19; they are not.
 _INCORRECT_COVID_TERMS = frozenset(
@@ -263,7 +260,7 @@ def _warm_mesh_names(mesh_ids):
     An id NCBI neither names nor reports missing stays uncached and is asked again next batch.
     """
     mesh_ids = sorted(mesh_id for mesh_id in mesh_ids if _MESH_ID_RE.match(mesh_id))
-    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids, max_age=_MESH_MISS_SECONDS)
+    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids)
     for chunk in batched([mesh_id for mesh_id in mesh_ids if mesh_id not in known], _MESH_CHUNK_SIZE):
         try:
             names, missing = _fetch_mesh_names(chunk)
@@ -279,7 +276,7 @@ def get_disease_details(identifier, original_name):
     identifier = identifier.split(":")[-1]
     reject_key = f"{identifier}|{original_name}"
 
-    if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
+    if PUBTATOR_REJECTS.misses([reject_key]):
         return None
 
     if lookup_result := pubtator_lookup(original_name, "health_conditions"):
@@ -451,7 +448,7 @@ def update_record_species(rec, species_data):
                 standardized_dict = _as_augmented(lookup_result)
             else:
                 reject_key = f"{taxonomy_id}|{name}"
-                if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
+                if PUBTATOR_REJECTS.misses([reject_key]):
                     continue
                 try:
                     standardized_dict = get_species_details(name, taxonomy_id)

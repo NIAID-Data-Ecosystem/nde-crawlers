@@ -203,8 +203,9 @@ flowchart LR
 [cache.py](cache.py): every API answer the stages keep between uploads, in `/data/nde-hub/standardizers/cache.db`.
 
 - One table per `Cache("<table>")`, with rows `(key PRIMARY KEY, value, updated)`. `value` is JSON, or NULL for a miss: the question was asked and got no answer. `updated` is the write time in epoch seconds.
-- `put_many` stores answers; an answer replaces a miss. `miss_many` records misses; a miss never replaces an answer.
-- `get_many(keys, max_age=…)` and `misses(keys, max_age=…)` read only rows written in the last `max_age` seconds. Expiry is a `max_age` at the reader.
+- `put_many` stores answers; an answer replaces a miss. `miss_many` records misses; a miss replaces only an expired answer.
+- Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (nctid's fallback when ClinicalTrials.gov fails).
+- `items()` returns answers of any age: `terms` builds its in-memory lookup from them and fetches nothing itself.
 - `normalize=True` (the default) lower-cases and strips keys on write and read.
 - Reads go to the file every time; a row one worker writes is seen by the next read. Exception: `terms` loads `pubtator_species_terms` and `health_condition_terms` into memory once per upload, so it misses rows written later in that upload.
 - One connection per process and thread, WAL journal, 60 s busy timeout. Keep the file on local disk: WAL does not work over a network filesystem.
@@ -212,24 +213,24 @@ flowchart LR
 
 | Table | Key | Value | Written by | Read by | Misses, expiry |
 |---|---|---|---|---|---|
-| `pubmed_efetch` | PMID | `{citation, funding}` from EFetch | citations | citations | no misses, no expiry |
-| `mesh_names` | MeSH id | names, preferred first | citations | citations | miss: ESearch reports the id not found; asked again after 90 days |
-| `pubtator_species_terms` | mention ᴺ | species term | citations | citations, terms | — |
-| `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | — |
-| `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; asked again after 90 days |
-| `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; asked again after 90 days |
-| `extract_species`, `extract_disease` | record `_id`, lower-cased | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour |
-| `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | permanent |
-| `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | permanent |
+| `pubmed_efetch` | PMID | `{citation, funding}` from EFetch | citations | citations | no misses; fetched again after 90 days |
+| `mesh_names` | MeSH id | names, preferred first | citations | citations | miss: ESearch reports the id not found; asked again after 90 days. Answers 365 days |
+| `pubtator_species_terms` | mention ᴺ | species term | citations | citations, terms | 365 days (`terms` reads every row) |
+| `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | 365 days (`terms` reads every row) |
+| `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; asked again after 90 days. Answers 365 days |
+| `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; asked again after 90 days. Answers 365 days |
+| `extract_species`, `extract_disease` | record `_id`, lower-cased | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: asking again would resend every record |
+| `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
+| `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | asked again after 90 days |
 | `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
-| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | `funding.update_sqlite_db` | funding | — |
-| `crossref_funders` | funder name | `Organization` | `funding.standardize_funder` (funding, citations) | same | a name with no match is stored as a name-only answer; errors are not stored |
+| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | `funding.update_sqlite_db` | funding | never expires: the hub doesn't call `update_funding` |
+| `crossref_funders` | funder name | `Organization` | `funding.standardize_funder` (funding, citations) | same | a name with no match is stored as a name-only answer; errors are not stored. 365 days |
 | `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | fetched again after 365 days |
 | `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | fetched again after 365 days |
 | `trial_designs` | NCT id | `designModule` | nctid | nctid | fetched again after 30 days; older rows used when ClinicalTrials.gov fails or leaves the trial out |
-| `ncit_names` | NCIT IRI | label | nctid | nctid | failures not stored |
-| `pubmed_summaries` | PMID ᴺ | ESummary description | mdc | mdc | no misses |
-| `crossref_works` | DOI ᴺ | Crossref description | mdc | mdc | miss: Crossref has no work; asked again after 90 days |
+| `ncit_names` | NCIT IRI | label | nctid | nctid | failures not stored. 365 days |
+| `pubmed_summaries` | PMID ᴺ | ESummary description | mdc | mdc | no misses. 365 days |
+| `crossref_works` | DOI ᴺ | Crossref description | mdc | mdc | miss: Crossref has no work; asked again after 90 days. Answers 365 days |
 
 ᴺ normalized key.
 
@@ -466,7 +467,7 @@ flowchart LR
    - `reset=`: clears the module's in-process caches at the start of each upload.
    - `post_process` goes before the first active stage named in the tuple in `run_pipeline` (`("mdc", "lineage", "corrections")`). A stage that must see `post_process`'s output needs its name in that tuple.
 4. When ineligible records must not reach the module, filter the batch in the runner, as `_run_terms`, `_run_descriptions` and `_run_mdc` do.
-5. Keep API answers in a `Cache("<table>")`. Pass `max_age` to `misses` when a miss can later resolve, as for `mesh_names` and `crossref_works`.
+5. Keep API answers in a `Cache("<table>")`. Set `max_age` or `miss_age` when the defaults (365 and 90 days) don't fit the source, as for `pubmed_efetch` and `trial_designs`.
 6. Mark values the stage adds with a `from…: True` flag. Add the flag to `validate.AUGMENTED_FLAGS` when completeness should treat them as augmented.
 7. Add new fields to the mapping in [nde.py](../hub/dataload/nde.py), and to `check_schema` when they hold typed objects.
 8. Add the stage to this README and to the stage table in the [new-source skill](../../../../.claude/skills/new-source/SKILL.md).

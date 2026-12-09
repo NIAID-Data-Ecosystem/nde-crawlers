@@ -78,7 +78,6 @@ _CROSSREF_SIZE = 100
 _NCBI_PAUSE = 0.11 if GEO_API_KEY else 0.34
 _CROSSREF_PAUSE = 0.4 if GEO_EMAIL else 1.0
 
-_MISS_SECONDS = 90 * 86400
 _ATTEMPTS = 5
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 _RETRY_SECONDS = 5
@@ -373,7 +372,7 @@ def _describe(dois):
 
     crossref_dois = [doi for doi in dois if doi not in described and doi not in failed]
     works = CROSSREF.get_many(crossref_dois)
-    crossref_misses = CROSSREF.misses(crossref_dois, max_age=_MISS_SECONDS)
+    crossref_misses = CROSSREF.misses(crossref_dois)
     ask = [doi for doi in crossref_dois if doi not in works and doi not in crossref_misses]
     if ask:
         fetched, absent, crossref_failed = _crossref_descriptions(ask)

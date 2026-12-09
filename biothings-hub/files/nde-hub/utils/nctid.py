@@ -8,7 +8,7 @@ refreshed from it before each upload when the hub is configured for it
 (`drive_lookups.py`).
 
 Designs are fetched a few hundred trials per request and cached
-(`cache.Cache`). A cached design is refetched once it is `_CACHE_DAYS` old,
+(`cache.Cache`). A cached design is refetched once it is 30 days old,
 since a trial's design can be amended while it is still recruiting; if
 clinicaltrials.gov cannot answer, the stale design is used instead.
 """
@@ -31,7 +31,6 @@ NCIT_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/ontologies/ncit/terms"
 
 # The IDs travel in the query string: 500 is ~7 KB, and 1,000 is rejected as too long.
 _REQUEST_SIZE = 400
-_CACHE_DAYS = 30
 # One malformed ID fails the whole request, so only well-formed ones are sent.
 _NCT_ID = re.compile(r"NCT\d{8}")
 
@@ -39,7 +38,7 @@ _DESIGN_COLUMNS = ["studytype", "studymodel", "designmodel", "designmethod"]
 _IRI_COLUMNS = ["IRI", "IRI.1", "IRI.2"]
 
 # nctid -> the trial's designModule
-DESIGNS = Cache("trial_designs", normalize=False)
+DESIGNS = Cache("trial_designs", normalize=False, max_age=30 * 86400)
 # NCIT IRI -> label, only for labels OLS actually returned
 NCIT_NAMES = Cache("ncit_names", normalize=False)
 
@@ -98,7 +97,7 @@ def _fetch_designs(nctids):
 def trial_designs(nctids):
     """{nctid: designModule} for `nctids`, from the cache or clinicaltrials.gov."""
     nctids = set(nctids)
-    designs = DESIGNS.get_many(nctids, max_age=_CACHE_DAYS * 86400)
+    designs = DESIGNS.get_many(nctids)
 
     to_fetch = sorted(nctids - designs.keys())
     fetched = {}
@@ -113,7 +112,7 @@ def trial_designs(nctids):
     designs.update(fetched)
 
     unanswered = set(to_fetch) - fetched.keys()
-    stale = DESIGNS.get_many(unanswered)
+    stale = DESIGNS.get_many(unanswered, any_age=True)
     designs.update(stale)
 
     logger.info(

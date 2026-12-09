@@ -25,7 +25,8 @@ from .common import as_list
 # normalize=False: both tables are keyed by the caller's own spelling -- grants by
 # `_funding_key` (which strips every space, not just the ends) and funders by the
 # raw name the source supplied.
-FUNDING_LOOKUP = Cache("nih_grants", normalize=False)
+# filled only by update_funding, which the hub doesn't call, so it never expires
+FUNDING_LOOKUP = Cache("nih_grants", normalize=False, max_age=None)
 FUNDERS = Cache("crossref_funders", normalize=False)
 
 

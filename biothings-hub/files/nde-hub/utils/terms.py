@@ -54,7 +54,6 @@ SPECIES_TERMS = Cache("pubtator_species_terms")
 HEALTH_CONDITION_TERMS = Cache("health_condition_terms")
 # Species resolved here or by descriptions; a miss is a name that resolved to nothing.
 SPECIES_DETAILS = Cache("species_details")
-_MISS_SECONDS = 90 * 86400
 
 _lookup_cache = None
 _identifier_resolutions = {}
@@ -560,7 +559,7 @@ def _resolve_species(unstandardized):
         return {}
 
     resolved = SPECIES_DETAILS.get_many(unstandardized)
-    negative_cache = SPECIES_DETAILS.misses(unstandardized, max_age=_MISS_SECONDS)
+    negative_cache = SPECIES_DETAILS.misses(unstandardized)
 
     need_uniprot = []
     need_text2term = []
