@@ -98,7 +98,6 @@ def record_generator():
     request = _get_with_retries(api_command)
     json_records = request.json()
     logging.info("[INFO] processing %s records...." % len(json_records["records"]))
-    dataset_names = {record["id"][0]["value"]: _strip_tags(record["displayName"]) for record in json_records["records"]}
     # paginate through records
     for _record_dict in json_records["records"]:
         # add custom values to the record
@@ -199,21 +198,18 @@ def record_generator():
         if species:
             _record_dict["species"] = species
 
-        # tables.HyperLinks: data files go to distribution, VEuPathDB dataset pages to isRelatedTo, other links to
-        # isBasedOn; empty and malformed URLs are dropped
+        # tables.HyperLinks: data files go to distribution, other links to isBasedOn; empty and malformed URLs and
+        # VEuPathDB dataset pages (retired, or already in AssociatedDatasets) are dropped
         # tables.GenomeHistory: the current INSDC assembly
         is_based_on = []
         distribution = []
-        linked_datasets = []
         for hit in _record_dict["tables"]["HyperLinks"]:
             url = (hit["url"] or "").strip()
             parsed = urlparse(url)
-            if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc:
+            if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc or "/record/dataset/" in parsed.path:
                 continue
             name = _strip_tags(hit["text"] or "")
-            if "/record/dataset/" in parsed.path:
-                linked_datasets.append(parsed.path.rstrip("/").split("/")[-1])
-            elif DATA_FILE_PATTERN.search(parsed.path):
+            if DATA_FILE_PATTERN.search(parsed.path):
                 download = {"@type": "DataDownload", "contentUrl": url}
                 if name:
                     download["name"] = name
@@ -242,7 +238,7 @@ def record_generator():
         if is_based_on:
             _record_dict["isBasedOn"] = is_based_on
 
-        # tables.AssociatedDatasets, then HyperLinks dataset pages of datasets VEuPathDB still lists
+        # tables.AssociatedDatasets
         related = {}
         for hit in _record_dict["tables"]["AssociatedDatasets"]:
             dataset_id = hit["associated_dataset_id"]
@@ -254,14 +250,6 @@ def record_generator():
                 }
                 if hit["display_name"]:
                     related[dataset_id]["name"] = _strip_tags(hit["display_name"])
-        for dataset_id in linked_datasets:
-            if dataset_id in dataset_names and dataset_id != _record_dict["identifier"] and dataset_id not in related:
-                related[dataset_id] = {
-                    "@type": "Dataset",
-                    "identifier": dataset_id,
-                    "url": f"{WEBAPP_URL}/app/record/dataset/{dataset_id}",
-                    "name": dataset_names[dataset_id],
-                }
         if related:
             _record_dict["isRelatedTo"] = list(related.values())
 
