@@ -46,6 +46,8 @@ def build_species(names, taxids):
 
 
 _BIOPROJECT_ACCESSION = re.compile(r"\bPRJ[A-Z]{2}\d+\b")
+PUBMED_URL = re.compile(r"https?://(?:www\.)?(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pubmed)/(\d+)")
+DOI_URL = re.compile(r"https?://(?:dx\.)?doi\.org/(10\.\S+)", re.IGNORECASE)
 
 
 def build_bioprojects(relations, series_title=None, gp_ids=None):
@@ -528,6 +530,20 @@ def parse_gse(data_folder):
                 output["pmids"] = ",".join(pmids)
             else:
                 output["pmids"] = pmids
+        elif links := item.get("!Series_web_link"):
+            # Without a PubMed id, the series' web links are its citations.
+            pmids, citations = [], []
+            for link in links if isinstance(links, list) else [links]:
+                if m := PUBMED_URL.match(link):
+                    pmids.append(m.group(1))
+                elif m := DOI_URL.match(link):
+                    citations.append({"@type": "ScholarlyArticle", "doi": m.group(1)})
+                else:
+                    citations.append({"@type": "CreativeWork", "url": link})
+            if pmids:
+                output["pmids"] = ",".join(pmids)
+            if citations:
+                output["citation"] = citations
 
         if descriptions := item.get("!Series_summary"):
             if isinstance(descriptions, list):
