@@ -158,6 +158,7 @@ def _spatial_coverage(root):
                 "longitude": float(point.findtext(f"./{NS}pointLongitude")),
             }
         if len(place) > 1:
+            place["locationType"] = "unknown"
             places.append(place)
     return places
 
