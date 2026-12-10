@@ -101,9 +101,19 @@ SAME_AS_RELATIONS = ("BioSample: ", "SRA: ")
 
 FILE_URL_SCHEMES = ("ftp://", "http://", "https://")
 
-# EDAM formats by EDAM's file-extension annotation, for the extensions GEO supplementary files use.
+# EDAM formats by EDAM's file-extension annotation or label, for the extensions GEO supplementary files use.
 EDAM_FORMATS = {
+    "bed": "http://edamontology.org/format_3003",
+    "bedgraph": "http://edamontology.org/format_3583",
+    "bigwig": "http://edamontology.org/format_3006",
+    "bw": "http://edamontology.org/format_3006",
+    "cel": "http://edamontology.org/format_1638",
+    "chp": "http://edamontology.org/format_1644",
     "csv": "http://edamontology.org/format_3752",
+    "gpr": "http://edamontology.org/format_3829",
+    "h5": "http://edamontology.org/format_3590",
+    "hdf5": "http://edamontology.org/format_3590",
+    "idat": "http://edamontology.org/format_3578",
     "json": "http://edamontology.org/format_3464",
     "loom": "http://edamontology.org/format_3913",
     "mtx": "http://edamontology.org/format_3916",
@@ -111,6 +121,9 @@ EDAM_FORMATS = {
     "tab": "http://edamontology.org/format_3475",
     "tar": "http://edamontology.org/format_3981",
     "tsv": "http://edamontology.org/format_3475",
+    "txt": "http://edamontology.org/format_2330",
+    "xls": "http://edamontology.org/format_3468",
+    "xlsx": "http://edamontology.org/format_3620",
     "xml": "http://edamontology.org/format_2332",
     "zip": "http://edamontology.org/format_3987",
 }
