@@ -263,11 +263,13 @@ def parse():
                 output["dateModified"] = parser.parse(modified_on).strftime("%Y-%m-%d")
 
             # The API flags only embargoed and confidential datasets. embargo_date stays set after
-            # the embargo ends. Confidential datasets (files by request to the author) get no value.
+            # the embargo ends. Confidential datasets (files by request to the author) are Restricted.
             embargo_date = metadata.get("embargo_date")
             if embargo_date and parser.parse(embargo_date).date() >= datetime.now(timezone.utc).date():
                 output["conditionsOfAccess"] = "Embargoed"
-            elif not metadata.get("confidential"):
+            elif metadata.get("confidential"):
+                output["conditionsOfAccess"] = "Restricted"
+            else:
                 output["conditionsOfAccess"] = "Open"
                 output["isAccessibleForFree"] = True
 
