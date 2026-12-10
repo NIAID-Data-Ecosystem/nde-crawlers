@@ -30,9 +30,13 @@ from .common import as_list, request_json
 # raw name the source supplied.
 FUNDING_LOOKUP = Cache("nih_grants", normalize=False)
 FUNDERS = Cache("crossref_funders", normalize=False)
+# Crossref Funder ID -> the ROR organization that lists it.
+RORS = Cache("ror_funder_ids", normalize=False)
 
 REPORTER_URL = "https://api.reporter.nih.gov/v2/projects/search"
 ROR_URL = "https://api.ror.org/v2/organizations"
+# A Crossref Funder ID, bare or as a DOI, e.g. 100000865 or https://doi.org/10.13039/501100020018.
+_CROSSREF_FUNDER_ID = re.compile(r"(?:https?://(?:dx\.)?doi\.org/)?(?:10\.13039/)?(\d{9,12})", re.IGNORECASE)
 # [application type][activity code] IC serial[-support year[suffix]], e.g. 1R35GM130311-01A1.
 # The group names are RePORTER's `project_num_split` fields.
 _PROJECT_NUM = re.compile(
@@ -117,21 +121,57 @@ def standardize_funder(funder):
     return funder_dict
 
 
+def _ror(crossref_id):
+    """{"id", "parent"} of the ROR organization listing Crossref Funder ID `crossref_id`, or None when none does.
+
+    A ROR error raises requests.RequestException or ValueError, and nothing is stored.
+    """
+    if cached := RORS.get(crossref_id):
+        return cached
+    if RORS.misses([crossref_id]):
+        return None
+    items = request_json("GET", ROR_URL, params={"query.advanced": f'external_ids.all:"{crossref_id}"'}).get("items")
+    if not items:
+        RORS.miss_many([crossref_id])
+        return None
+    ror = {"id": items[0]["id"]}
+    if parents := [r["label"] for r in items[0].get("relationships", []) if r.get("type") == "parent"]:
+        ror["parent"] = parents[0]
+    RORS.put(crossref_id, ror)
+    return ror
+
+
 def _add_ror(funder_dict):
     """Replace the Crossref Funder ID with the ROR id of the organization listing it, adding its parent's name."""
-    query = f'external_ids.all:"{funder_dict["identifier"]}"'
-    if items := request_json("GET", ROR_URL, params={"query.advanced": query}).get("items"):
-        funder_dict["identifier"] = items[0]["id"]
-        parents = [r["label"] for r in items[0].get("relationships", []) if r.get("type") == "parent"]
-        if parents:
-            funder_dict["parentOrganization"] = parents[0]
+    if ror := _ror(funder_dict["identifier"]):
+        funder_dict["identifier"] = ror["id"]
+        if parent := ror.get("parent"):
+            funder_dict["parentOrganization"] = parent
+
+
+def _as_ror(identifier):
+    """A source's funder identifier, a Crossref Funder ID replaced with its ROR id when ROR lists it."""
+    if match := _CROSSREF_FUNDER_ID.fullmatch(str(identifier).strip()):
+        try:
+            if ror := _ror(match[1]):
+                return ror["id"]
+        except (requests.RequestException, ValueError) as e:
+            logger.error("Error fetching ROR id for %s: %s", identifier, e)
+    return identifier
 
 
 def _standardized(funder):
-    """The standardized form of `funder`, keeping the identifiers the source gave and CrossRef did not."""
+    """The standardized form of `funder`, keeping the identifiers the source gave and the stage did not.
+
+    A source's Crossref Funder ID is compared, and kept, as its ROR id, like the stage's own.
+    """
     standardized = dict(standardize_funder(funder["name"]))
     identifiers = as_list(standardized.get("identifier"))
-    if extra := [i for i in as_list(funder.get("identifier")) if i and i not in identifiers]:
+    extra = []
+    for identifier in as_list(funder.get("identifier")):
+        if identifier and (identifier := _as_ror(identifier)) not in identifiers + extra:
+            extra.append(identifier)
+    if extra:
         identifiers += extra
         standardized["identifier"] = identifiers[0] if len(identifiers) == 1 else identifiers
     return standardized
