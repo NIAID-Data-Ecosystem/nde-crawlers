@@ -4,7 +4,8 @@ Runs whenever a batch of records carries `funding`:
 
   * a `funding.identifier` that is an NIH project or contract number is looked
     up in NIH RePORTER and, on a match, the whole entry is replaced with
-    RePORTER's grant,
+    RePORTER's grant; a grant RePORTER doesn't match keeps its funders, their
+    Crossref Funder IDs replaced with ROR ids,
   * otherwise each `funding.funder` name is standardized against CrossRef,
     and a Crossref Funder ID is replaced with the funder's ROR id,
   * a grant listed earlier in the record (the same entry, or the same
@@ -189,6 +190,17 @@ def _standardize_funders(entry):
                 funder[i] = _standardized(funder_dict)
 
 
+def _funder_ids_as_ror(entry):
+    """Replace the Crossref Funder IDs of `entry`'s funders with their ROR ids."""
+    for funder in as_list(entry.get("funder")):
+        if isinstance(funder, dict) and funder.get("identifier"):
+            identifiers = []
+            for identifier in as_list(funder["identifier"]):
+                if (identifier := _as_ror(identifier)) not in identifiers:
+                    identifiers.append(identifier)
+            funder["identifier"] = identifiers[0] if len(identifiers) == 1 else identifiers
+
+
 def _ensure_funding_types(entry):
     """Backfill types on a grant and its utility-created nested objects."""
     entry.setdefault("@type", "MonetaryGrant")
@@ -248,11 +260,13 @@ def standardize_funding(docs, source=None):
                 continue
             _ensure_funding_types(entry)
             if identifier := entry.get("identifier"):
-                # A curated grant replaces the whole entry; a miss leaves it untouched.
+                # A curated grant replaces the whole entry; a miss keeps it, its funders' Crossref Funder IDs as ROR ids.
                 if cached := funding_cache.get(_funding_key(identifier)):
                     cached = _ensure_funding_types(cached)
                     # A PubMed grant stays marked as one.
                     entries[i] = dict(cached, fromPMID=True) if entry.get("fromPMID") else cached
+                else:
+                    _funder_ids_as_ror(entry)
                 continue
             if entry.get("fromPMID"):
                 # citations standardized its funder from the PubMed agency name.
