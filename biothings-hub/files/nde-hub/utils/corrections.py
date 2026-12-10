@@ -1,3 +1,13 @@
+"""Curated sourceOrganization corrections.
+
+Runs on every record. A correction in the nde-metadata-corrections GitHub
+repository is a `<name>_correction.json` (the organizations, and optionally
+`fundingIdentifiers`) with a `<name>_records.txt` (the records it applies to).
+A matching record gains the correction's organizations in `sourceOrganization`,
+flagged `correctionApproved`. The index built from GitHub is kept in a file the
+uploader processes share, for 24 hours.
+"""
+
 import fcntl
 import json
 import math
@@ -398,43 +408,21 @@ def apply_corrections(doc):
     `funding.identifier`, which catches records added since that records list was
     last regenerated. A correction matching both ways is applied once.
     """
-    try:
-        index = get_corrections_index()
-    except Exception as e:
-        logger.error("Failed to get corrections index - skipping corrections: %s", e)
-        return doc
-
+    index = get_corrections_index()
     doc_id = doc.get("_id", "").lower()
-    applied_corrections = set()
+    matches = [(correction, "ID") for correction in index["by_id"].get(doc_id, [])]
+    matches += [
+        (correction, "funding")
+        for correction in index["by_funding"]
+        if _match_funding(doc.get("funding"), correction["patterns"])
+    ]
 
-    # --- Strategy 1: ID-based matching ---
-    if doc_id and doc_id in index["by_id"]:
-        for correction in index["by_id"][doc_id]:
-            cname = correction["name"]
-            if cname not in applied_corrections:
-                doc = update_source_organization(doc, correction["organizations"], correction["approved"])
-                applied_corrections.add(cname)
-                logger.debug(
-                    "Applied correction '%s' to '%s' (matched by ID, approved=%s)",
-                    cname,
-                    doc_id,
-                    correction["approved"],
-                )
-
-    # --- Strategy 2: Funding-based matching ---
-    doc_funding = doc.get("funding")
-    if doc_funding:
-        for correction in index["by_funding"]:
-            cname = correction["name"]
-            if cname not in applied_corrections:
-                if _match_funding(doc_funding, correction["patterns"]):
-                    doc = update_source_organization(doc, correction["organizations"], correction["approved"])
-                    applied_corrections.add(cname)
-                    logger.debug(
-                        "Applied correction '%s' to '%s' (matched by funding, approved=%s)",
-                        cname,
-                        doc_id,
-                        correction["approved"],
-                    )
-
+    applied = set()
+    for correction, matched_by in matches:
+        name, approved = correction["name"], correction["approved"]
+        if name in applied:
+            continue
+        applied.add(name)
+        update_source_organization(doc, correction["organizations"], approved)
+        logger.debug("Applied correction '%s' to '%s' (matched by %s, approved=%s)", name, doc_id, matched_by, approved)
     return doc
