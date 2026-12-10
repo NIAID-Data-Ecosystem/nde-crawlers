@@ -312,11 +312,8 @@ class TychoItemProcessorPipeline:
                         grant["url"] = grant_url
                     else:
                         grant["identifier"] = acknowledge["identifier"]["identifier"]
-                # Award number of the DataCite fundingReference whose awardTitle is the grant name.
-                # The hub looks every funding.identifier up in NIH RePORTER; Gates' 49276, Tycho's only
-                # digits-only number, matches NIMH 1S15MH049276-01 there.
-                award_number = award_numbers.get(acknowledge.get("name"))
-                if "identifier" not in grant and award_number and not award_number.isdigit():
+                # Award number of the DataCite fundingReference whose awardTitle is the grant name
+                if "identifier" not in grant and (award_number := award_numbers.get(acknowledge.get("name"))):
                     grant["identifier"] = award_number
                 f_list = []
                 if funders := acknowledge.get("funders"):
