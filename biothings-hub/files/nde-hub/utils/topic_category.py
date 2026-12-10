@@ -42,8 +42,12 @@ def load_topics(source):
     with open(lookup_file(source), "r") as file:
         topic_categories = json.load(file)
 
-    topic_dict = {list(item.keys())[0]: list(item.values())[0] for item in topic_categories}
-    all_topics = sorted({topic.strip('"') for topics in topic_dict.values() for topic in topics})
+    topic_dict = {
+        record_id: [topic.strip('"') for topic in topics]
+        for item in topic_categories
+        for record_id, topics in item.items()
+    }
+    all_topics = sorted({topic for topics in topic_dict.values() for topic in topics})
 
     if not os.path.exists(os.path.join(CACHE_DIR, "edam")):
         logger.info("Caching the EDAM ontology in %s", CACHE_DIR)
@@ -84,10 +88,9 @@ def add_topic_category(docs, source):
 
         topic_categories = doc.setdefault("topicCategory", [])
         existing_ids = {topic_item.get("identifier") for topic_item in topic_categories}
-        has_exception_topic = any(topic.strip('"') in EXCEPTION_TOPICS for topic in topics)
+        has_exception_topic = not EXCEPTION_TOPICS.isdisjoint(topics)
 
         for topic in topics:
-            topic = topic.strip('"')
             term = topic_mapping.get(topic)
             if not term:
                 continue
