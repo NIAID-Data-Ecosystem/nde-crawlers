@@ -1,11 +1,12 @@
 source_property,nde_property
 Study Name,name
 Study Abbreviation,alternateName
-citation,citation.name
+citation,"citation.name, creditText, author.name"
 DOI,citation.doi
-Publication URLs,citation.url
+Publication URLs,citation
 NICHD Division/Branch/Center,funding.funder.name
 Study Description,description
+population.description,description
 Clinical Research Network Name,author.name
 Principal Investigator(s),author.name
 Keywords,keywords
@@ -13,12 +14,13 @@ Topic,keywords
 Requires IRB approval to obtain data,conditionsOfAccess
 Additional Approval Entity,conditionsOfAccess
 Study Type,measurementTechnique.name
-ClinicalTrials.gov URL,mainEntityOfPage
-StudyCollectionStartDate,temporalCoverage.startDate
-StudyCollectionEndDate,temporalCoverage.endDate
+ClinicalTrials.gov URL,"mainEntityOfPage, nctid"
+timeLine,temporalCoverage
+population.population.Location,spatialCoverage.name
 approvalDate,datePublished
-Population Description,description
-descriptiveDocuments,"hasPart,isBasedOn"
+studyUpdateDate,dateModified
+descriptiveDocuments,"hasPart, isBasedOn"
+Publications from DASH Data Reuse,citedBy
 datasetTitle,name
 datasetDescription,description
-datasetFormat,encodingFormat
+datasetFormat,distribution.encodingFormat
