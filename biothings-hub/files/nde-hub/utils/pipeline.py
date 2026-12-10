@@ -660,7 +660,7 @@ def _post_process_stage(post_process):
 # The pipeline
 # ---------------------------------------------------------------------------
 def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None):
-    """Run `docs` through every applicable stage, then finish each document.
+    """Clean each description, run `docs` through every applicable stage, then finish each document.
 
     Yields documents ready for MongoDB. Oversized documents are dropped with a
     warning; everything else is validated by `check_schema` and will raise if
@@ -711,6 +711,9 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
     try:
         for batch in batched(docs, batch_size):
             total += len(batch)
+            for doc in batch:
+                # Before the stages: EXTRACT reads, and its cache key hashes, the description as stored.
+                clean_description(doc)
             source_state = _snapshot_docs(batch, summary_fields, keyed=True)
             for stage in stages:
                 applied = stage.applies(batch)
@@ -757,7 +760,6 @@ def finalize(doc):
     # Before scoring, so a placeholder that gets dropped earns no completeness credit.
     drop_placeholder_terms(doc)
     add_metadata_score(doc)
-    clean_description(doc)
 
     # final validation and size check
     check_schema(doc)
