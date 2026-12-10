@@ -336,16 +336,21 @@ def build_doc(content, record_id, types, missing_types):
     for creator in root.findall(f".//{NS}creator"):
         author = {"@type": "Person"}
         name = creator.find(f"./{NS}creatorName")
-        affiliation = creator.find(f"./{NS}affiliation")
         orcid = creator.find(f"./{NS}nameIdentifier[@nameIdentifierScheme='ORCID']")
         if name is not None:
             author["name"] = name.text
-        # elasticsearch cannot index strings longer than 32766 chars
-        if affiliation is not None and affiliation.text and len(affiliation.text) < 30000:
-            author["affiliation"] = {"@type": "Organization", "name": affiliation.text}
+        affiliations = []
+        for affiliation in creator.findall(f"./{NS}affiliation"):
+            # elasticsearch cannot index strings longer than 32766 chars
+            if not affiliation.text or len(affiliation.text) >= 30000:
+                continue
+            organization = {"@type": "Organization", "name": affiliation.text}
             ror = (affiliation.get("affiliationIdentifier") or "").strip().rstrip("/")
             if ror and (affiliation.get("affiliationIdentifierScheme") or "").upper() == "ROR":
-                author["affiliation"]["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
+                organization["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
+            affiliations.append(organization)
+        if affiliations:
+            author["affiliation"] = affiliations[0] if len(affiliations) == 1 else affiliations
         if orcid is not None:
             author["identifier"] = orcid.text
         if author:
