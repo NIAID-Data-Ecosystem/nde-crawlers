@@ -512,7 +512,7 @@ class Dataverse(NDEDatabase):
 
     @classmethod
     def _extract_fields_from_dataverse_json(cls, dv_json):
-        """NDE fields built from the metadata blocks of a dataverse_json export: only those it has values for"""
+        """NDE fields built from a dataverse_json export: only those it has values for"""
         fields = cls._dataverse_json_fields(dv_json)
         output = {}
 
@@ -559,6 +559,14 @@ class Dataverse(NDEDatabase):
             output["inLanguage"] = [{"@type": "Language", "name": language} for language in languages]
         if alternate_names := cls._values(fields.get("alternativeTitle")):
             output["alternateName"] = alternate_names
+
+        # a restricted file needs an approved request; a dataset with any is Restricted
+        if files := dv_json.get("datasetVersion", {}).get("files"):
+            if any(file.get("restricted") for file in files):
+                output["conditionsOfAccess"] = "Restricted"
+            else:
+                output["conditionsOfAccess"] = "Open"
+                output["isAccessibleForFree"] = True
 
         return output
 
