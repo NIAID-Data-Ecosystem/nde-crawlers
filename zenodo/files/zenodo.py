@@ -44,6 +44,8 @@ RELATIONS = {
     "IsCompiledBy": "isBasedOn",
     "IsSourceOf": "isBasisFor",
     "HasPart": "hasPart",
+    "IsPartOf": "isPartOf",
+    "IsSupplementedBy": "isRelatedTo",
 }
 # resourceTypeGeneral values of Zenodo's publication resource types
 PUBLICATION_TYPES = {
@@ -365,7 +367,7 @@ def build_doc(content, record_id, types, missing_types):
     if root.find(f".//{NS}relatedIdentifier[@relationType='IsObsoletedBy']") is not None:
         output["creativeWorkStatus"] = "Retired"
 
-    # citation, citedBy, isBasedOn, isBasisFor, hasPart
+    # citation, citedBy, isBasedOn, isBasisFor, hasPart, isPartOf, isRelatedTo
     related = {}
     for rel in root.findall(f".//{NS}relatedIdentifier"):
         value = (rel.text or "").strip()
@@ -374,9 +376,14 @@ def build_doc(content, record_id, types, missing_types):
         field = RELATIONS[rel.get("relationType")]
         id_type = rel.get("relatedIdentifierType")
         general = rel.get("resourceTypeGeneral")
-        if field == "citation" and not _is_publication(general, id_type, value):
+        # communities are sdPublisher
+        if field == "isPartOf" and "https://zenodo.org/communities/" in value:
             continue
-        if general:
+        if field == "citation" and not _is_publication(general, id_type, value):
+            field = "isRelatedTo"
+        if field in ("isPartOf", "isRelatedTo"):
+            work_type = "CreativeWork"
+        elif general:
             work_type = "ScholarlyArticle" if general in PUBLICATION_TYPES else "CreativeWork"
         else:
             work_type = "ScholarlyArticle" if field in ("citation", "citedBy") else "CreativeWork"
