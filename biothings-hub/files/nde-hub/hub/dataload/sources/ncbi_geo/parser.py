@@ -523,6 +523,9 @@ def parse_gse(data_folder):
                     logger.error(traceback.format_exc())
                     continue
 
+            # The tags mapping_dict.json sends to variableMeasured are the series' measured variables.
+            if variables := sample["aggregateElement"].pop("variableMeasured", None):
+                output["variableMeasured"] = variables
             if sample.get("itemListElement"):
                 # logger.info(f"gse_id: {output['_id']}")
                 # logger.info(f"sample: {sample}")
