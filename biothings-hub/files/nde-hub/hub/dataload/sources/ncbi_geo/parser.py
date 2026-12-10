@@ -174,6 +174,19 @@ def parse_soft_series(filepath):
     return result
 
 
+def platform_title(gpl_dir, gpl, titles):
+    """!Platform_title of a platform that isn't virtual; None when the dump has no record for it.
+
+    Dumps made before the dumper kept PLATFORM records have no gpl folder.
+    """
+    if gpl not in titles:
+        path = os.path.join(gpl_dir, gpl[:3] + gpl[3:].zfill(6)[:3] + "nnn", f"{gpl}.txt")
+        platform = parse_soft_series(path) if os.path.exists(path) else {}
+        # A virtual platform (sequencing, SAGE) names a technique and an organism, not an instrument.
+        titles[gpl] = platform.get("!Platform_title") if platform.get("!Platform_distribution") != "virtual" else None
+    return titles[gpl]
+
+
 def parse_gsm_summary(filepath):
     """
     Parse only the GSM fields a parent GSE document consumes.
@@ -208,6 +221,7 @@ def parse_gsm(data_folder):
         nde_mapping = json.load(f)
     with open(Path(__file__).resolve().parent / "mapping_dict.json", "r") as f:
         sample_mapping = json.load(f)
+    gpl_dir, platform_titles = os.path.join(data_folder, "gpl"), {}
 
     for item in records:
         if not item.get("!Sample_geo_accession"):
@@ -296,6 +310,15 @@ def parse_gsm(data_folder):
                 output["instrument"] = [{"@type": "DefinedTerm", "name": i} for i in instrument]
             else:
                 output["instrument"] = {"@type": "DefinedTerm", "name": instrument}
+        elif isinstance(gpl := item.get("!Sample_platform_id"), str) and (
+            title := platform_title(gpl_dir, gpl, platform_titles)
+        ):
+            # Array samples have no instrument model; their platform names the array.
+            output["instrument"] = {
+                "@type": "DefinedTerm",
+                "name": title,
+                "url": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + gpl,
+            }
 
         mts = []
 
