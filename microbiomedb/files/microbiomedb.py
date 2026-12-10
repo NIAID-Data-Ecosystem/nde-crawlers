@@ -4,6 +4,8 @@ import logging
 import re
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)-8s %(name)s %(message)s", level=logging.INFO, datefmt="%Y-%m-%d %H:%M:%S"
@@ -41,24 +43,52 @@ def _obi_term(name, number):
 
 AMPLICON_16S = _obi_term("16s ribosomal gene sequencing assay", "0002763")
 METAGENOME = _obi_term("whole metagenome sequencing assay", "0002623")
+MASS_SPECTROMETRY = _obi_term("mass spectrometry assay", "0000470")
+
+# Each study's entity tree in MicrobiomeDB's analysis service (EDA) names its assays by
+# ontology term: OBI terms, and a VEuPathDB term for each 16S gene region
+# ("16S rRNA (V4) assay" is EUPATH_0000813). The service needs the guest token that
+# GUEST_URL sets as a cookie.
+GUEST_URL = "https://microbiomedb.org/mbio/service/users/current"
+EDA_STUDY_URL = "https://microbiomedb.org/eda/studies/{}"
+ASSAYS = {"OBI_0002623": METAGENOME, "OBI_0000470": MASS_SPECTROMETRY}
+# The entities above the assays: participants, their repeated measures and samples.
+NOT_ASSAYS = {"EUPATH_0000096", "EUPATH_0000738", "EUPATH_0000609"}
 
 DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+")
 
+session = requests.Session()
+session.mount(
+    "https://",
+    HTTPAdapter(max_retries=Retry(total=5, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504))),
+)
 
-def map_sequencing(card_points):
-    """The sequencing a study's key facts state, as in "1091 stool samples; V4 region of 16S rRNA gene."
 
-    Every study states it with the same phrases: "16S rRNA gene" for amplicon
-    sequencing and "'shotgun' metagenomic sequencing" otherwise. MORDOR's
-    "'shotgun' metagenomic sequencing of RNA" is a metagenome sequencing assay
-    too, as curated on #403.
-    """
+def _assay_term(entity):
+    """The measurementTechnique an entity of a study's tree stands for, or None."""
+    entity_id, name = entity.get("id") or "", entity.get("displayName") or ""
+    if entity_id in ASSAYS:
+        return ASSAYS[entity_id]
+    if re.match(r"16S rRNA\b", name, re.IGNORECASE):
+        return AMPLICON_16S
+    if entity_id.startswith("OBI_"):
+        # An assay with no term here yet keeps MicrobiomeDB's name for it.
+        return _obi_term(name, entity_id.removeprefix("OBI_"))
+    if entity_id not in NOT_ASSAYS:
+        logger.warning("No measurementTechnique for MicrobiomeDB entity %s (%s)", entity_id, name)
+    return None
+
+
+def get_assays(eda_study_id):
+    """The measurementTechnique terms of the assays in a study's entity tree."""
+    response = session.get(EDA_STUDY_URL.format(eda_study_id), headers={"Accept": "application/json"}, timeout=60)
+    response.raise_for_status()
+    entities = [response.json()["study"]["rootEntity"]]
     techniques = {}
-    for point in card_points:
-        if re.search(r"\b16S rRNA\b", point, re.IGNORECASE):
-            techniques.setdefault(AMPLICON_16S["name"], AMPLICON_16S)
-        if re.search(r"\bshotgun\W*metagenomic", point, re.IGNORECASE):
-            techniques.setdefault(METAGENOME["name"], METAGENOME)
+    for entity in entities:
+        entities.extend(entity.get("children") or [])
+        if term := _assay_term(entity):
+            techniques.setdefault(term["identifier"], term)
     return [dict(term) for term in techniques.values()]
 
 
@@ -78,6 +108,8 @@ def parse():
     request = requests.get(url)
     logger.info("Request made. HTTP STATUS: %d", request.status_code)
     records = request.json()
+    # A guest session, for the analysis service's study trees.
+    session.get(GUEST_URL, timeout=60).raise_for_status()
     logger.info("Parsing records...")
     for count, record in enumerate(records["records"], start=1):
         if count % 1000 == 0:
@@ -135,9 +167,12 @@ def parse():
                 output_description.append(description)
             else:
                 output_description.extend(description)
-            card_points = [description] if isinstance(description, str) else description
-            if measurement_techniques := map_sequencing(card_points):
+
+        if eda_study_id := record["attributes"].get("eda_study_id"):
+            if measurement_techniques := get_assays(eda_study_id):
                 output["measurementTechnique"] = measurement_techniques
+        else:
+            logger.warning("%s has no analysis study, so no measurementTechnique", record_id)
 
         # Join all descriptions into one string
         if output_description:
