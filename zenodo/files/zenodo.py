@@ -358,6 +358,7 @@ def build_doc(content, record_id, types, missing_types):
             output["author"].append(author)
 
     # license / conditionsOfAccess
+    licenses = []
     for right in root.findall(f".//{NS}rights"):
         right_uri = (right.get("rightsURI") or "").strip()
         if "openaccess" in right_uri.lower():
@@ -366,8 +367,14 @@ def build_doc(content, record_id, types, missing_types):
             output["conditionsOfAccess"] = "Restricted"
         elif "embargoedaccess" in right_uri.lower():
             output["conditionsOfAccess"] = "Embargoed"
+        # Zenodo's copyright field
+        elif "rightsstatements.org/vocab/InC/" in right_uri:
+            if right.text and right.text.strip():
+                licenses.append(right.text.strip())
         elif right_uri:
-            output["license"] = right_uri
+            licenses.append(right_uri)
+    if licenses:
+        output["license"] = licenses[0] if len(licenses) == 1 else licenses
 
     # creativeWorkStatus: the depositor marked the record as replaced by another
     if root.find(f".//{NS}relatedIdentifier[@relationType='IsObsoletedBy']") is not None:
