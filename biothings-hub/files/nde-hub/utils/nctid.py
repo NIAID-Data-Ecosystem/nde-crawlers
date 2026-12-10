@@ -1,11 +1,12 @@
 """measurementTechnique derived from a clinical trial's study design.
 
-Runs for records that carry an `nctid`. The trial's design (study type,
-intervention model, allocation, masking) is looked up on clinicaltrials.gov and
-matched against the curated NCIT mapping CSV, which yields up to three NCIT
-terms per design. The CSV is curated in the "NCT combo mappings" Google Sheet and
-refreshed from it before each upload when the hub is configured for it
-(`drive_lookups.py`).
+Runs for records that carry an `nctid`. The trial's design is looked up on
+clinicaltrials.gov and matched against the curated NCIT mapping CSV, which
+yields up to three NCIT terms per design: study type, then intervention model,
+allocation and masking, or for an observational trial its observational model,
+patient registry and time perspective. The CSV is curated in the "NCT combo
+mappings" Google Sheet and refreshed from it before each upload when the hub is
+configured for it (`drive_lookups.py`).
 
 Designs are fetched a few hundred trials per request and cached
 (`cache.Cache`). A cached design is refetched once it is 30 days old,
@@ -37,6 +38,9 @@ _IRI_COLUMNS = ["IRI", "IRI.1", "IRI.2"]
 
 # nctid -> the trial's designModule
 DESIGNS = Cache("trial_designs", normalize=False, max_age=30 * 86400)
+
+# designModule.patientRegistry -> the CSV's designmodel for an observational trial
+_REGISTRY = {True: "PATIENT_REGISTRY", False: "NOT_REGISTRY"}
 
 
 def lookup_file(source=None):
@@ -122,10 +126,21 @@ def trial_designs(nctids):
 
 
 def design_key(design_module):
-    """(study_type, intervention_model, allocation, design_method) of a trial's designModule."""
+    """The CSV's (studytype, studymodel, designmodel, designmethod) of a trial's designModule.
+
+    An observational field the trial leaves out is NONE, as in the CSV.
+    """
     design_info = design_module.get("designInfo", {})
+    study_type = design_module.get("studyType", "").upper()
+    if study_type == "OBSERVATIONAL":
+        return (
+            study_type,
+            design_info.get("observationalModel") or "NONE",
+            _REGISTRY.get(design_module.get("patientRegistry"), "NONE"),
+            design_info.get("timePerspective") or "NONE",
+        )
     return (
-        design_module.get("studyType", "").upper(),
+        study_type,
         design_info.get("interventionModel", "").upper(),
         design_info.get("allocation", "").upper(),
         design_info.get("maskingInfo", {}).get("masking", "NONE").upper() or "NONE",
