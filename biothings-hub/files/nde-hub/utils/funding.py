@@ -6,6 +6,7 @@ Runs whenever a batch of records carries `funding`:
     up in NIH RePORTER and, on a match, the whole entry is replaced with
     RePORTER's grant,
   * otherwise each `funding.funder` name is standardized against CrossRef,
+    and a Crossref Funder ID is replaced with the funder's ROR id,
   * a grant listed earlier in the record (the same entry, or the same
     identifier and URL) is dropped.
 
@@ -31,6 +32,7 @@ FUNDING_LOOKUP = Cache("nih_grants", normalize=False)
 FUNDERS = Cache("crossref_funders", normalize=False)
 
 REPORTER_URL = "https://api.reporter.nih.gov/v2/projects/search"
+ROR_URL = "https://api.ror.org/v2/organizations"
 # [application type][activity code] IC serial[-support year[suffix]], e.g. 1R35GM130311-01A1.
 # The group names are RePORTER's `project_num_split` fields.
 _PROJECT_NUM = re.compile(
@@ -104,9 +106,25 @@ def standardize_funder(funder):
     if not funder_dict:
         logger.debug("NO FUNDING INFORMATION FOUND FOR %s, %s", funder_name, url)
         funder_dict = {"name": funder, "@type": "Organization"}
+    else:
+        try:
+            _add_ror(funder_dict)
+        except (requests.RequestException, ValueError) as e:
+            logger.error("Error fetching ROR id for %s: %s", funder_dict["identifier"], e)
+            return funder_dict
 
     FUNDERS.put(funder, funder_dict)
     return funder_dict
+
+
+def _add_ror(funder_dict):
+    """Replace the Crossref Funder ID with the ROR id of the organization listing it, adding its parent's name."""
+    query = f'external_ids.all:"{funder_dict["identifier"]}"'
+    if items := request_json("GET", ROR_URL, params={"query.advanced": query}).get("items"):
+        funder_dict["identifier"] = items[0]["id"]
+        parents = [r["label"] for r in items[0].get("relationships", []) if r.get("type") == "parent"]
+        if parents:
+            funder_dict["parentOrganization"] = parents[0]
 
 
 def _standardized(funder):
