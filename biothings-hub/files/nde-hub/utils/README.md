@@ -91,7 +91,7 @@ Order rules, from the comment above `STAGES`:
 | # | Stage → entry point | Runs on a batch when a record has | Lookup data | Does |
 |---|---|---|---|---|
 | 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species and diseases the record's text mentions; removes `pmids` and `pmcs` |
-| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces a grant whose identifier is an NIH project number with NIH RePORTER's grant, keeping `fromPMID` on a PubMed grant; names the funders of grants without an identifier, other than PubMed grants, through Crossref; drops a grant listed earlier (the same entry, or the same identifier and URL) |
+| 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces a grant whose identifier is an NIH project or contract number with NIH RePORTER's grant, keeping `fromPMID` on a PubMed grant; names the funders of grants without an identifier, other than PubMed grants, through Crossref, keeping identifiers the source gave; drops a grant listed earlier (the same entry, or the same identifier and URL) |
 | 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Replaces values with cached standard terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
 | 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description`, and no taxonomy or no `healthCondition` ² | — | Mines the description with EXTRACT; keeps mentions that match a UniProt taxon or an ontology term |
 | 5 | [`measurement_technique`](measurement_technique.py) → `process_measurement_technique` | `measurementTechnique` | `<source>.csv` † | Replaces repository technique names with curated terms; `DELETE` drops a name; a `Field` column routes a name to `keywords` or another field |
@@ -222,7 +222,7 @@ flowchart LR
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
 | `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | asked again after 90 days |
 | `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
-| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | funding | funding | miss: RePORTER has no project for the NIH project number; asked again after 90 days. Answers 365 days; older ones used when RePORTER fails |
+| `nih_grants` | grant id, spaces removed, lower-cased | `MonetaryGrant` | funding | funding | miss: RePORTER has no project for the NIH project or contract number; asked again after 90 days. Answers 365 days; older ones used when RePORTER fails |
 | `crossref_funders` | funder name | `Organization` | `funding.standardize_funder` (funding, citations) | same | a name with no match is stored as a name-only answer; errors are not stored. 365 days |
 | `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | fetched again after 365 days |
 | `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | fetched again after 365 days |

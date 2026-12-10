@@ -2,8 +2,9 @@
 
 Runs whenever a batch of records carries `funding`:
 
-  * a `funding.identifier` that is an NIH project number is looked up in NIH
-    RePORTER and, on a match, the whole entry is replaced with RePORTER's grant,
+  * a `funding.identifier` that is an NIH project or contract number is looked
+    up in NIH RePORTER and, on a match, the whole entry is replaced with
+    RePORTER's grant,
   * otherwise each `funding.funder` name is standardized against CrossRef,
   * a grant listed earlier in the record (the same entry, or the same
     identifier and URL) is dropped.
@@ -36,6 +37,9 @@ _PROJECT_NUM = re.compile(
     r"(?P<appl_type_code>\d)?(?P<activity_code>[A-Z][A-Z0-9]{2})?\s*(?P<ic_code>[A-Z]{2})(?P<serial_num>\d{6})"
     r"(?:-?(?P<support_year>\d{2})(?P<suffix_code>[A-Z]\d{1,2})?)?"
 )
+# A contract number, e.g. N01WH032122-000 or 75N93019C00001-0-9999-1. RePORTER doesn't split
+# contract numbers, so one matches only the row with that exact project number.
+_CONTRACT_NUM = re.compile(r"(?:N[04]\d|75N|2[67]\d{4}|AAI)[A-Z0-9]*\d{5}[A-Z0-9-]*")
 _REPORTER_FIELDS = [
     "ApplId",
     "FiscalYear",
@@ -215,19 +219,21 @@ def _project_num(key):
 
 
 def _reporter_grants(keys):
-    """{key: grant, or None when RePORTER has no match} for the `keys` that are NIH project numbers.
+    """{key: grant, or None when RePORTER has no match} for the `keys` that are NIH project or contract numbers.
 
     Answers and misses are stored. After a failed request the remaining keys are left out.
     """
-    by_project = {}
+    by_project, contracts = {}, {}
     for key in keys:
         if parts := _project_num(key):
             # Every fiscal year of the project: the activity code if given, IC and serial number.
             project = (parts["activity_code"] or "") + parts["ic_code"] + parts["serial_num"]
             by_project.setdefault(project, []).append((key, parts))
+        elif _CONTRACT_NUM.fullmatch(key.upper()):
+            contracts[key.upper()] = key
 
     answered = {}
-    for projects in batched(sorted(by_project), _REPORTER_REQUEST_SIZE):
+    for projects in batched(sorted(by_project) + sorted(contracts), _REPORTER_REQUEST_SIZE):
         try:
             rows = _reporter_search(list(projects))
         except (requests.RequestException, ValueError, KeyError, TypeError) as error:
@@ -238,7 +244,12 @@ def _reporter_grants(keys):
         for row in rows:
             split = row.get("project_num_split") or {}
             by_serial.setdefault((split.get("ic_code"), split.get("serial_num")), []).append(row)
+        by_number = {row.get("project_num"): row for row in rows}
         for project in projects:
+            if project in contracts:
+                row = by_number.get(project)
+                answered[contracts[project]] = build_funding_dict(row) if row else None
+                continue
             for key, parts in by_project[project]:
                 candidates = by_serial.get((parts["ic_code"], parts["serial_num"]), [])
                 row = _first_year_project([row for row in candidates if _matches(parts, row)])
