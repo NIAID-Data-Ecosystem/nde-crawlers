@@ -271,7 +271,6 @@ def parse_sample(sample):
         "_id": "node_" + _id.casefold(),
         "identifier": _id,
         "url": url,
-        "distribution": [{"@type": "DataDownload", "contentUrl": url}],
         "includedInDataCatalog": {
             "@type": "DataCatalog",
             "name": "National Omics Data Encyclopedia (NODE)",
