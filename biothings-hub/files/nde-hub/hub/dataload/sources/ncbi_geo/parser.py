@@ -249,6 +249,11 @@ def parse_gsm(data_folder):
         if name := item.get("!Sample_title"):
             output["name"] = name
 
+        for key in sorted(k for k in item if k.startswith("!Sample_source_name_ch")):
+            for source_name in item[key] if isinstance(item[key], list) else [item[key]]:
+                if source_name != name:
+                    insert_value(output, "alternateName", source_name)
+
         if date_published := item.get("!Sample_status"):
             date_str = date_published.replace("Public on ", "")
             try:
