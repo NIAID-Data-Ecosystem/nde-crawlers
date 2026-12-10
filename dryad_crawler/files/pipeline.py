@@ -28,7 +28,7 @@ RELATED_WORKS = {
 }
 
 DOI_URL = re.compile(r"^https?://(dx\.)?doi\.org/", re.IGNORECASE)
-# A Crossref Funder ID as a DOI URL; the funding stage writes the bare number.
+# A Crossref Funder ID as a DOI URL; sent as the bare number, Crossref's own form.
 CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
 # API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.

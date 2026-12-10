@@ -12,7 +12,7 @@ from requests.packages.urllib3.util.retry import Retry
 from sickle import Sickle
 from sickle.oaiexceptions import OAIError
 
-# A Crossref Funder ID as a DOI URL; the funding stage writes the bare number.
+# A Crossref Funder ID as a DOI URL; sent as the bare number, Crossref's own form.
 CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
 # used to test single record

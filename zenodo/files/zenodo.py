@@ -424,7 +424,7 @@ def build_doc(content, record_id, types, missing_types):
         if funder_identifier is not None or funder_name is not None:
             funding = {"@type": "MonetaryGrant", "funder": {"@type": "Organization"}}
             if funder_identifier is not None and (identifier := funder_identifier.text):
-                # a ROR id as its URL; a Crossref Funder ID in CrossRef's form, which the funding stage writes
+                # a ROR id as its URL; a Crossref Funder ID as the bare number, Crossref's own form
                 if funder_identifier.get("funderIdentifierType") == "ROR":
                     identifier = "https://ror.org/" + identifier
                 funding["funder"]["identifier"] = identifier.removeprefix("10.13039/")
