@@ -238,8 +238,8 @@ ADVANCED_DROP_RULES = {
 
 ONTOLOGY_PRIORITY = {"MONDO": 0, "HPO": 1, "DOID": 2, "NCIT": 3}
 
-# Record _id -> EXTRACT's TSV response, kept: asking again would resend every record. A miss is a
-# failed request, retried after an hour.
+# _extract_key -> EXTRACT's TSV response, kept: edited text gets a new key. A miss is a failed
+# request, retried after an hour.
 EXTRACT_RESPONSES = {
     _SPECIES_TYPE: Cache("extract_species", normalize=False, max_age=None, miss_age=3600),
     _DISEASE_TYPE: Cache("extract_disease", normalize=False, max_age=None, miss_age=3600),
@@ -478,12 +478,9 @@ def _extract_text(doc):
 
 
 def _extract_key(doc):
-    """A record's EXTRACT cache key: its _id, or for a record with `text`, its _id and a digest
-    of the text read, so new text queries EXTRACT again instead of reusing an older answer."""
-    ndeid = doc["_id"].lower()
-    if not doc.get("text"):
-        return ndeid
-    return f"{ndeid}#{hashlib.sha1(_extract_text(doc).encode('utf-8')).hexdigest()[:16]}"
+    """A record's EXTRACT cache key: its _id and a digest of the text read, whitespace collapsed."""
+    text = " ".join(_extract_text(doc).split())
+    return f"{doc['_id'].lower()}#{hashlib.sha1(text.encode('utf-8')).hexdigest()[:16]}"
 
 
 def _extract_entities(doc_list):

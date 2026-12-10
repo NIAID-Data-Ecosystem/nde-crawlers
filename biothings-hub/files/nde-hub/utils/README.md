@@ -219,7 +219,7 @@ flowchart LR
 | `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | 365 days (`terms` reads every row) |
 | `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; asked again after 90 days. Answers 365 days |
 | `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; asked again after 90 days. Answers 365 days |
-| `extract_species`, `extract_disease` | record `_id`, lower-cased | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: asking again would resend every record |
+| `extract_species`, `extract_disease` | record `_id`, lower-cased, `#` and the first 16 hex digits of the SHA-1 of the text EXTRACT reads, whitespace collapsed | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: edited text gets a new key |
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
 | `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | asked again after 90 days |
 | `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
