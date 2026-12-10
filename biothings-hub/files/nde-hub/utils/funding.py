@@ -313,6 +313,8 @@ def build_funding_dict(funding_info):
         funding_dict["url"] = f"https://reporter.nih.gov/project-details/{appl_id}"
     if project_num := funding_info.get("project_num"):
         funding_dict["identifier"] = project_num
+    if split := funding_info.get("project_num_split"):
+        funding_dict["projectNumSplit"] = {_camel_case(key): value for key, value in split.items()}
     if project_title := funding_info.get("project_title"):
         funding_dict["name"] = project_title
 
@@ -337,6 +339,11 @@ def build_funding_dict(funding_info):
     if funders:
         funding_dict["funder"] = funders
     return funding_dict
+
+
+def _camel_case(name):
+    first, *rest = name.split("_")
+    return first + "".join(word.title() for word in rest)
 
 
 def _build_employees(program_officers):
