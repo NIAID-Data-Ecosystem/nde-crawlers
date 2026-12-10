@@ -156,7 +156,7 @@ def _without_repeats(entries):
     return kept
 
 
-def standardize_funding(docs):
+def standardize_funding(docs, source=None):
     """Standardize the funding of one batch of records."""
     docs = list(docs)
 

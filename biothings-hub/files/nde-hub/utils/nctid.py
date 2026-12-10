@@ -18,16 +18,14 @@ from functools import cache
 from itertools import batched
 
 import pandas as pd
-import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list, retry
+from .common import as_list, ols_label, request_json
 
 CSV_FILE = "/nvme/nde-hub/standardizers/nctid_lookup/nctid.csv"
 
 STUDIES_URL = "https://clinicaltrials.gov/api/v2/studies"
-NCIT_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/ontologies/ncit/terms"
 
 # The IDs travel in the query string: 500 is ~7 KB, and 1,000 is rejected as too long.
 _REQUEST_SIZE = 400
@@ -39,11 +37,9 @@ _IRI_COLUMNS = ["IRI", "IRI.1", "IRI.2"]
 
 # nctid -> the trial's designModule
 DESIGNS = Cache("trial_designs", normalize=False, max_age=30 * 86400)
-# NCIT IRI -> label, only for labels OLS actually returned
-NCIT_NAMES = Cache("ncit_names", normalize=False)
 
 
-def lookup_file():
+def lookup_file(source=None):
     return CSV_FILE
 
 
@@ -74,20 +70,14 @@ def nct_ids(value):
     return ids
 
 
-@retry(3, 10)
 def _fetch_designs(nctids):
     """{nctid: designModule} for up to `_REQUEST_SIZE` trials, in one request.
 
     Trials clinicaltrials.gov does not know are simply absent from the answer.
     """
-    response = requests.get(
-        STUDIES_URL,
-        params={"filter.ids": ",".join(nctids), "fields": "NCTId,DesignModule", "pageSize": len(nctids)},
-        timeout=120,
-    )
-    response.raise_for_status()
+    params = {"filter.ids": ",".join(nctids), "fields": "NCTId,DesignModule", "pageSize": len(nctids)}
     designs = {}
-    for study in response.json().get("studies", []):
+    for study in request_json("GET", STUDIES_URL, params=params).get("studies", []):
         protocol = study.get("protocolSection", {})
         if nctid := protocol.get("identificationModule", {}).get("nctId"):
             designs[nctid.upper()] = protocol.get("designModule", {})
@@ -139,23 +129,6 @@ def design_key(design_module):
     )
 
 
-def get_ncit_name(iri):
-    """Resolve an NCIT IRI to its official term label."""
-    if name := NCIT_NAMES.get(iri):
-        return name
-    identifier = iri.split("_")[-1]
-    try:
-        response = requests.get(NCIT_TERMS_URL, params={"obo_id": f"NCIT:{identifier}"}, timeout=60)
-        if response.status_code == 200:
-            terms = response.json().get("_embedded", {}).get("terms", [])
-            if terms and (name := terms[0].get("label")):
-                NCIT_NAMES.put(iri, name)
-                return name
-    except Exception as e:
-        logger.error("Error retrieving NCIT name for %s: %s", iri, e)
-    return f"NCIT Term {identifier}"
-
-
 def get_measurement_technique(design, mapping_df):
     """Return the NCIT measurementTechnique terms curated for a trial design."""
     study_type, intervention_model, allocation, design_method = design
@@ -182,7 +155,7 @@ def get_measurement_technique(design, mapping_df):
                 "inDefinedTermSet": "NCIT",
                 "isCurated": False,
                 "fromNCT": True,
-                "name": get_ncit_name(iri),
+                "name": ols_label(iri) or f"NCIT Term {iri.split('_')[-1]}",
                 "url": iri,
             }
         )
@@ -200,7 +173,7 @@ def _is_present(technique, entries):
     )
 
 
-def add_nct_measurement_techniques(docs):
+def add_nct_measurement_techniques(docs, source=None):
     """Add design-derived measurementTechnique to every record with an nctid.
 
     Design terms are appended to the record's own measurementTechnique, skipping

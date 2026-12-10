@@ -13,14 +13,13 @@ configured for it, each upload refreshes the source's CSV from its tab first
 
 import csv
 from functools import cache
-from urllib.parse import quote
 
 import requests
 from config import logger
 from rdflib import Graph, URIRef
 from rdflib.namespace import RDFS, SKOS
 
-from .common import dict_entries
+from .common import dict_entries, ols_label
 
 LOOKUP_DIR = "/data/nde-hub/standardizers/measurement_technique_lookup"
 
@@ -49,10 +48,10 @@ def fetch_term_name_from_url(url):
         # Ontobee URLs carry the real IRI as a query parameter.
         if "ontobee.org" in url:
             if "?iri=" in url:
-                return _ols_label(url.split("?iri=")[-1])
+                return ols_label(url.split("?iri=")[-1])
             return None
 
-        if label := _ols_label(url):
+        if label := ols_label(url):
             return label
 
         response = requests.get(
@@ -81,15 +80,6 @@ def fetch_term_name_from_url(url):
     except Exception as e:
         logger.warning("Failed to fetch term from %s: %s", url, e)
         return None
-
-
-def _ols_label(iri):
-    """Look a term's label up in the EBI Ontology Lookup Service."""
-    response = requests.get(f"https://www.ebi.ac.uk/ols4/api/terms?iri={quote(iri, safe='')}", timeout=10)
-    if response.status_code != 200:
-        return None
-    terms = response.json().get("_embedded", {}).get("terms") or []
-    return terms[0].get("label") if terms else None
 
 
 @cache

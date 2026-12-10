@@ -4,21 +4,18 @@ Runs on every record. A correction in the nde-metadata-corrections GitHub
 repository is a `<name>_correction.json` (the organizations, and optionally
 `fundingIdentifiers`) with a `<name>_records.txt` (the records it applies to).
 A matching record gains the correction's organizations in `sourceOrganization`,
-flagged `correctionApproved`. The index built from GitHub is kept in a file the
-uploader processes share, for 24 hours.
+flagged `correctionApproved`. The index built from GitHub is kept in cache.db,
+where the uploader processes share it for a day.
 """
 
 import fcntl
 import json
 import math
-import os
-import tempfile
-import time
 
-import config
 import requests
 from config import logger, token
 
+from .cache import DB_PATH, Cache
 from .common import as_list
 
 # ---------------------------------------------------------------------------
@@ -32,12 +29,10 @@ STAGING_DIR = "collections_corrections_staging"
 # Each correction is `<name>_records.txt` plus `<name>_correction.json`.
 RECORDS_SUFFIX = "_records.txt"
 
-# Every uploader runs in its own process. Keep a short-lived shared snapshot so
-# one process fetches correction definitions from GitHub and the others reuse
-# exactly the same index for the upload wave.
-_CORRECTIONS_CACHE_VERSION = 1
-_CORRECTIONS_CACHE_FILENAME = "nde-corrections-index-v1.json"
-_CORRECTIONS_CACHE_TTL_SECONDS = 24 * 60 * 60
+# Every uploader runs in its own process. One of them fetches the corrections
+# from GitHub and stores the index under this key; the others read it for a day.
+INDEX = Cache("corrections_index", normalize=False, max_age=86400)
+_INDEX_KEY = "index"
 
 # ---------------------------------------------------------------------------
 # Module-level cache, loaded once per uploader process
@@ -254,114 +249,29 @@ def _build_corrections_index():
     return index
 
 
-def _shared_cache_path():
-    cache_folder = os.environ.get("CORRECTIONS_CACHE_FOLDER") or getattr(config, "CACHE_FOLDER", None)
-    if not cache_folder:
-        return None
-    return os.path.join(cache_folder, _CORRECTIONS_CACHE_FILENAME)
-
-
-def _valid_corrections_index(index):
-    return (
-        isinstance(index, dict) and isinstance(index.get("by_id"), dict) and isinstance(index.get("by_funding"), list)
-    )
-
-
-def _read_shared_cache(path, allow_stale=False):
-    with open(path, encoding="utf-8") as cache_file:
-        payload = json.load(cache_file)
-
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("version") != _CORRECTIONS_CACHE_VERSION:
-        return None
-    index = payload.get("index")
-    if not _valid_corrections_index(index):
-        return None
-
-    created_at = float(payload["created_at"])
-    age = max(0.0, time.time() - created_at)
-    if not allow_stale and age > _CORRECTIONS_CACHE_TTL_SECONDS:
-        return None
-    return index, age
-
-
-def _write_shared_cache(path, index):
-    cache_folder = os.path.dirname(path)
-    fd, temporary_path = tempfile.mkstemp(prefix=".nde-corrections-", suffix=".json", dir=cache_folder)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as cache_file:
-            json.dump(
-                {
-                    "version": _CORRECTIONS_CACHE_VERSION,
-                    "created_at": time.time(),
-                    "index": index,
-                },
-                cache_file,
-                separators=(",", ":"),
-            )
-        os.replace(temporary_path, path)
-    except Exception:
-        try:
-            os.unlink(temporary_path)
-        except FileNotFoundError:
-            pass
-        raise
-
-
 def _load_or_build_corrections_index():
-    """Load a fresh shared index, or build it once under a process lock."""
-    path = _shared_cache_path()
-    if path is None:
-        return _build_corrections_index()
-
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        lock_file = open(f"{path}.lock", "a+", encoding="utf-8")
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-    except OSError as e:
-        if "lock_file" in locals():
-            lock_file.close()
-        logger.warning("Corrections shared cache is unavailable (%s); building a process-local index", e)
-        return _build_corrections_index()
-
-    try:
-        try:
-            cached = _read_shared_cache(path)
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
-            cached = None
-        if cached is not None:
-            index, age = cached
-            logger.info("Loaded corrections index from shared cache (%.0fs old)", age)
-            return index
-
-        try:
-            stale = _read_shared_cache(path, allow_stale=True)
-        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
-            stale = None
-
-        logger.info("Corrections shared cache is missing or stale; refreshing it from GitHub")
-        index = _build_corrections_index()
-        if not index["by_id"] and not index["by_funding"]:
-            if stale is not None:
-                logger.warning("Correction refresh returned an empty index; using the stale shared snapshot")
-                return stale[0]
-            return index
-
-        try:
-            _write_shared_cache(path, index)
-        except OSError as e:
-            logger.warning("Could not write corrections shared cache: %s", e)
+    """The stored index, or a new one from GitHub, built by one process at a time."""
+    if index := INDEX.get(_INDEX_KEY):
         return index
-    finally:
-        lock_file.close()
+    with open(f"{DB_PATH}.corrections.lock", "a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        # Another process may have stored it while this one waited.
+        if index := INDEX.get(_INDEX_KEY):
+            return index
+        logger.info("Corrections index is missing or over a day old; refreshing it from GitHub")
+        index = _build_corrections_index()
+        if index["by_id"] or index["by_funding"]:
+            INDEX.put(_INDEX_KEY, index)
+            return index
+        logger.warning("Correction refresh returned an empty index; using the stored one, if any")
+        return INDEX.get_many([_INDEX_KEY], any_age=True).get(_INDEX_KEY, index)
 
 
 def get_corrections_index():
     """Return the corrections index, loading it once per process.
 
-    The on-disk snapshot is shared by uploader processes for 24 hours. Until a
-    refresh succeeds an empty index (or a stale shared index) is returned,
+    The stored index is shared by uploader processes for a day. Until a
+    refresh succeeds an empty index (or the stale stored one) is returned,
     letting documents flow through rather than failing the upload.
     """
     global _corrections_cache
@@ -398,31 +308,34 @@ def _match_funding(doc_funding, funding_patterns):
 
 
 # ---------------------------------------------------------------------------
-# Per-document correction — the main public API
+# The pipeline stage
 # ---------------------------------------------------------------------------
-def apply_corrections(doc):
-    """Merge every matching correction into the document's sourceOrganization.
+def apply_corrections(docs, source=None):
+    """Merge every matching correction into each record's sourceOrganization.
 
-    A correction matches by record id (its `_records.txt` lists the document's
+    A correction matches by record id (its `_records.txt` lists the record's
     `_id`) or by funding: one of its `fundingIdentifiers` patterns appears in a
     `funding.identifier`, which catches records added since that records list was
     last regenerated. A correction matching both ways is applied once.
     """
     index = get_corrections_index()
-    doc_id = doc.get("_id", "").lower()
-    matches = [(correction, "ID") for correction in index["by_id"].get(doc_id, [])]
-    matches += [
-        (correction, "funding")
-        for correction in index["by_funding"]
-        if _match_funding(doc.get("funding"), correction["patterns"])
-    ]
+    for doc in docs:
+        doc_id = doc.get("_id", "").lower()
+        matches = [(correction, "ID") for correction in index["by_id"].get(doc_id, [])]
+        matches += [
+            (correction, "funding")
+            for correction in index["by_funding"]
+            if _match_funding(doc.get("funding"), correction["patterns"])
+        ]
 
-    applied = set()
-    for correction, matched_by in matches:
-        name, approved = correction["name"], correction["approved"]
-        if name in applied:
-            continue
-        applied.add(name)
-        update_source_organization(doc, correction["organizations"], approved)
-        logger.debug("Applied correction '%s' to '%s' (matched by %s, approved=%s)", name, doc_id, matched_by, approved)
-    return doc
+        applied = set()
+        for correction, matched_by in matches:
+            name, approved = correction["name"], correction["approved"]
+            if name in applied:
+                continue
+            applied.add(name)
+            update_source_organization(doc, correction["organizations"], approved)
+            logger.debug(
+                "Applied correction '%s' to '%s' (matched by %s, approved=%s)", name, doc_id, matched_by, approved
+            )
+        yield doc

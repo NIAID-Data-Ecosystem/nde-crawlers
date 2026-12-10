@@ -86,7 +86,7 @@ def _taxon_info(taxon_ids):
     return lineages, parents
 
 
-def process_lineage(docs):
+def process_lineage(docs, source=None):
     """Set `_meta.lineage` on the portal-visible records of one batch that have numeric taxonomy IDs.
 
     Removed from the other records.

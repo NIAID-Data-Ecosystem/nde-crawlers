@@ -446,7 +446,7 @@ def _attach(doc, papers, described, failed, stats, created):
         )
 
 
-def add_data_citations(docs):
+def add_data_citations(docs, source=None):
     """Add MDC papers and reuse counters to the Dataset records in `docs`, in place.
 
     `docs` is one pipeline batch; every record in it is looked up at once.

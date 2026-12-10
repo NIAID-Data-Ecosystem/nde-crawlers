@@ -745,7 +745,7 @@ def standardize_doc_terms(doc, hc_dict, species_dict):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def standardize_terms(docs):
+def standardize_terms(docs, source=None):
     """Standardize the species, infectiousAgent and healthCondition of one batch."""
 
     docs = list(docs)

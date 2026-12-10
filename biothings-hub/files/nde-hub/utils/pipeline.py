@@ -53,6 +53,7 @@ settings on the uploader change the pipeline:
 """
 
 import functools
+import importlib
 import os
 import time
 from collections import Counter
@@ -73,49 +74,70 @@ MONGO_DOC_SIZE_LIMIT = 16 * 1024 * 1024
 # Stage definition
 # ---------------------------------------------------------------------------
 class Stage:
-    __slots__ = ("name", "tracked_fields", "_run", "_applies", "_lookup_file", "_lookup_collection", "_reset")
+    """One pipeline stage, implemented by the module `utils/<name>.py`.
 
-    def __init__(self, name, run, applies, lookup_file=None, reset=None, tracked_fields=(), lookup_collection=None):
+    entry            the module's function: takes (batch, source), returns or yields the records
+    needs            record predicate: the stage runs on a batch when a record satisfies it.
+                     Without one it runs on every batch
+    eligible_only    the function gets only the records that satisfy `needs`, and changes them in place
+    tracked_fields   the fields the stage changes, for the statistics
+
+    The module may also define:
+
+    lookup_file(source)   the curated file driving the stage; the stage is skipped when the file is missing
+    COLLECTION            the lookup collection driving the stage; the stage is skipped while it is empty
+    reset_caches()        called at the start of each upload
+
+    The module is imported at the start of the first upload that doesn't skip the
+    stage, so importing this file loads none of text2term, pandas, rdflib or Bio.
+    """
+
+    def __init__(self, name, entry, needs=None, eligible_only=False, tracked_fields=()):
         self.name = name
         self.tracked_fields = tuple(tracked_fields)
-        self._run = run
-        self._applies = applies
-        self._lookup_file = lookup_file
-        self._lookup_collection = lookup_collection
-        self._reset = reset
+        self._entry = entry
+        self._needs = needs
+        self._eligible_only = eligible_only
 
-    def run(self, docs, source):
-        return self._run(docs, source)
+    def _module(self):
+        return importlib.import_module(f"{__package__}.{self.name}")
 
     def applies(self, batch):
-        return self._applies(batch)
+        return self._needs is None or any(self._needs(doc) for doc in batch)
+
+    def run(self, batch, source):
+        # post_process is a function of the uploader, not of a module.
+        entry = self._entry if callable(self._entry) else getattr(self._module(), self._entry)
+        if not self._eligible_only:
+            return entry(batch, source)
+        list(entry([doc for doc in batch if self._needs(doc)], source))
+        return batch
 
     def reset(self):
         """Drop any lookup data cached by a previous upload in this process."""
-        if self._reset is not None:
-            self._reset()
+        if reset_caches := getattr(self._module(), "reset_caches", None):
+            reset_caches()
 
     def available(self, source):
-        """False when the lookup file or lookup collection driving this stage is missing.
+        """False when the lookup collection or lookup file driving this stage is missing.
 
         A lookup file curated in a Google Sheet is first brought up to date with it.
         """
-        if self._lookup_collection is not None:
+        module = self._module()
+        if collection := getattr(module, "COLLECTION", None):
             from .lookups import ready
 
-            name = self._lookup_collection(source)
-            if ready(name):
+            if ready(collection):
                 return True
-            logger.debug("Pipeline: lookup collection %s is empty or missing, skipping stage %s", name, self.name)
+            logger.debug("Pipeline: lookup collection %s is empty or missing, skipping stage %s", collection, self.name)
             return False
-        if self._lookup_file is None:
+        if not hasattr(module, "lookup_file"):
             return True
-        path = self._lookup_file(source)
-        if path:
-            from .drive_lookups import refresh
+        from .drive_lookups import refresh
 
-            refresh(self.name, path)
-        if path and os.path.exists(path):
+        path = module.lookup_file(source)
+        refresh(self.name, path)
+        if os.path.exists(path):
             return True
         logger.debug("Pipeline: no %s lookup file for %s (%s), skipping stage", self.name, source, path)
         return False
@@ -327,19 +349,8 @@ def _log_stats(source, stages, stage_stats, summary):
         )
 
 
-def _any_doc(predicate):
-    def applies(batch):
-        return any(predicate(doc) for doc in batch)
-
-    return applies
-
-
-def _always(batch):
-    return True
-
-
 # ---------------------------------------------------------------------------
-# When each stage applies
+# The records each stage needs to see
 # ---------------------------------------------------------------------------
 def _needs_citations(doc):
     # Key presence, not truthiness: the stage is also what strips `pmids` and
@@ -373,265 +384,69 @@ def _needs_mdc(doc):
     return "Dataset" in as_list(doc.get("@type"))
 
 
-# ---------------------------------------------------------------------------
-# Stage runners. Each imports its module on call, so a hub process only loads
-# text2term, pandas, rdflib and Bio for the stages a source actually runs.
-# ---------------------------------------------------------------------------
-def _run_citations(docs, source):
-    from .citations import add_citations
-
-    return add_citations(docs)
-
-
-def _run_funding(docs, source):
-    from .funding import standardize_funding
-
-    return standardize_funding(docs)
-
-
-def _run_terms(docs, source):
-    from .terms import standardize_terms
-
-    # Stage.applies only gates the batch. Keep ordinary Sample records out of
-    # taxonomy resolution when a mixed batch contains eligible records.
-    doc_list = list(docs)
-    eligible = [doc for doc in doc_list if _needs_terms(doc)]
-    if eligible:
-        list(standardize_terms(eligible))
-    return doc_list
-
-
-def _run_descriptions(docs, source):
-    from .descriptions import augment_from_descriptions
-
-    # Stage.applies only gates the batch. Filter again here so an eligible
-    # Dataset in a mixed batch does not send neighbouring ineligible records
-    # (for example ordinary Samples) to EXTRACT.
-    doc_list = list(docs)
-    eligible = [doc for doc in doc_list if _needs_descriptions(doc)]
-    if eligible:
-        augment_from_descriptions(eligible)
-    return doc_list
-
-
-def _run_measurement_technique(docs, source):
-    from .measurement_technique import process_measurement_technique
-
-    return process_measurement_technique(docs, source)
-
-
-def _run_nctid(docs, source):
-    from .nctid import add_nct_measurement_techniques
-
-    return add_nct_measurement_techniques(docs)
-
-
-def _run_additional_type(docs, source):
-    from .additional_type import curate_additional_types
-
-    return curate_additional_types(docs, source)
-
-
-def _run_topic_category(docs, source):
-    from .topic_category import add_topic_category
-
-    return add_topic_category(docs, source)
-
-
-def _run_disambiguating_description(docs, source):
-    from .disambiguating_description import add_disambiguating_description
-
-    return add_disambiguating_description(docs, source)
-
-
-def _run_mdc(docs, source):
-    from .mdc import add_data_citations
-
-    # Stage.applies only gates the batch. Only Datasets are looked up.
-    doc_list = list(docs)
-    eligible = [doc for doc in doc_list if _needs_mdc(doc)]
-    if eligible:
-        add_data_citations(eligible)
-    return doc_list
-
-
-def _run_lineage(docs, source):
-    from .lineage import process_lineage
-
-    return process_lineage(docs)
-
-
-def _run_corrections(docs, source):
-    from .corrections import apply_corrections
-
-    return [apply_corrections(doc) for doc in docs]
-
-
-def _run_catalog_identifier(docs, source):
-    from .catalog_identifier import add_catalog_identifiers
-
-    return add_catalog_identifiers(docs, source)
-
-
-def _reset_terms():
-    from .terms import reset_caches
-
-    reset_caches()
-
-
-def _reset_measurement_technique():
-    from .measurement_technique import reset_caches
-
-    reset_caches()
-
-
-def _reset_nctid():
-    from .nctid import reset_caches
-
-    reset_caches()
-
-
-def _reset_disambiguating_description():
-    from .disambiguating_description import reset_caches
-
-    reset_caches()
-
-
-def _reset_additional_type():
-    from .additional_type import reset_caches
-
-    reset_caches()
-
-
-def _reset_catalog_identifier():
-    from .catalog_identifier import reset_caches
-
-    reset_caches()
-
-
-def _measurement_technique_file(source):
-    from .measurement_technique import lookup_file
-
-    return lookup_file(source)
-
-
-def _nctid_file(source):
-    from .nctid import lookup_file
-
-    return lookup_file()
-
-
-def _additional_type_file(source):
-    from .additional_type import lookup_file
-
-    return lookup_file(source)
-
-
-def _topic_category_file(source):
-    from .topic_category import lookup_file
-
-    return lookup_file(source)
-
-
-def _disambiguating_description_file(source):
-    from .disambiguating_description import lookup_file
-
-    return lookup_file(source)
-
-
-def _mdc_collection(source):
-    from .mdc import COLLECTION
-
-    return COLLECTION
-
-
-def _catalog_identifier_file(source):
-    from .catalog_identifier import lookup_file
-
-    return lookup_file()
-
-
 # The pipeline, in order. Citations run first because they add funding, species
 # and health conditions the later stages then standardize. mdc runs
 # after post_process, so records a source drops are never looked up. Corrections
 # run after the augmenting stages, once funding is final, because they match on
 # funding identifiers. Catalog identifiers come last, after an uploader's
 # `post_process`, so they also reach catalogs a source adds there.
+#
+# eligible_only keeps a mixed batch's other records, e.g. ordinary Samples, out
+# of taxonomy resolution, EXTRACT and the MDC lookups.
 STAGES = (
     Stage(
         "citations",
-        _run_citations,
-        _any_doc(_needs_citations),
+        "add_citations",
+        _needs_citations,
         tracked_fields=("citation", "funding", "species", "infectiousAgent", "healthCondition"),
     ),
-    Stage("funding", _run_funding, _any_doc(_needs_funding), tracked_fields=("funding",)),
+    Stage("funding", "standardize_funding", _needs_funding, tracked_fields=("funding",)),
     Stage(
         "terms",
-        _run_terms,
-        _any_doc(_needs_terms),
-        reset=_reset_terms,
+        "standardize_terms",
+        _needs_terms,
+        eligible_only=True,
         tracked_fields=("species", "infectiousAgent", "healthCondition"),
     ),
     Stage(
         "descriptions",
-        _run_descriptions,
-        _any_doc(_needs_descriptions),
+        "augment_from_descriptions",
+        _needs_descriptions,
+        eligible_only=True,
         tracked_fields=("species", "infectiousAgent", "healthCondition"),
     ),
     Stage(
         "measurement_technique",
-        _run_measurement_technique,
-        _any_doc(lambda doc: bool(doc.get("measurementTechnique"))),
-        _measurement_technique_file,
-        reset=_reset_measurement_technique,
+        "process_measurement_technique",
+        lambda doc: bool(doc.get("measurementTechnique")),
         tracked_fields=("measurementTechnique", "keywords"),
     ),
     Stage(
         "nctid",
-        _run_nctid,
-        _any_doc(lambda doc: bool(doc.get("nctid"))),
-        _nctid_file,
-        reset=_reset_nctid,
+        "add_nct_measurement_techniques",
+        lambda doc: bool(doc.get("nctid")),
         tracked_fields=("measurementTechnique",),
     ),
-    Stage(
-        "additional_type",
-        _run_additional_type,
-        _any_doc(_has_additional_type),
-        _additional_type_file,
-        reset=_reset_additional_type,
-        tracked_fields=("isBasedOn", "hasPart"),
-    ),
-    Stage(
-        "topic_category",
-        _run_topic_category,
-        _always,
-        _topic_category_file,
-        tracked_fields=("topicCategory",),
-    ),
+    Stage("additional_type", "curate_additional_types", _has_additional_type, tracked_fields=("isBasedOn", "hasPart")),
+    Stage("topic_category", "add_topic_category", tracked_fields=("topicCategory",)),
     Stage(
         "disambiguating_description",
-        _run_disambiguating_description,
-        _always,
-        _disambiguating_description_file,
-        reset=_reset_disambiguating_description,
+        "add_disambiguating_description",
         tracked_fields=("disambiguatingDescription",),
     ),
     Stage(
         "mdc",
-        _run_mdc,
-        _any_doc(_needs_mdc),
+        "add_data_citations",
+        _needs_mdc,
+        eligible_only=True,
         tracked_fields=("citation", "citedBy", "interactionStatistic"),
-        lookup_collection=_mdc_collection,
     ),
-    Stage("lineage", _run_lineage, _always, tracked_fields=("_meta.lineage",)),
-    Stage("corrections", _run_corrections, _always, tracked_fields=("sourceOrganization",)),
+    Stage("lineage", "process_lineage", tracked_fields=("_meta.lineage",)),
+    Stage("corrections", "apply_corrections", tracked_fields=("sourceOrganization",)),
     Stage(
         "catalog_identifier",
-        _run_catalog_identifier,
-        _any_doc(lambda doc: bool(doc.get("includedInDataCatalog"))),
-        _catalog_identifier_file,
-        reset=_reset_catalog_identifier,
+        "add_catalog_identifiers",
+        lambda doc: bool(doc.get("includedInDataCatalog")),
         tracked_fields=("includedInDataCatalog",),
     ),
 )
@@ -653,7 +468,7 @@ def _post_process_stage(post_process):
             if doc is not None:
                 yield doc
 
-    return Stage("post_process", run, _always)
+    return Stage("post_process", run)
 
 
 # ---------------------------------------------------------------------------

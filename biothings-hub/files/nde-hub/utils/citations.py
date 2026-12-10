@@ -681,7 +681,7 @@ def _collect_pmids(docs):
     return sorted(pmid_list)
 
 
-def add_citations(docs):
+def add_citations(docs, source=None):
     """Add citations, funding, species and diseases from each record's PMIDs.
 
     `docs` is one batch of records; PMIDs across the whole batch are queried in

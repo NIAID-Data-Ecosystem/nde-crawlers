@@ -55,7 +55,7 @@ flowchart LR
 5. Runs `finalize` on each record and yields it.
 6. Logs statistics in a `finally` block, so a failed upload logs them too.
 
-Each runner imports its module inside the function. `Stage.available()` imports the modules of stages with a lookup file or collection at the start of every upload, so text2term (topic_category), rdflib (measurement_technique) and pandas (nctid) load unless the source skips those stages. Biopython loads only when `citations` runs.
+`Stage` imports its module, `utils/<name>.py`, at the start of the first upload that doesn't skip the stage. text2term (topic_category), rdflib (measurement_technique), pandas (nctid) and Biopython (citations) load then, not when `pipeline.py` is imported.
 
 ```mermaid
 flowchart TD
@@ -167,12 +167,11 @@ flowchart LR
         cachedb[("cache.db")]
         hostfiles["lookup files<br/>on the hub host"]
         repofiles["lookup files<br/>in utils/"]
-        corrindex["corrections index<br/>24 h file"]
     end
     subgraph readers["Read by"]
         r_cit["citations"]
         r_mdc["mdc"]
-        r_api["funding, terms, descriptions,<br/>nctid, lineage"]
+        r_api["funding, terms, descriptions,<br/>measurement_technique, nctid, lineage"]
         r_host["measurement_technique, nctid,<br/>topic_category,<br/>disambiguating_description"]
         r_repo["additional_type,<br/>catalog_identifier"]
         r_corr["corrections"]
@@ -185,7 +184,7 @@ flowchart LR
     sheets -->|"drive_lookups"| hostfiles
     curators --> hostfiles
     curators --> repofiles
-    ghrepo --> corrindex
+    ghrepo -->|"index, stored by corrections"| cachedb
     pt --> r_cit
     ai --> r_cit
     ai --> r_mdc
@@ -195,7 +194,7 @@ flowchart LR
     cachedb --> r_api
     hostfiles --> r_host
     repofiles --> r_repo
-    corrindex --> r_corr
+    cachedb --> r_corr
 ```
 
 ### cache.db
@@ -204,7 +203,7 @@ flowchart LR
 
 - One table per `Cache("<table>")`, with rows `(key PRIMARY KEY, value, updated)`. `value` is JSON, or NULL for a miss: the question was asked and got no answer. `updated` is the write time in epoch seconds.
 - `put_many` stores answers; an answer replaces a miss. `miss_many` records misses; a miss replaces only an expired answer.
-- Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (the fallback of nctid when ClinicalTrials.gov fails, and of funding when RePORTER fails).
+- Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (the fallback of nctid when ClinicalTrials.gov fails, of funding when RePORTER fails, and of corrections when GitHub gives nothing).
 - `items()` returns answers of any age: `terms` builds its in-memory lookup from them and fetches nothing itself.
 - `normalize=True` (the default) lower-cases and strips keys on write and read.
 - Reads go to the file every time; a row one worker writes is seen by the next read. Exception: `terms` loads `pubtator_species_terms` and `health_condition_terms` into memory once per upload, so it misses rows written later in that upload.
@@ -228,7 +227,8 @@ flowchart LR
 | `taxon_lineage` | taxid | ancestor taxids | lineage | lineage | fetched again after 365 days |
 | `taxon_parent` | taxid | parent taxid, or null | lineage | lineage | fetched again after 365 days |
 | `trial_designs` | NCT id | `designModule` | nctid | nctid | fetched again after 30 days; older rows used when ClinicalTrials.gov fails or leaves the trial out |
-| `ncit_names` | NCIT IRI | label | nctid | nctid | failures not stored. 365 days |
+| `ols_labels` | term IRI | OLS label | `common.ols_label` (nctid, measurement_technique) | same | failures not stored. 365 days |
+| `corrections_index` | `index` | the corrections index: record ids and funding patterns with their organizations | corrections | corrections | built again from GitHub after 1 day; the stored one is used when GitHub gives nothing |
 | `pubmed_summaries` | PMID ᴺ | ESummary description | mdc | mdc | no misses. 365 days |
 | `crossref_works` | DOI ᴺ | Crossref description | mdc | mdc | miss: Crossref has no work; asked again after 90 days. Answers 365 days |
 
@@ -284,7 +284,7 @@ sequenceDiagram
 | topic_category | `/data/nde-hub/topic_categories/<source>.json` | JSON: `[{"<_id>": ["<topic>", …]}]` | — (EDAM ontology cached in `topic_categories/cache`) |
 | additional_type | [`additional_type_lookup/<source>.tsv`](additional_type_lookup) | TSV: `Repository Label`, `Term Name`, `Ontology`, `URL` | — (this repo) |
 | catalog_identifier | [`catalog_identifier_lookup.tsv`](catalog_identifier_lookup.tsv) | TSV: `Catalog Name`, `Identifier` | — (this repo) |
-| corrections | GitHub `NIAID-Data-Ecosystem/nde-metadata-corrections`, `collections_corrections_production` and `_staging` | `<name>_records.txt` (record URLs) + `<name>_correction.json` (`sourceOrganization`, `fundingIdentifiers`, `approved`) | — (index cached 24 h in `<CACHE_FOLDER>/nde-corrections-index-v1.json`) |
+| corrections | GitHub `NIAID-Data-Ecosystem/nde-metadata-corrections`, `collections_corrections_production` and `_staging` | `<name>_records.txt` (record URLs) + `<name>_correction.json` (`sourceOrganization`, `fundingIdentifiers`, `approved`) | — (index kept for a day in cache.db, `corrections_index`) |
 
 - A missing file skips its stage, with a debug log only. A file missing a column the stage reads fails the upload, except `additional_type`'s `Term Name` and `URL`: without them it maps nothing.
 - `DELETE` in `Manually Mapped Term` (measurement_technique) or `Term Name` (additional_type) removes the value.
@@ -331,12 +331,12 @@ flowchart TD
 | EXTRACT | `tagger.jensenlab.org/GetEntities` | descriptions | `extract_species`, `extract_disease` | — |
 | MyTaxon, through `biothings_client` | taxon client | lineage | `taxon_lineage`, `taxon_parent` | — |
 | ClinicalTrials.gov API v2 | `clinicaltrials.gov/api/v2/studies` | nctid; `clinical_trials` (vivli) | `trial_designs` (nctid only) | — |
-| EBI OLS4 | `www.ebi.ac.uk/ols4/api` | nctid (NCIT names), measurement_technique (term labels) | `ncit_names`; in-process | — |
+| EBI OLS4 | `www.ebi.ac.uk/ols4/api/terms` | nctid (NCIT names), measurement_technique (term labels), through `common.ols_label` | `ols_labels` | — |
 | Term URLs, through rdflib | each row's `URL` | measurement_technique | in-process | — |
 | text2term ontology caches | NCBITaxon OWL, EDAM OWL | terms, topic_category | `cache/ncbitaxon` in the working directory; `topic_categories/cache` | — |
 | DDE schema registry | `discovery.biothings.io/api/registry` | `check_schema`, through `schema_types` | in-process | — |
 | DDE property sheet (Google Sheets CSV export) | `docs.google.com` | dde | in-process | — |
-| GitHub API | `api.github.com` | corrections | corrections index file | `token` |
+| GitHub API | `api.github.com` | corrections | `corrections_index` | `token` |
 | Google Sheets API | `sheets.googleapis.com` | drive_lookups | the lookup files | `GOOGLE_SERVICE_ACCOUNT_FILE`, `LOOKUP_SPREADSHEETS` |
 | Google BigQuery | project `ds-make-data-count` | `mdc` dumper | dump files | `MDC_GOOGLE_CREDENTIALS` |
 
@@ -383,7 +383,6 @@ Settings that utils and the lookup sources read from `config` ([config.py](../co
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | drive_lookups: service-account key file | `None`: Sheets sync off |
 | `LOOKUP_SPREADSHEETS` | drive_lookups: spreadsheet id per stage, keys `measurement_technique`, `nctid`, `disambiguating_description` | `{}`: Sheets sync off |
 | `MDC_GOOGLE_CREDENTIALS` | `mdc` dumper: service-account key file for BigQuery | `None`: dumper disabled |
-| `CACHE_FOLDER` | corrections index | `/data/nde-hub/cache`; the `CORRECTIONS_CACHE_FOLDER` environment variable overrides it |
 | `DATA_ARCHIVE_ROOT` | every source's dump folders, lookup sources included | `/data/nde-hub/datasources` |
 
 Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`.
@@ -446,6 +445,8 @@ flowchart LR
     funding --> cache
     lineage --> cache
     nctid --> cache
+    corrections --> cache
+    common --> cache
     mdc --> cache
     drive_lookups -.-> measurement_technique
     drive_lookups -.-> nctid
@@ -455,19 +456,19 @@ flowchart LR
 
 ## Adding a stage
 
-1. Write `utils/<name>.py` with an entry point that takes the batch, and the source name if it needs it, and returns or yields the records.
-2. In `pipeline.py`, add a runner `_run_<name>(docs, source)` that imports the module inside the function.
-3. Add a `Stage(...)` to `STAGES` after the stages whose output it reads and before those that read its output:
-   - `applies`: the batch predicate, usually `_any_doc(<record predicate>)`, or `_always`.
+1. Write `utils/<name>.py` with an entry point that takes `(docs, source)`, the batch and the source name, and returns or yields the records. The module may also define:
+   - `lookup_file(source)`: the path of its curated file. The stage is skipped for the upload when the file is missing.
+   - `COLLECTION`: the name of its lookup collection. The stage is skipped for the upload while the collection is empty.
+   - `reset_caches()`: clears the module's in-process caches at the start of each upload.
+2. Add a `Stage("<name>", "<entry point>", ...)` to `STAGES` in `pipeline.py`, after the stages whose output it reads and before those that read its output:
+   - `needs`: a record predicate. The stage runs on a batch when any record satisfies it; without one, on every batch.
+   - `eligible_only=True`: the entry point gets only the records that satisfy `needs` and changes them in place, as for `terms`, `descriptions` and `mdc`.
    - `tracked_fields`: the fields it changes, for the statistics.
-   - `lookup_file=` or `lookup_collection=`: a function of the source name. The stage is skipped for the upload when the file is missing or the collection is empty.
-   - `reset=`: clears the module's in-process caches at the start of each upload.
    - `post_process` goes before the first active stage named in the tuple in `run_pipeline` (`("mdc", "lineage", "corrections")`). A stage that must see `post_process`'s output needs its name in that tuple.
-4. When ineligible records must not reach the module, filter the batch in the runner, as `_run_terms`, `_run_descriptions` and `_run_mdc` do.
-5. Fetch JSON APIs with `common.request_json`: 5 attempts, backing off on connection errors, 429 and 5xx (honors `Retry-After`). Keep the answers in a `Cache("<table>")`. Set `max_age` or `miss_age` when the defaults (365 and 90 days) don't fit the source, as for `pubmed_efetch` and `trial_designs`.
-6. Mark values the stage adds with a `from…: True` flag. Add the flag to `validate.AUGMENTED_FLAGS` when completeness should treat them as augmented.
-7. Add new fields to the mapping in [nde.py](../hub/dataload/nde.py), and to `check_schema` when they hold typed objects.
-8. Add the stage to this README and to the stage table in the [new-source skill](../../../../.claude/skills/new-source/SKILL.md).
+3. Fetch JSON APIs with `common.request_json`: 5 attempts, backing off on connection errors, 429 and 5xx (honors `Retry-After`). Keep the answers in a `Cache("<table>")`. Set `max_age` or `miss_age` when the defaults (365 and 90 days) don't fit the source, as for `pubmed_efetch` and `trial_designs`.
+4. Mark values the stage adds with a `from…: True` flag. Add the flag to `validate.AUGMENTED_FLAGS` when completeness should treat them as augmented.
+5. Add new fields to the mapping in [nde.py](../hub/dataload/nde.py), and to `check_schema` when they hold typed objects.
+6. Add the stage to this README and to the stage table in the [new-source skill](../../../../.claude/skills/new-source/SKILL.md).
 
 ## Adding a lookup source
 
@@ -478,5 +479,5 @@ flowchart LR
 5. Set `keep_archive = 0` when a reload can come from the dump folder, as `pubtator` and `article_ids` do. A reload holds the live and the temp collection at once.
 6. Read the collection with `lookups.find_in(name, field, values, projection)`:
    - When a batch needs it: check `lookups.ready(name, wait=10)` first and raise `RuntimeError("Lookup collection <name> is not loaded; dump and upload the <source> source")`, as `article_ids._find` does.
-   - For an optional stage: pass `lookup_collection=` to its `Stage`, so the stage is skipped while the collection is empty.
+   - For an optional stage: define `COLLECTION` in its module, as `mdc` does, so the stage is skipped while the collection is empty.
 7. Add the collection to [Lookup collections](#lookup-collections).

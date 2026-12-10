@@ -1355,7 +1355,7 @@ def _dedupe_diseases(doc_list):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def augment_from_descriptions(docs):
+def augment_from_descriptions(docs, source=None):
     """Mine species and health conditions out of each record's description."""
     # Keep this guard at the augmentation boundary as well as in the pipeline.
     doc_list = [doc for doc in docs if supports_description_enrichment(doc)]

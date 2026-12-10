@@ -11,6 +11,8 @@ import orjson
 import requests
 from config import logger
 
+from .cache import Cache
+
 DESCRIPTION_ENRICHMENT_TYPES = frozenset({"Dataset", "DataCollection", "ResourceCatalog"})
 
 
@@ -70,6 +72,28 @@ def _retry_after(response, default):
         return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
     except (KeyError, ValueError):
         return default
+
+
+OLS_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/terms"
+# term IRI -> label, only for labels OLS returned
+OLS_LABELS = Cache("ols_labels", normalize=False)
+
+
+def ols_label(iri):
+    """A term's label from the EBI Ontology Lookup Service, kept in cache.db. None when OLS gives none."""
+    if label := OLS_LABELS.get(iri):
+        return label
+    try:
+        response = requests.get(OLS_TERMS_URL, params={"iri": iri}, timeout=30)
+        response.raise_for_status()
+        terms = response.json().get("_embedded", {}).get("terms") or []
+    except (requests.RequestException, ValueError) as e:
+        logger.warning("OLS lookup of %s failed: %s", iri, e)
+        return None
+    label = terms[0].get("label") if terms else None
+    if label:
+        OLS_LABELS.put(iri, label)
+    return label
 
 
 def iter_ndjson(data_folder, filename="data.ndjson"):
