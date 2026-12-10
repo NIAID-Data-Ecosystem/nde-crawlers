@@ -89,7 +89,7 @@ class Stage:
     reset_caches()        called at the start of each upload
 
     The module is imported at the start of the first upload that doesn't skip the
-    stage, so importing this file loads none of text2term, pandas, rdflib or Bio.
+    stage, so importing this file loads none of text2term, rdflib or Bio.
     """
 
     def __init__(self, name, entry, needs=None, eligible_only=False, tracked_fields=()):

@@ -55,7 +55,7 @@ flowchart LR
 5. Runs `finalize` on each record and yields it.
 6. Logs statistics in a `finally` block, so a failed upload logs them too.
 
-`Stage` imports its module, `utils/<name>.py`, at the start of the first upload that doesn't skip the stage. text2term (topic_category), rdflib (measurement_technique), pandas (nctid) and Biopython (citations) load then, not when `pipeline.py` is imported.
+`Stage` imports its module, `utils/<name>.py`, at the start of the first upload that doesn't skip the stage. text2term (topic_category), rdflib (measurement_technique) and Biopython (citations) load then, not when `pipeline.py` is imported.
 
 ```mermaid
 flowchart TD

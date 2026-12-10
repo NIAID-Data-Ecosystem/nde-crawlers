@@ -13,11 +13,11 @@ since a trial's design can be amended while it is still recruiting; if
 clinicaltrials.gov cannot answer, the stale design is used instead.
 """
 
+import csv
 import re
 from functools import cache
 from itertools import batched
 
-import pandas as pd
 from config import logger
 
 from .cache import Cache
@@ -50,12 +50,15 @@ def reset_caches():
 
 @cache
 def load_mapping():
-    """Load the design -> NCIT mapping, upper-cased for matching."""
-    df = pd.read_csv(CSV_FILE)
-    for column in _DESIGN_COLUMNS:
-        df[column] = df[column].str.upper()
-    logger.info("Loaded NCT mapping CSV from %s with %s rows", CSV_FILE, len(df))
-    return df
+    """{design: its NCIT IRIs}, design values upper-cased. The first row of a design is used."""
+    mapping = {}
+    with open(CSV_FILE, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            design = tuple(row[column].upper() for column in _DESIGN_COLUMNS)
+            iris = [row[column] for column in _IRI_COLUMNS if row.get(column) and row[column].upper() != "NONE"]
+            mapping.setdefault(design, iris)
+    logger.info("Loaded NCT mapping CSV from %s with %s designs", CSV_FILE, len(mapping))
+    return mapping
 
 
 def nct_ids(value):
@@ -129,36 +132,23 @@ def design_key(design_module):
     )
 
 
-def get_measurement_technique(design, mapping_df):
+def get_measurement_technique(design, mapping):
     """Return the NCIT measurementTechnique terms curated for a trial design."""
-    study_type, intervention_model, allocation, design_method = design
-    filtered = mapping_df[
-        (mapping_df["studytype"] == study_type)
-        & (mapping_df["studymodel"] == intervention_model)
-        & (mapping_df["designmodel"] == allocation)
-        & (mapping_df["designmethod"] == design_method)
-    ]
-    if filtered.empty:
+    if (iris := mapping.get(design)) is None:
         logger.debug("No mapping found for design: %s", design)
         return []
-
-    row = filtered.iloc[0]
-    measurement_techniques = []
-    for column in _IRI_COLUMNS:
-        iri = row.get(column, "NONE")
-        if pd.isna(iri) or str(iri).upper() == "NONE":
-            continue
-        measurement_techniques.append(
-            {
-                "@type": "DefinedTerm",
-                "identifier": iri.split("_")[-1],
-                "inDefinedTermSet": "NCIT",
-                "isCurated": False,
-                "fromNCT": True,
-                "name": ols_label(iri) or f"NCIT Term {iri.split('_')[-1]}",
-                "url": iri,
-            }
-        )
+    measurement_techniques = [
+        {
+            "@type": "DefinedTerm",
+            "identifier": iri.split("_")[-1],
+            "inDefinedTermSet": "NCIT",
+            "isCurated": False,
+            "fromNCT": True,
+            "name": ols_label(iri) or f"NCIT Term {iri.split('_')[-1]}",
+            "url": iri,
+        }
+        for iri in iris
+    ]
     logger.debug("Found %s measurementTechnique entries for design: %s", len(measurement_techniques), design)
     return measurement_techniques
 
@@ -181,7 +171,7 @@ def add_nct_measurement_techniques(docs, source=None):
     looked up at once.
     """
     docs = list(docs)
-    mapping_df = load_mapping()
+    mapping = load_mapping()
     ids_per_doc = [nct_ids(doc.get("nctid")) for doc in docs]
     designs = trial_designs(nctid for ids in ids_per_doc for nctid in ids)
 
@@ -195,7 +185,7 @@ def add_nct_measurement_techniques(docs, source=None):
                 continue
             key = design_key(design)
             if key not in techniques_by_design:
-                techniques_by_design[key] = get_measurement_technique(key, mapping_df)
+                techniques_by_design[key] = get_measurement_technique(key, mapping)
             techniques += [t for t in techniques_by_design[key] if t not in techniques]
         current = as_list(doc.get("measurementTechnique"))
         new = [technique for technique in techniques if not _is_present(technique, current)]
