@@ -25,12 +25,11 @@ from itertools import batched
 from urllib.parse import urlparse
 
 import bson
-import requests
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries, partial_date, pubmed_date
+from .common import as_list, dict_entries, partial_date, pubmed_date, request_json
 
 # Links uploaded by the `mdc` source, one document per link.
 COLLECTION = "mdc"
@@ -77,12 +76,6 @@ _CROSSREF_SIZE = 100
 # pool (with mailto) allows 3, its public pool 1.
 _NCBI_PAUSE = 0.11 if GEO_API_KEY else 0.34
 _CROSSREF_PAUSE = 0.4 if GEO_EMAIL else 1.0
-
-_ATTEMPTS = 5
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRY_SECONDS = 5
-_MAX_RETRY_AFTER = 120
-_TIMEOUT = (10, 120)
 
 # A record gaining more reuse papers than this is size-checked. Above the limit
 # its MDC citedBy entries are dropped, so finalize does not drop the record.
@@ -213,34 +206,6 @@ def _has_citation(doc):
 # ---------------------------------------------------------------------------
 # Describing citing papers
 # ---------------------------------------------------------------------------
-def _request_json(method, url, **kwargs):
-    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After)."""
-    for attempt in range(1, _ATTEMPTS + 1):
-        try:
-            response = requests.request(method, url, timeout=_TIMEOUT, **kwargs)
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if attempt == _ATTEMPTS:
-                raise
-            logger.warning("%s failed (%s); retrying in %ss", url, type(error).__name__, _RETRY_SECONDS * attempt)
-            time.sleep(_RETRY_SECONDS * attempt)
-            continue
-        if response.status_code in _RETRY_STATUSES and attempt < _ATTEMPTS:
-            delay = _retry_after(response, _RETRY_SECONDS * attempt)
-            logger.warning("%s returned HTTP %s; retrying in %ss", url, response.status_code, delay)
-            time.sleep(delay)
-            continue
-        response.raise_for_status()
-        return response.json()
-    raise RuntimeError("Request retry loop ended unexpectedly")
-
-
-def _retry_after(response, default):
-    try:
-        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
-    except (KeyError, ValueError):
-        return default
-
-
 def _ncbi_params():
     params = {"tool": _TOOL}
     if GEO_EMAIL:
@@ -304,7 +269,7 @@ def _pubmed_descriptions(pmids):
     for chunk in batched(sorted(pmids), _ESUMMARY_SIZE):
         data = {"db": "pubmed", "id": ",".join(chunk), "retmode": "json", **_ncbi_params()}
         try:
-            result = _request_json("POST", EUTILS_URL + "esummary.fcgi", data=data).get("result", {})
+            result = request_json("POST", EUTILS_URL + "esummary.fcgi", data=data).get("result", {})
         except Exception as error:
             logger.warning("PubMed ESummary failed for %s PMIDs: %s", len(chunk), error)
             failed.update(chunk)
@@ -329,7 +294,7 @@ def _crossref_descriptions(dois):
         if GEO_EMAIL:
             params["mailto"] = GEO_EMAIL
         try:
-            message = _request_json("GET", CROSSREF_URL, params=params).get("message", {})
+            message = request_json("GET", CROSSREF_URL, params=params).get("message", {})
         except Exception as error:
             logger.warning("Crossref failed for %s DOIs: %s", len(chunk), error)
             failed.update(chunk)

@@ -464,7 +464,7 @@ flowchart LR
    - `reset=`: clears the module's in-process caches at the start of each upload.
    - `post_process` goes before the first active stage named in the tuple in `run_pipeline` (`("mdc", "lineage", "corrections")`). A stage that must see `post_process`'s output needs its name in that tuple.
 4. When ineligible records must not reach the module, filter the batch in the runner, as `_run_terms`, `_run_descriptions` and `_run_mdc` do.
-5. Keep API answers in a `Cache("<table>")`. Set `max_age` or `miss_age` when the defaults (365 and 90 days) don't fit the source, as for `pubmed_efetch` and `trial_designs`.
+5. Fetch JSON APIs with `common.request_json`: 5 attempts, backing off on connection errors, 429 and 5xx (honors `Retry-After`). Keep the answers in a `Cache("<table>")`. Set `max_age` or `miss_age` when the defaults (365 and 90 days) don't fit the source, as for `pubmed_efetch` and `trial_designs`.
 6. Mark values the stage adds with a `from…: True` flag. Add the flag to `validate.AUGMENTED_FLAGS` when completeness should treat them as augmented.
 7. Add new fields to the mapping in [nde.py](../hub/dataload/nde.py), and to `check_schema` when they hold typed objects.
 8. Add the stage to this README and to the stage table in the [new-source skill](../../../../.claude/skills/new-source/SKILL.md).

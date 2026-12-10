@@ -8,8 +8,8 @@ import traceback
 from datetime import date
 
 import orjson
+import requests
 from config import logger
-
 
 DESCRIPTION_ENRICHMENT_TYPES = frozenset({"Dataset", "DataCollection", "ResourceCatalog"})
 
@@ -38,6 +38,38 @@ def retry(retry_num, retry_sleep_sec):
         return wrapper
 
     return decorator
+
+
+_ATTEMPTS = 5
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RETRY_SECONDS = 5
+_MAX_RETRY_AFTER = 120
+_TIMEOUT = (10, 120)
+
+
+def request_json(method, url, **kwargs):
+    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After)."""
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            response = requests.request(method, url, timeout=_TIMEOUT, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if attempt == _ATTEMPTS:
+                raise
+            reason, delay = type(error).__name__, _RETRY_SECONDS * attempt
+        else:
+            if response.status_code not in _RETRY_STATUSES or attempt == _ATTEMPTS:
+                response.raise_for_status()
+                return response.json()
+            reason, delay = f"HTTP {response.status_code}", _retry_after(response, _RETRY_SECONDS * attempt)
+        logger.warning("%s failed (%s); retrying in %ss", url, reason, delay)
+        time.sleep(delay)
+
+
+def _retry_after(response, default):
+    try:
+        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
+    except (KeyError, ValueError):
+        return default
 
 
 def iter_ndjson(data_folder, filename="data.ndjson"):

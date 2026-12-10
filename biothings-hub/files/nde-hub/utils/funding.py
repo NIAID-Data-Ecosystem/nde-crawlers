@@ -21,7 +21,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list
+from .common import as_list, request_json
 
 # normalize=False: both tables are keyed by the caller's own spelling -- grants by
 # `_funding_key` (which strips every space, not just the ends) and funders by the
@@ -56,11 +56,6 @@ _REPORTER_PAGE = 500
 _REPORTER_MAX_RESULTS = 15000
 # RePORTER asks for at most one request a second.
 _REPORTER_PAUSE = 1
-_ATTEMPTS = 5
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRY_SECONDS = 5
-_MAX_RETRY_AFTER = 120
-_TIMEOUT = (10, 120)
 
 
 def _funding_key(identifier):
@@ -306,29 +301,9 @@ def _reporter_search(project_nums):
 
 
 def _reporter_post(body):
-    """RePORTER's JSON answer to `body`, retrying connection errors and 429/5xx (honoring Retry-After)."""
-    for attempt in range(1, _ATTEMPTS + 1):
-        time.sleep(_REPORTER_PAUSE)
-        try:
-            response = requests.post(REPORTER_URL, json=body, timeout=_TIMEOUT)
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if attempt == _ATTEMPTS:
-                raise
-            reason, delay = type(error).__name__, _RETRY_SECONDS * attempt
-        else:
-            if response.status_code not in _RETRY_STATUSES or attempt == _ATTEMPTS:
-                response.raise_for_status()
-                return response.json()
-            reason, delay = f"HTTP {response.status_code}", _retry_after(response, _RETRY_SECONDS * attempt)
-        logger.warning("NIH RePORTER failed (%s); retrying in %ss", reason, delay)
-        time.sleep(delay)
-
-
-def _retry_after(response, default):
-    try:
-        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
-    except (KeyError, ValueError):
-        return default
+    """RePORTER's JSON answer to `body`."""
+    time.sleep(_REPORTER_PAUSE)
+    return request_json("POST", REPORTER_URL, json=body)
 
 
 def build_funding_dict(funding_info):
