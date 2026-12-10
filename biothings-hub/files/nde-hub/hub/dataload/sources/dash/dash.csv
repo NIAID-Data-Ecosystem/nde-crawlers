@@ -11,8 +11,7 @@ Clinical Research Network Name,author.name
 Principal Investigator(s),author.name
 Keywords,keywords
 Topic,keywords
-Requires IRB approval to obtain data,conditionsOfAccess
-Additional Approval Entity,conditionsOfAccess
+Status,conditionsOfAccess
 Study Type,measurementTechnique.name
 ClinicalTrials.gov URL,"mainEntityOfPage, nctid"
 timeLine,temporalCoverage

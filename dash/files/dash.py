@@ -249,12 +249,6 @@ def parse_study(study):
     if keywords:
         study_dict["keywords"] = keywords
 
-    if "Yes" in (
-        _text(details.get("Requires IRB approval to obtain data")),
-        _text(details.get("Additional Approval Entity")),
-    ):
-        study_dict["conditionsOfAccess"] = "Restricted"
-
     if study_type := _text(details.get("Study Type")):
         study_dict["measurementTechnique"] = {"@type": "DefinedTerm", "name": study_type}
 
@@ -360,7 +354,11 @@ def build_dataset(dataset_id, study_id, study_dict, dataset):
     if formats := _texts(dataset.get("datasetFormat")):
         distribution["encodingFormat"] = formats[0] if len(formats) == 1 else formats
     output["distribution"] = distribution
-    output.setdefault("conditionsOfAccess", "Closed")
+    # DASH gives data only through an approved request, its "Controlled Access", so every
+    # dataset is Restricted (Ginger, 2026-12-10).
+    output["conditionsOfAccess"] = "Restricted"
+    if (status := _text(dataset.get("Status"))) != "Controlled Access":
+        logger.warning("Dataset %s has DASH status %r, not Controlled Access", dataset_id, status)
     return output
 
 
