@@ -99,6 +99,38 @@ SAME_AS_RELATIONS = ("BioSample: ", "SRA: ")
 
 FILE_URL_SCHEMES = ("ftp://", "http://", "https://")
 
+# EDAM formats by EDAM's file-extension annotation, for the extensions GEO supplementary files use.
+EDAM_FORMATS = {
+    "csv": "http://edamontology.org/format_3752",
+    "json": "http://edamontology.org/format_3464",
+    "loom": "http://edamontology.org/format_3913",
+    "mtx": "http://edamontology.org/format_3916",
+    "r": "http://edamontology.org/format_3999",
+    "tab": "http://edamontology.org/format_3475",
+    "tar": "http://edamontology.org/format_3981",
+    "tsv": "http://edamontology.org/format_3475",
+    "xml": "http://edamontology.org/format_2332",
+    "zip": "http://edamontology.org/format_3987",
+}
+GZIP_FORMAT = "http://edamontology.org/format_3989"
+
+
+def file_download(url):
+    """DataDownload for a supplementary file, with EDAM formats read from its file name."""
+    name = url.rsplit("/", 1)[-1].lower()
+    formats = []
+    if name.endswith(".gz"):
+        name, formats = name[:-3], [GZIP_FORMAT]
+    elif name.endswith(".bz2"):
+        # EDAM has no bzip2 format.
+        name = name[:-4]
+    if "." in name and (fmt := EDAM_FORMATS.get(name.rsplit(".", 1)[1])):
+        formats.insert(0, fmt)
+    download = {"@type": "DataDownload", "contentUrl": url}
+    if formats:
+        download["encodingFormat"] = formats[0] if len(formats) == 1 else formats
+    return download
+
 
 # The only GSM fields a parent GSE document reads. Keep in sync with
 # parse_series_sample: a field missing here is silently absent from every GSE.
@@ -332,7 +364,7 @@ def parse_gsm(data_folder):
                 for v in value if isinstance(value, list) else [value]:
                     # GEO writes NONE for a sample without files.
                     if v.startswith(FILE_URL_SCHEMES):
-                        insert_value(output, "distribution", {"@type": "DataDownload", "contentUrl": v})
+                        insert_value(output, "distribution", file_download(v))
 
         yield output
 
@@ -536,7 +568,7 @@ def parse_gse(data_folder):
 
         if files := item.get("!Series_supplementary_file"):
             files = files if isinstance(files, list) else [files]
-            downloads = [{"@type": "DataDownload", "contentUrl": f} for f in files if f.startswith(FILE_URL_SCHEMES)]
+            downloads = [file_download(f) for f in files if f.startswith(FILE_URL_SCHEMES)]
             if downloads:
                 output["distribution"] = [output["distribution"], *downloads]
 
