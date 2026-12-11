@@ -457,7 +457,7 @@ def _tagged_entities(response_text, entity_type):
 def _extract_text(doc):
     """The text EXTRACT reads: the description, then any `text` a source keeps unindexed for
     mining only (BioProject's free-text Phenotype/Disease)."""
-    parts = [doc.get("description")] + [str(text) for text in as_list(doc.get("text"))]
+    parts = [doc.get("description"), *as_list(doc.get("text"))]
     return ". ".join(str(part).strip().rstrip(".") for part in parts if part and str(part).strip())
 
 
