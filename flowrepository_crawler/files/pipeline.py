@@ -87,8 +87,12 @@ class FlowRepositoryItemProcessorPipeline:
                 "isCurated": True
             },
             "conditionsOfAccess": "Open",
-            "license": "http://flowrepository.org/terms_of_service"
-
+            "license": "http://flowrepository.org/terms_of_service",
+            "creditText": (
+                "Please reference us by citing: Spidlen J, Breuer K, Rosenberg C, Kotecha N and Brinkman RR. "
+                "FlowRepository - A Resource of Annotated Flow Cytometry Datasets Associated with Peer-reviewed "
+                "Publications. Cytometry A. 2012 Sep; 81(9):727-31. https://doi.org/10.1002/cyto.a.22106"
+            ),
         }
         """ These are the keys:
             ['Repository ID:', 'Experiment name:', 'MIFlowCyt score:', 'Primary researcher:', 'PI/manager:',
