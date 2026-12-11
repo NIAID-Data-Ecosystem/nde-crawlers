@@ -27,7 +27,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list
+from .common import _retry_after, as_list
 from .taxonomy import classify_from_lineage
 
 _TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
@@ -331,7 +331,7 @@ def fetch_taxon(original_name, identifier, classify=classify_from_lineage, max_r
     for attempt in range(max_retries):
         response = _UNIPROT_SESSION.get(f"https://rest.uniprot.org/taxonomy/{taxon_id}", timeout=30)
         if response.status_code == 429:
-            retry_after = int(response.headers.get("Retry-After", 2**attempt))
+            retry_after = _retry_after(response, 2**attempt)
             logger.warning("UniProt 429 for %s, retrying in %ss", taxon_id, retry_after)
             time.sleep(retry_after)
             continue
