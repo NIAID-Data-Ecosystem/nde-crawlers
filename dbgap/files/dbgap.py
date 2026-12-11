@@ -445,15 +445,24 @@ def parse():
                 output["healthCondition"] = health_conditions
 
             pmids = ""
+            cited_by = []
             if publications := configuration.get("publications", {}).get("publication"):
                 if not isinstance(publications, list):
                     publications = [publications]
                 for publication in publications:
                     if pmid := publication.get("pubmed", {}).get("@pmid"):
                         pmids += pmid if not pmids else ", " + pmid
+                    elif title := publication.get("journal", {}).get("@title"):
+                        # No PMID or DOI: citedBy, so the MDC stage can still add primary papers to citation.
+                        article = {"@type": "ScholarlyArticle", "name": title}
+                        if venue := publication["journal"].get("@journal"):
+                            article["description"] = venue
+                        cited_by.append(article)
 
             if pmids:
                 output["pmids"] = pmids
+            if cited_by:
+                output["citedBy"] = cited_by
 
             if name := configuration.get("studynameentrez"):
                 output["name"] = name
