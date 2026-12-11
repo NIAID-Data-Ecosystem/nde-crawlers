@@ -222,9 +222,13 @@ def parse():
                 )
 
             is_related_to = []
+            article_dois = {citation["doi"].lower() for citation in citation_list if "doi" in citation}
             if related_links := metadata.get("related_links"):
                 for link in related_links:
                     link_url = link.get("href") or link.get("url")
+                    # A doi.org link to an articles[] paper repeats it.
+                    if link_url and link_url.lower().split("doi.org/")[-1] in article_dois:
+                        continue
                     # A related link is not necessarily an article, and Mendeley's
                     # own link type ("html", "pdf", ...) is not a schema @type, so
                     # keep it in additionalType.
