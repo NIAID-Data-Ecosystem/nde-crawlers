@@ -1,6 +1,5 @@
 import datetime
 import logging
-import math
 
 import requests
 
@@ -12,21 +11,13 @@ logging.basicConfig(
 logger = logging.getLogger("nde-logger")
 
 
-def format_size(size_bytes):
-    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
-    try:
-        size = float(size_bytes)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(size) or size <= 0:
-        return None
-    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
-        if size < 1000 or unit == "PB":
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
             break
         size /= 1000
-    if unit == "bytes":
-        return f"{int(size)} bytes"
-    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class LINCS:
@@ -163,11 +154,10 @@ class LINCS:
                 document.setdefault("measurementTechnique", []).append({"@type": "DefinedTerm", "name": assay_format})
 
             if "size" in document:
-                # One byte count per data-level package.
+                # One byte count per data-level package, as a string; some are "0" or "00".
+                sizes = [int(size or 0) for size in document.pop("size")]
                 distribution = [
-                    {"@type": "DataDownload", "contentSize": content_size}
-                    for content_size in map(format_size, document.pop("size"))
-                    if content_size
+                    {"@type": "DataDownload", "contentSize": format_size(size)} for size in sizes if size > 0
                 ]
                 if distribution:
                     document["distribution"] = distribution if len(distribution) > 1 else distribution[0]
