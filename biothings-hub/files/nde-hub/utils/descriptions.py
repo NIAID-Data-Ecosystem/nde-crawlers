@@ -627,10 +627,6 @@ def _extract_entities(doc_list):
     return doc_list
 
 
-def _already_named(entries, name):
-    return any(entry.get("name") == name or name in entry.get("alternateName", []) for entry in entries)
-
-
 # ---------------------------------------------------------------------------
 # UniProt taxonomy for extracted species
 # ---------------------------------------------------------------------------
