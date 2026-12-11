@@ -100,7 +100,7 @@ def _get_with_retries(url, timeout=REQUEST_TIMEOUT, retries=MAX_RETRIES):
 
 def record_generator():
     # API call that returns a list of all available data records
-    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["primary_key","organism_prefix","eupath_release","newcategory","summary","contact","wdk_weight","version","institution","build_number_introduced","pmids_download","release_policy","short_attribution","type","genecount","description","short_display_name","caveat","protocol"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","References","HyperLinks","GeneTypeCounts","TranscriptTypeCounts","AssociatedDatasets"],"attributeFormat":"text"}'
+    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["eupath_release","newcategory","summary","version","release_policy","short_attribution","type","description","short_display_name","caveat","protocol"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","HyperLinks","GeneTypeCounts","AssociatedDatasets"],"attributeFormat":"text"}'
     # send and retrieve request call
     request = _get_with_retries(api_command)
     json_records = request.json()
@@ -159,11 +159,6 @@ def record_generator():
         if short_name := _strip_tags(_record_dict["attributes"].pop("short_display_name") or ""):
             if short_name != _record_dict["name"]:
                 _record_dict["alternateName"] = short_name
-        # `project_id` named the component site (PlasmoDB, ToxoDB, ...). Those
-        # merged into UniDB and the attribute was retired, so this is only set
-        # if VEuPathDB ever brings it back rather than inventing a publisher.
-        if project_id := _record_dict["attributes"].pop("project_id", None):
-            _record_dict["sdPublisher"] = {"@type": "DataCatalog", "name": project_id}
         if credit_text := _record_dict["attributes"].pop("short_attribution"):
             _record_dict["creditText"] = credit_text
 
@@ -259,8 +254,6 @@ def record_generator():
             _record_dict["isRelatedTo"] = list(related.values())
 
         # table.GeneTypeCounts
-        # TODO DO WE NEED THIS?
-        # gene_counts = [hit["gene_count"] for hit in _record_dict["tables"]["GeneTypeCounts"]]
         gene_refs = [hit["gene_type"] for hit in _record_dict["tables"]["GeneTypeCounts"]]
         if gene_refs:
             _record_dict["variableMeasured"] = {"@type": "DefinedTerm", "name": gene_refs[0]}
