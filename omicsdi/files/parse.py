@@ -101,7 +101,7 @@ _PLACEHOLDERS = frozenset(
 # cross_references keys holding PubMed ids, matched case-insensitively.
 _PUBMED_KEYS = frozenset({"pubmed", "pubmed_id"})
 
-# ProteomeXchange supplies `sample` for these domains' records, and OmicsDI wins the build merge.
+# ProteomeXchange supplies `sample` for these domains' records, and its record wins the build merge.
 _PROTEOMEXCHANGE_DOMAINS = frozenset({"pride", "jpost", "panorama"})
 
 # A MetaboLights contact name may end in an initial or start with a title, e.g. "Jose M. Carazo".
