@@ -123,7 +123,7 @@ Order rules, from the comment above `STAGES`:
 | `measurementTechnique` | measurement_technique, nctid | names replaced by curated terms; NCIT terms appended |
 | `keywords`, other fields named in `Field` (e.g. `variableMeasured`) | measurement_technique | a row's `Field` routes the value there: `keywords` gets the name, any other field the term; only `keywords` is tracked |
 | `isBasedOn`, `hasPart` | additional_type | each entry's `additionalType` replaced or removed |
-| `topicCategory` | topic_category | EDAM terms appended |
+| `topicCategory` | topic_category | EDAM terms appended; a single term object becomes a list |
 | `disambiguatingDescription` | disambiguating_description | overwritten |
 | `_meta.lineage` | lineage | set; removed from ineligible records and from records with no numeric taxon id |
 | `sourceOrganization` | corrections | entries appended, with `correctionApproved` |

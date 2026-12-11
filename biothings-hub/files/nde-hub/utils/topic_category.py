@@ -86,7 +86,11 @@ def add_topic_category(docs, source):
             yield doc
             continue
 
-        topic_categories = doc.setdefault("topicCategory", [])
+        topic_categories = doc.get("topicCategory") or []
+        # a source may send one term as an object
+        if isinstance(topic_categories, dict):
+            topic_categories = [topic_categories]
+        doc["topicCategory"] = topic_categories
         existing_ids = {topic_item.get("identifier") for topic_item in topic_categories}
         has_exception_topic = not EXCEPTION_TOPICS.isdisjoint(topics)
 
