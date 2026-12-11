@@ -360,7 +360,7 @@ flowchart TD
 | Setting on the uploader | Effect | Used by |
 |---|---|---|
 | `skip_stages = ("descriptions",)` | the listed stages don't run; an unknown name raises `ValueError` | gxa |
-| `post_process(self, doc)` | runs after stage 9, before the first active of `mdc`, `lineage`, `corrections`; return the record, or `None` to drop it | bei, biosample, covid_radx, pdb |
+| `post_process(self, doc)` | runs after stage 9, before the first active of `mdc`, `lineage`, `corrections`; return the record, or `None` to drop it | bei, biosample, covid_radx, pdb, vivli |
 | its own `load_data`, decorated `@nde_upload_wrapper` | parses the records before the pipeline | biostudies, dde, figshare, immunespace, ncbi_geo, qiita, vivli, zenodo |
 
 Helpers that uploaders call directly, outside the stages:
@@ -370,7 +370,8 @@ Helpers that uploaders call directly, outside the stages:
 | `citations.standardize_fields` | replaces PMID stubs in `isBasedOn`, `isBasisFor`, `citedBy`, `isPartOf`, `hasPart` with PubMed citations | dde |
 | `dde.handle_dde_docs` | standardizes DDE terms that carry an ontology URL | dde |
 | `clinical_trials.load_ct_wrapper` | adds ClinicalTrials.gov contacts and officials to `creator` | vivli |
-| `lookups.ready`, `lookups.find_in` | reads the BioProject accessions of SRA studies from the `ncbi_sra` collection | qiita |
+| `lookups.ready`, `lookups.find_in` | reads another source's collection: SRA studies' BioProject accessions from `ncbi_sra`, RADx's authors and funding from `covid_radx` | qiita, vivli |
+| `combine.combine_fields` | adds another record's `author` and `funding` entries, one per name without degrees or NIH core project number, keeping the fuller of two that match | vivli |
 | `sex.add_sex`, `sex.extract_sex` | normalizes free-text sex to Male, Female or Intersex | biosample, ncbi_geo |
 | `common.iter_ndjson`, `common.retry` | reads `data.ndjson`; retry decorator | uploaders, dumpers |
 
@@ -398,7 +399,7 @@ Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `
 | Stage helpers | [`term_matching`](term_matching.py): whole-word mention matching for citations and descriptions. [`taxonomy`](taxonomy.py): host or infectious agent, from a UniProt lineage |
 | Data access | [`cache`](cache.py): cache.db. [`lookups`](lookups.py): Mongo lookup collections. [`article_ids`](article_ids.py): DOI and PMCID to PMID. [`drive_lookups`](drive_lookups.py): Sheets sync |
 | Finalize | [`validate`](validate.py), [`schema_types`](schema_types.py), [`../scores.py`](../scores.py) |
-| Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`sex`](sex.py) |
+| Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`combine`](combine.py), [`sex`](sex.py) |
 | Data files | [`additional_type_lookup/`](additional_type_lookup), [`catalog_identifier_lookup.tsv`](catalog_identifier_lookup.tsv) |
 
 Imports between modules. Dotted: imported inside a function. Nearly every module also imports `common`; those edges are left out.
