@@ -8,7 +8,6 @@
 
 import datetime
 import logging
-import math
 import re
 
 from w3lib.html import remove_tags
@@ -41,21 +40,13 @@ METRICS = {
 YEAR_RANGE = re.compile(r"([0-9]{4})\s*[-–/]\s*([0-9]{4})")
 
 
-def format_size(size_bytes):
-    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
-    try:
-        size = float(size_bytes)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(size) or size <= 0:
-        return None
-    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
-        if size < 1000 or unit == "PB":
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
             break
         size /= 1000
-    if unit == "bytes":
-        return f"{int(size)} bytes"
-    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class DryadItemProcessorPipeline:
@@ -120,28 +111,16 @@ class DryadItemProcessorPipeline:
 
         # we want to convert author.sameAs to author.url. If orcid url then convert to author.identifier
         if authors := item.pop("creator", None):
-            author_list = []
-            # checks if there is a list of authors
-            if not isinstance(authors, list):
-                if same_as := authors.pop("sameAs", None):
+            for author in authors if isinstance(authors, list) else [authors]:
+                if same_as := author.pop("sameAs", None):
                     if "orcid" in same_as:
-                        authors["identifier"] = same_as
+                        author["identifier"] = same_as
                     else:
-                        authors["url"] = same_as
+                        author["url"] = same_as
                 # Dryad's JSON-LD does not always type its creators, and
                 # check_schema rejects an untyped author.
-                authors.setdefault("@type", "Person")
-                output["author"] = authors
-            else:
-                for author in authors:
-                    if same_as := author.pop("sameAs", None):
-                        if "orcid" in same_as:
-                            author["identifier"] = same_as
-                        else:
-                            author["url"] = same_as
-                    author.setdefault("@type", "Person")
-                    author_list.append(author)
-                output["author"] = author_list
+                author.setdefault("@type", "Person")
+            output["author"] = authors
 
         # change distribution
         if distribution := item.pop("distribution", None):
@@ -152,8 +131,8 @@ class DryadItemProcessorPipeline:
             else:
                 pass
             # storageSize: total bytes of the dataset's files
-            if content_size := format_size(item.pop("storageSize", None)):
-                distribution["contentSize"] = content_size
+            if (size := item.pop("storageSize", None) or 0) > 0:
+                distribution["contentSize"] = format_size(size)
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
 
@@ -203,12 +182,6 @@ class DryadItemProcessorPipeline:
 
         if is_accessible := item.pop("isAccessibleForFree", None):
             output["isAccessibleForFree"] = is_accessible
-
-        if coa := item.pop("visibility", None):
-            if coa.casefold() == "public":
-                output["conditionsOfAccess"] = "Open"
-            else:
-                output["conditionsOfAccess"] = coa
 
         if funding := item.pop("funders", None):
             fds = []
@@ -270,6 +243,8 @@ class DryadItemProcessorPipeline:
         item.pop("_links", None)
         item.pop("fieldOfScience", None)
         item.pop("hsiStatement", None)
+        # curationStatus sets conditionsOfAccess
+        item.pop("visibility", None)
         callback_url = item.pop("callback_url", None)
 
         if item:
