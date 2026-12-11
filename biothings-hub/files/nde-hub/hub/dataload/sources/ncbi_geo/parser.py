@@ -6,15 +6,10 @@ import traceback
 from pathlib import Path
 
 import dateutil.parser
+from config import logger
+from utils.common import as_list
 
-from .sample_charateristics import insert_value, parse_sample_characteristics, parse_series_sample_characteristics
-
-try:
-    from config import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger(__name__)
+from .sample_charateristics import insert_value, parse_sample_characteristics
 
 
 def get_full_name(name):
@@ -28,15 +23,26 @@ def get_full_name(name):
     return full_name
 
 
+# Date fields and the SOFT fields they come from, after the !Sample_ or !Series_ prefix.
+SOFT_DATES = {"datePublished": "status", "dateCreated": "submission_date", "dateModified": "last_update_date"}
+
+
+def iso_date(value):
+    """A SOFT date ("Public on Jan 01 2020", "Jan 01 2020") as YYYY-MM-DD; None when it doesn't parse."""
+    try:
+        return dateutil.parser.parse(value.replace("Public on ", ""), ignoretz=True).date().isoformat()
+    except Exception as e:
+        logger.warning(f"Error parsing date '{value}': {e}")
+
+
 def build_species(names, taxids):
     """DefinedTerms for GEO organism names, carrying the NCBI taxid listed alongside them."""
     if not names:
         return []
-    names = names if isinstance(names, list) else [names]
-    taxids = taxids if isinstance(taxids, list) else ([] if taxids is None else [taxids])
+    taxids = as_list(taxids)
 
     species = []
-    for i, name in enumerate(names):
+    for i, name in enumerate(as_list(names)):
         term = {"@type": "DefinedTerm", "name": name}
         if i < len(taxids) and str(taxids[i]).strip().isdigit():
             term["identifier"] = str(taxids[i]).strip()
@@ -60,9 +66,7 @@ def build_bioprojects(relations, series_title=None, gp_ids=None):
     BioProject GEO registered for it, which carries the series title; umbrella
     projects such as ENCODE's aren't listed there.
     """
-    relations = relations if isinstance(relations, list) else [relations] if relations else []
-    gp_ids = gp_ids if isinstance(gp_ids, list) else [gp_ids] if gp_ids else []
-    relations = relations + [f"BioProject: {gp_id}" for gp_id in gp_ids]
+    relations = as_list(relations) + [f"BioProject: {gp_id}" for gp_id in as_list(gp_ids)]
 
     bioprojects = []
     for relation in relations:
@@ -92,8 +96,7 @@ TECHNIQUE_SAMPLE_TYPES = frozenset({"SRA", "SAGE", "MPSS", "SARST"})
 
 def sample_type_names(sample_type):
     """!Sample_type values that name a sample type."""
-    names = sample_type if isinstance(sample_type, list) else [sample_type] if sample_type else []
-    return [name for name in names if name not in TECHNIQUE_SAMPLE_TYPES]
+    return [name for name in as_list(sample_type) if name not in TECHNIQUE_SAMPLE_TYPES]
 
 
 # !Sample_relation labels followed by the sample's URL in that NCBI database.
@@ -263,46 +266,22 @@ def parse_gsm(data_folder):
             output["name"] = name
 
         for key in sorted(k for k in item if k.startswith("!Sample_source_name_ch")):
-            for source_name in item[key] if isinstance(item[key], list) else [item[key]]:
+            for source_name in as_list(item[key]):
                 if source_name != name:
                     insert_value(output, "alternateName", source_name)
 
-        if date_published := item.get("!Sample_status"):
-            date_str = date_published.replace("Public on ", "")
-            try:
-                dt = dateutil.parser.parse(date_str, ignoretz=True).date().isoformat()
-                output["datePublished"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_str}': {e}")
-
-        if date_created := item.get("!Sample_submission_date"):
-            try:
-                dt = dateutil.parser.parse(date_created, ignoretz=True).date().isoformat()
-                output["dateCreated"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_created}': {e}")
-
-        if date_modified := item.get("!Sample_last_update_date"):
-            try:
-                dt = dateutil.parser.parse(date_modified, ignoretz=True).date().isoformat()
-                output["dateModified"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_modified}': {e}")
+        for field, key in SOFT_DATES.items():
+            if (value := item.get(f"!Sample_{key}")) and (date := iso_date(value)):
+                output[field] = date
 
         if sample_types := sample_type_names(item.get("!Sample_type")):
             output["sampleType"] = [{"name": s, "@type": "DefinedTerm"} for s in sample_types]
 
         if description := item.get("!Sample_description"):
-            if isinstance(description, list):
-                output["description"] = " ".join(description)
-            else:
-                output["description"] = description
+            output["description"] = " ".join(as_list(description))
 
         if sample_process := item.get("!Sample_data_processing"):
-            if isinstance(sample_process, list):
-                output["sampleProcess"] = " ".join(sample_process)
-            else:
-                output["sampleProcess"] = sample_process
+            output["sampleProcess"] = " ".join(as_list(sample_process))
 
         if author := item.get("!Sample_contact_name"):
             output["author"] = {"@type": "Person", "name": get_full_name(author)}
@@ -310,8 +289,7 @@ def parse_gsm(data_folder):
                 output["author"]["affiliation"] = {"@type": "Organization", "name": affiliation}
 
         for key in sorted(k for k in item if k.startswith("!Sample_biomaterial_provider_ch")):
-            providers = item[key] if isinstance(item[key], list) else [item[key]]
-            for provider in providers:
+            for provider in as_list(item[key]):
                 insert_value(output, "collector", {"@type": "Organization", "name": provider})
 
         species = []
@@ -338,37 +316,21 @@ def parse_gsm(data_folder):
                 "url": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=" + gpl,
             }
 
-        mts = []
-
-        if mt := item.get("!Sample_library_selection"):
-            if isinstance(mt, list):
-                for m in mt:
-                    mts.append({"@type": "DefinedTerm", "name": m})
-            else:
-                mts.append({"@type": "DefinedTerm", "name": mt})
-
-        if mt := item.get("!Sample_library_strategy"):
-            if isinstance(mt, list):
-                for m in mt:
-                    mts.append({"@type": "DefinedTerm", "name": m})
-            else:
-                mts.append({"@type": "DefinedTerm", "name": mt})
-
-        if mts:
+        if mts := [
+            {"@type": "DefinedTerm", "name": m}
+            for key in ("!Sample_library_selection", "!Sample_library_strategy")
+            for m in as_list(item.get(key))
+        ]:
             output["measurementTechnique"] = mts
 
         if sample_type := item.get("!Sample_library_source"):
-            if "sampleType" not in output:
-                output["sampleType"] = []
-            if isinstance(sample_type, list):
-                output["sampleType"].extend([{"name": s, "@type": "DefinedTerm"} for s in sample_type])
-            else:
-                output["sampleType"].append({"name": sample_type, "@type": "DefinedTerm"})
+            output.setdefault("sampleType", []).extend(
+                {"name": s, "@type": "DefinedTerm"} for s in as_list(sample_type)
+            )
 
-        if relations := item.get("!Sample_relation"):
-            relations = relations if isinstance(relations, list) else [relations]
-            if same_as := [r.split(": ", 1)[1] for r in relations if r.startswith(SAME_AS_RELATIONS)]:
-                output["sameAs"] = same_as
+        relations = as_list(item.get("!Sample_relation"))
+        if same_as := [r.split(": ", 1)[1] for r in relations if r.startswith(SAME_AS_RELATIONS)]:
+            output["sameAs"] = same_as
 
         if is_basis_for := item.get("!Sample_series_id"):
             if isinstance(is_basis_for, list):
@@ -392,10 +354,7 @@ def parse_gsm(data_folder):
                 parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex_mapping)
 
             if "protocol" in key.lower() or key.startswith("!Sample_molecule"):
-                if isinstance(value, list):
-                    sample_process = " ".join(value)
-                else:
-                    sample_process = value
+                sample_process = " ".join(as_list(value))
                 if "sampleProcess" in output and output["sampleProcess"]:
                     if isinstance(output["sampleProcess"], list):
                         output["sampleProcess"] = " ".join(output["sampleProcess"])
@@ -404,7 +363,7 @@ def parse_gsm(data_folder):
                     output["sampleProcess"] = sample_process
 
             if key.startswith("!Sample_supplementary_file"):
-                for v in value if isinstance(value, list) else [value]:
+                for v in as_list(value):
                     # GEO writes NONE for a sample without files.
                     if v.startswith(FILE_URL_SCHEMES):
                         insert_value(output, "distribution", file_download(v))
@@ -459,16 +418,14 @@ def parse_series_sample(item, sample, sample_mapping, nde_mapping, sex_mapping):
     for s in sample_type_names(item.get("!Sample_type")):
         insert_value(sample_elements, "sampleType", {"name": s, "@type": "DefinedTerm"})
 
-    if sample_type := item.get("!Sample_library_source"):
-        if isinstance(sample_type, list):
-            for s in sample_type:
-                insert_value(sample_elements, "sampleType", {"name": s, "@type": "DefinedTerm"})
-        else:
-            insert_value(sample_elements, "sampleType", {"name": sample_type, "@type": "DefinedTerm"})
+    for s in as_list(item.get("!Sample_library_source")):
+        insert_value(sample_elements, "sampleType", {"name": s, "@type": "DefinedTerm"})
 
     for key, value in item.items():
         if key.startswith("!Sample_characteristics"):
-            parse_series_sample_characteristics(sample_elements, value, sample_mapping, nde_mapping, sex_mapping)
+            parse_sample_characteristics(
+                sample_elements, value, sample_mapping, nde_mapping, sex_mapping, keep_extras=False
+            )
 
 
 def parse_gse(data_folder):
@@ -515,9 +472,7 @@ def parse_gse(data_folder):
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
             gsm_dir = os.path.join(data_folder, "gsm")
-            if not isinstance(gsm_ids, list):
-                gsm_ids = [gsm_ids]
-            for gsm_id in gsm_ids:
+            for gsm_id in as_list(gsm_ids):
                 sample["itemListElement"].append(
                     {
                         "@type": "Sample",
@@ -547,37 +502,16 @@ def parse_gse(data_folder):
         if name := item.get("!Series_title"):
             output["name"] = name
 
-        if date_published := item.get("!Series_status"):
-            date_str = date_published.replace("Public on ", "")
-            try:
-                dt = dateutil.parser.parse(date_str, ignoretz=True).date().isoformat()
-                output["datePublished"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_str}': {e}")
-
-        if date_created := item.get("!Series_submission_date"):
-            try:
-                dt = dateutil.parser.parse(date_created, ignoretz=True).date().isoformat()
-                output["dateCreated"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_created}': {e}")
-
-        if date_modified := item.get("!Series_last_update_date"):
-            try:
-                dt = dateutil.parser.parse(date_modified, ignoretz=True).date().isoformat()
-                output["dateModified"] = dt
-            except Exception as e:
-                logger.warning(f"Error parsing date '{date_modified}': {e}")
+        for field, key in SOFT_DATES.items():
+            if (value := item.get(f"!Series_{key}")) and (date := iso_date(value)):
+                output[field] = date
 
         if pmids := item.get("!Series_pubmed_id"):
-            if isinstance(pmids, list):
-                output["pmids"] = ",".join(pmids)
-            else:
-                output["pmids"] = pmids
+            output["pmids"] = ",".join(as_list(pmids))
         elif links := item.get("!Series_web_link"):
             # Without a PubMed id, the series' web links are its citations.
             pmids, citations = [], []
-            for link in links if isinstance(links, list) else [links]:
+            for link in as_list(links):
                 if m := PUBMED_URL.match(link):
                     pmids.append(m.group(1))
                 elif m := DOI_URL.match(link):
@@ -590,16 +524,10 @@ def parse_gse(data_folder):
                 output["citation"] = citations
 
         if descriptions := item.get("!Series_summary"):
-            if isinstance(descriptions, list):
-                output["description"] = " ".join(descriptions)
-            else:
-                output["description"] = descriptions
+            output["description"] = " ".join(as_list(descriptions))
 
         if description := item.get("!Series_overall_design"):
-            if isinstance(description, list):
-                output["description"] = (output.get("description", "") + " " + " ".join(description)).strip()
-            else:
-                output["description"] = (output.get("description", "") + " " + description).strip()
+            output["description"] = (output.get("description", "") + " " + " ".join(as_list(description))).strip()
 
         if mt := item.get("!Series_type"):
             if isinstance(mt, list):
@@ -608,29 +536,21 @@ def parse_gse(data_folder):
                 output["measurementTechnique"] = {"@type": "DefinedTerm", "name": mt}
 
         if authors := item.get("!Series_contributor"):
-            if isinstance(authors, list):
-                output["author"] = [{"@type": "Person", "name": get_full_name(a)} for a in authors]
-            else:
-                output["author"] = [{"@type": "Person", "name": get_full_name(authors)}]
+            output["author"] = [{"@type": "Person", "name": get_full_name(a)} for a in as_list(authors)]
         elif contacts := item.get("!Series_contact_name"):
             # Series without contributors, such as SuperSeries, name only the submitting contact.
-            contacts = contacts if isinstance(contacts, list) else [contacts]
-            output["author"] = [{"@type": "Person", "name": get_full_name(c)} for c in contacts]
+            output["author"] = [{"@type": "Person", "name": get_full_name(c)} for c in as_list(contacts)]
             if isinstance(institute := item.get("!Series_contact_institute"), str):
                 for author in output["author"]:
                     author["affiliation"] = {"@type": "Organization", "name": institute}
 
         if institutes := item.get("!Series_contact_institute"):
-            if isinstance(institutes, list):
-                output["sdPublisher"] = [{"@type": "Organization", "name": i} for i in institutes]
-            else:
-                output["sdPublisher"] = [{"@type": "Organization", "name": institutes}]
+            output["sdPublisher"] = [{"@type": "Organization", "name": i} for i in as_list(institutes)]
 
-        if files := item.get("!Series_supplementary_file"):
-            files = files if isinstance(files, list) else [files]
-            downloads = [file_download(f) for f in files if f.startswith(FILE_URL_SCHEMES)]
-            if downloads:
-                output["distribution"] = [output["distribution"], *downloads]
+        if downloads := [
+            file_download(f) for f in as_list(item.get("!Series_supplementary_file")) if f.startswith(FILE_URL_SCHEMES)
+        ]:
+            output["distribution"] = [output["distribution"], *downloads]
 
         if species := build_species(item.get("!Series_platform_organism"), item.get("!Series_platform_taxid")):
             output["species"] = species
@@ -640,8 +560,7 @@ def parse_gse(data_folder):
         ):
             output["isBasedOn"] = bioprojects
 
-        if relations := item.get("!Series_relation"):
-            relations = relations if isinstance(relations, list) else [relations]
+        if relations := as_list(item.get("!Series_relation")):
             # "SubSeries of: GSE248798" names the SuperSeries this series belongs to;
             # a SuperSeries lists each of its SubSeries as "SuperSeries of: GSE252444".
             for label, field in (("SubSeries of: ", "isPartOf"), ("SuperSeries of: ", "hasPart")):
