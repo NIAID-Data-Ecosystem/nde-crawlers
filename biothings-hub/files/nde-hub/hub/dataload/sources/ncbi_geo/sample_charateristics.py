@@ -464,57 +464,54 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
             continue  # Skip further
 
         subproperty = re.sub(r"\s+", "_", subproperty.strip().lower())
-        if subproperty in sample_mapping:
-            k, v = sample_mapping[subproperty]
-            if v == "subproperty":
-                # k receives only the tag name; keep the value as well.
-                add_extra(output, subproperty, field_value)
-            if v:
-                v = subproperty if v == "subproperty" else field_value
-                if k in nde_mapping and nde_mapping[k][0] == "object":
-                    if is_non_term(k, v):
+        # A tag missing from mapping_dict.json goes to additionalProperty.
+        k, v = sample_mapping.get(subproperty, ("additionalProperty", None))
+        if v == "subproperty":
+            # k receives only the tag name; keep the value as well.
+            add_extra(output, subproperty, field_value)
+        if v:
+            v = subproperty if v == "subproperty" else field_value
+            if k in nde_mapping and nde_mapping[k][0] == "object":
+                if is_non_term(k, v):
+                    add_extra(output, subproperty, v)
+                    continue
+                if k == "sampleQuantity":
+                    d = build_quantity(subproperty, v, SAMPLE_QUANTITY_UNITS)
+                    if d is None or d is OUT_OF_RANGE:
+                        logger.warning(f"Unusable sampleQuantity '{subproperty}': {v}")
                         add_extra(output, subproperty, v)
                         continue
-                    if k == "sampleQuantity":
-                        d = build_quantity(subproperty, v, SAMPLE_QUANTITY_UNITS)
-                        if d is None or d is OUT_OF_RANGE:
-                            logger.warning(f"Unusable sampleQuantity '{subproperty}': {v}")
-                            add_extra(output, subproperty, v)
-                            continue
-                        d["name"] = subproperty
-                    elif k == "developmentalStage":
-                        # A numeric age is a quantity; a named stage stays a term.
-                        d = build_quantity(subproperty, v, DEVELOPMENTAL_STAGE_UNITS)
-                        if d is OUT_OF_RANGE:
-                            logger.warning(f"Implausible developmentalStage '{subproperty}': {v}")
-                            add_extra(output, subproperty, v)
-                            continue
-                        if d is None:
-                            d = {"@type": "DefinedTerm", nde_mapping[k][1]: v}
-                    else:
-                        d = {
-                            "@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"),
-                            nde_mapping[k][1]: v,
-                            **NDE_OBJECT_EXTRAS.get(k, {}),
-                        }
-                    insert_value(output, k, d)
-                elif k in nde_mapping and nde_mapping[k][0] == "value":
-                    # Only gsm_nde_mapping.json maps date.
-                    if k == "date":
-                        if not output.get("date"):
-                            if date := partial_date(v):
-                                insert_value(output, k, date)
-                            else:
-                                logger.warning(f"Error parsing date '{v}'")
-                    else:
-                        insert_value(output, k, v)
-                elif keep_extras:
-                    logger.warning(f"Unmapped nde_mapping property: {k}")
-            else:
-                add_extra(output, subproperty, field_value)
-
+                    d["name"] = subproperty
+                elif k == "developmentalStage":
+                    # A numeric age is a quantity; a named stage stays a term.
+                    d = build_quantity(subproperty, v, DEVELOPMENTAL_STAGE_UNITS)
+                    if d is OUT_OF_RANGE:
+                        logger.warning(f"Implausible developmentalStage '{subproperty}': {v}")
+                        add_extra(output, subproperty, v)
+                        continue
+                    if d is None:
+                        d = {"@type": "DefinedTerm", nde_mapping[k][1]: v}
+                else:
+                    d = {
+                        "@type": NDE_OBJECT_TYPES.get(k, "PropertyValue"),
+                        nde_mapping[k][1]: v,
+                        **NDE_OBJECT_EXTRAS.get(k, {}),
+                    }
+                insert_value(output, k, d)
+            elif k in nde_mapping and nde_mapping[k][0] == "value":
+                # Only gsm_nde_mapping.json maps date.
+                if k == "date":
+                    if not output.get("date"):
+                        if date := partial_date(v):
+                            insert_value(output, k, date)
+                        else:
+                            logger.warning(f"Error parsing date '{v}'")
+                else:
+                    insert_value(output, k, v)
+            elif keep_extras:
+                logger.warning(f"Unmapped nde_mapping property: {k}")
         else:
-            logger.warning(f"Unmapped sample characteristic subproperty: {subproperty}")
+            add_extra(output, subproperty, field_value)
 
         if (description := output.get("description")) and isinstance(description, list):
             output["description"] = " ".join(map(str, description))
