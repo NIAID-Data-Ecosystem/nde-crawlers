@@ -70,21 +70,21 @@ class TychoSpider(scrapy.Spider):
                 if title and number:
                     award_numbers[title] = number
             date_created = datacite.xpath('normalize-space(//dates/date[@dateType="Created"])').get() or None
-            # Dataset has no contributor property: contributors are authors with role ["contributor", <type>]
+            # Dataset has no contributor property; contributors go to author
             for contributor in datacite.xpath("//contributor"):
                 given = contributor.xpath("normalize-space(givenName)").get()
                 family = contributor.xpath("normalize-space(familyName)").get()
                 person = {
                     "@type": "Person",
-                    "name": f"{given} {family}".strip(),
+                    "name": f"{given} {family}",
                     "givenName": given,
                     "familyName": family,
                     "role": ["contributor", contributor.attrib.get("contributorType")],
                 }
                 if orcid := contributor.xpath("normalize-space(nameIdentifier)").get():
                     person["identifier"] = f"https://orcid.org/{orcid}"
-                if affiliations := [a.strip() for a in contributor.xpath("affiliation/text()").getall() if a.strip()]:
-                    person["affiliation"] = [{"@type": "Organization", "name": a} for a in affiliations]
+                if affiliation := contributor.xpath("normalize-space(affiliation)").get():
+                    person["affiliation"] = [{"@type": "Organization", "name": affiliation}]
                 contributors.append(person)
 
         # Try new format: metadata embedded in <script id="download-dats-json">

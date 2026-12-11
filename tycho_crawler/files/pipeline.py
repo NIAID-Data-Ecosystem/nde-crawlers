@@ -246,14 +246,13 @@ class TychoItemProcessorPipeline:
                     d["contentSize"] = f"{size} MB"
                 if d:
                     d_list.append(d)
-                # conformsTo: the Project Tycho data standard, linked by its URL alternateIdentifier
+                # conformsTo: the Project Tycho data standard; DATS requires its name
                 for standard in distribution.get("conformsTo") or []:
                     for alt_id in standard.get("alternateIdentifiers") or []:
                         if alt_id.get("identifierSource") == "URL" and alt_id.get("identifier"):
-                            related = {"@type": "CreativeWork", "url": alt_id["identifier"]}
-                            if standard.get("name"):
-                                related["name"] = standard["name"]
-                            output.setdefault("isRelatedTo", []).append(related)
+                            output.setdefault("isRelatedTo", []).append(
+                                {"@type": "CreativeWork", "name": standard["name"], "url": alt_id["identifier"]}
+                            )
 
             if d_list:
                 output["distribution"] = d_list
@@ -348,7 +347,7 @@ class TychoItemProcessorPipeline:
                 output["funding"] = grants
 
         # No DataCite contributor is also a creator (0 of 1,465 on 600 DOIs)
-        a_list += item.get("contributors") or []
+        a_list += item["contributors"]
         if a_list:
             output["author"] = a_list
 
