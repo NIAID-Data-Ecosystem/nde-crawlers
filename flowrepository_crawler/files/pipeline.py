@@ -119,12 +119,6 @@ class FlowRepositoryItemProcessorPipeline:
                     affiliations.append(affiliation)
                 author["affiliation"] = affiliations
             authors.append(author)
-        else:
-            # No primary researcher so we use author.name
-            if author_names := item.pop("Organizations", None):
-                for author_name in author_names:
-                    author = {"@type": "Person", "name": author_name}
-                    authors.append(author)
 
         if author_name := item.pop("PI/manager:", None):
             authors = self.match(authors, author_name, "PI/manager")
@@ -141,24 +135,15 @@ class FlowRepositoryItemProcessorPipeline:
             output["author"] = authors
 
         if temp_dates := item.pop("Experiment dates:", None):
-            # All dates should be in this date pattern
-            if dates := re.findall(r"\d+-\d+-\d+", temp_dates):
-                dates = [datetime.datetime.fromisoformat(date_string).date().isoformat() for date_string in dates]
-            else:
-                logger.error("Could not parse dates. URL: %s", output["url"])
-            # First date entry could be start or end date
-            date = datetime.datetime.strptime(dates[0], "%Y-%m-%d").date().isoformat()
-            assert len(dates) <= 2, f"There are more than 2 dates: {dates}. URL: {output['url']}"
-            # check if there is more than one date
+            # "YYYY-MM-DD - YYYY-MM-DD", or "YYYY-MM-DD -" with no end date
+            dates = re.findall(r"\d+-\d+-\d+", temp_dates)
+            output["temporalCoverage"] = {
+                "@type": "TemporalInterval",
+                "temporalType": "study date",
+                "startDate": dates[0],
+            }
             if len(dates) > 1:
-                end_date = datetime.datetime.strptime(dates[1], "%Y-%m-%d").date().isoformat()
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "temporalType": "study date", "startDate": date, "endDate": end_date}
-            elif re.findall(r"\d+-\d+-\d+.*-", temp_dates):
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "temporalType": "study date", "startDate": date}
-            else:
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "temporalType": "study date", "endDate": date}
-                # I have not found an example of an end date yet.
-                logger.info("There is only end date. URL: %s", output["url"])
+                output["temporalCoverage"]["endDate"] = dates[1]
 
         if date_pub := item.pop("Dataset uploaded:", None):
             # Recent uploads show as "Mon DD" or a time ("11:45AM"), which carry no year
