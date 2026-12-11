@@ -15,14 +15,6 @@ from sickle.oaiexceptions import OAIError
 # A Crossref Funder ID as a DOI URL; sent as the bare number, Crossref's own form.
 CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
-# used to test single record
-# record = sickle.GetRecord(
-#     identifier='doi:10.17632/s6y4yzssy6.1', metadataPrefix='datacite')
-# properties = ['creator', 'title', 'publisher', 'description', 'subject',
-#               'contributor', 'type', 'identifier', 'rights', 'relation', 'date']
-# publishers = ['Mendeley Data', 'Elsevier BV',
-#               'San Raffaele Open Research Data Repository', 'Teesside University', 'MURI/AUSMURI Project', 'University of La Laguna', 'Simon Bolivar University', 'Bicocca Open Archive Research Data', 'University of Canberra', 'University of Nottingham Ningbo China', 'Meiji University']
-
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
@@ -146,6 +138,7 @@ def parse():
                 output["description"] = description
             if method := metadata.get("method"):
                 output["isBasedOn"] = {"@type": "CreativeWork", "name": "Protocol", "description": method}
+            credit_names = []
             if contributors := metadata.get("contributors"):
                 authors = []
                 for contributor in contributors:
@@ -156,6 +149,7 @@ def parse():
                         author_obj["familyName"] = last_name
                     if first_name and last_name:
                         author_obj["name"] = first_name + " " + last_name
+                    credit_names.append(", ".join(part for part in (last_name, first_name) if part))
                     # orcid_id is a bare ORCID iD; ror_id is a full ROR URL.
                     if orcid_id := contributor.get("orcid_id"):
                         author_obj["identifier"] = "https://orcid.org/" + orcid_id
@@ -208,17 +202,10 @@ def parse():
                 output["datePublished"] = parser.parse(publish_date).strftime("%Y-%m-%d")
 
             # Same text as the landing page's citation (JSON-LD citation.text).
-            credit_names = [
-                ", ".join(part for part in (contributor.get("last_name"), contributor.get("first_name")) if part)
-                for contributor in metadata.get("contributors") or []
-            ]
-            dataset_name = metadata.get("name")
-            dataset_version = metadata.get("version")
-            doi_id = (metadata.get("doi") or {}).get("id")
-            if credit_names and all(credit_names) and dataset_name and publish_date and dataset_version and doi_id:
+            if credit_names and all(credit_names) and (dataset_version := metadata.get("version")):
                 output["creditText"] = (
-                    f"{'; '.join(credit_names)} ({parser.parse(publish_date).year}), '{dataset_name}', "
-                    f"Mendeley Data, v{dataset_version}, http://doi.org/{doi_id}"
+                    f"{'; '.join(credit_names)} ({output['datePublished'][:4]}), '{output['name']}', "
+                    f"Mendeley Data, v{dataset_version}, http://doi.org/{output['doi']}"
                 )
 
             is_related_to = []
