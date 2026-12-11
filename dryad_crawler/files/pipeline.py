@@ -136,17 +136,13 @@ class DryadItemProcessorPipeline:
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
 
-        # Files API entries (spider.py), after the dataset's zip; the API's download links need an API account
+        # the landing page's file list (spider.py), after the dataset's zip
         if files := item.pop("files", None):
             output["distribution"] = [output["distribution"]] if "distribution" in output else []
             for file in files:
-                download = {"@type": "DataDownload", "name": file["path"]}
-                if (size := file.get("size") or 0) > 0:
-                    download["contentSize"] = format_size(size)
-                if mime_type := file.get("mimeType"):
-                    download["encodingFormat"] = mime_type
-                if description := (file.get("description") or "").strip():
-                    download["description"] = description
+                download = {"@type": "DataDownload", "name": file["name"]}
+                if file["size"] > 0:
+                    download["contentSize"] = format_size(file["size"])
                 output["distribution"].append(download)
 
         # API location place names; points (about 100 datasets) and boxes are not mapped
