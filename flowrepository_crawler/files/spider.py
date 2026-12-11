@@ -89,6 +89,8 @@ class FlowRepositorySpider(scrapy.Spider):
         # Link only; robots.txt disallows fetching it
         if download_url := response.xpath('//a[contains(@href, "/download_ziped_files")]/@href').get():
             data["download_url"] = response.urljoin(download_url)
+        # Journal logos next to the manuscripts
+        data["journals"] = response.xpath("//td[*='Manuscripts:']/following-sibling::td[2]//img/@title").getall()
         keys = response.xpath('//table[@class="information-table"]//b/text()').extract()
         for key in keys:
             values = response.xpath(f"//td[*='{key}']/following-sibling::td[1]/descendant-or-self::text()").extract()

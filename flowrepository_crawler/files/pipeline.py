@@ -55,6 +55,7 @@ class FlowRepositoryItemProcessorPipeline:
         url = item.pop("url")
         updated_at = item.pop("updated_at", None)
         download_url = item.pop("download_url", None)
+        journals = item.pop("journals", None) or []
         # convert keys that are not organizations or manuscripts
         for key, value in item.items():
             if key != "Organizations:" and key != "Manuscripts:":
@@ -206,6 +207,10 @@ class FlowRepositoryItemProcessorPipeline:
                 output["pmcs"] = pmcs
             if pmids:
                 output["pmids"] = pmids
+
+        # Records with a PMID or PMC id get their citation from PubMed in the hub
+        if journals and not output.get("pmids") and not output.get("pmcs"):
+            output["citation"] = [{"@type": "ScholarlyArticle", "journalName": journal} for journal in journals]
 
         # format the description
         description = ""

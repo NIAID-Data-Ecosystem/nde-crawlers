@@ -18,3 +18,4 @@ Quality control:,description
 Updated (listing timestamp),"dateModified,distribution.dateModified"
 Download FCS Files (link),distribution.contentUrl
 Citation request (site-wide),creditText
+Supporting journal (logo title next to Manuscripts:),citation.journalName
