@@ -243,6 +243,17 @@ def parse():
                 if len(usage_info) > 1:
                     output["usageInfo"] = usage_info
 
+                is_part_of = []
+                for tissue_atlas in project.get("tissueAtlas") or []:
+                    if isinstance(tissue_atlas, dict) and tissue_atlas.get("atlas"):
+                        name = f"{tissue_atlas['atlas']} {tissue_atlas.get('version') or ''}".strip()
+                        is_part_of.append({"@type": "CreativeWork", "name": f"{name} Tissue Atlas"})
+                for network in project.get("bionetworkName") or []:
+                    if network is not None:
+                        is_part_of.append({"@type": "CreativeWork", "name": f"{network} Biological Network Collection"})
+                if len(is_part_of):
+                    output["isPartOf"] = is_part_of
+
             sample_types = []
             if samples := metadata.get("samples"):
                 keywords = []
