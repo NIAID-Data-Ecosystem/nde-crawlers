@@ -331,9 +331,6 @@ def process_networks(networks, valid_network_ids):
 
         if visibility := get_value("visibility"):
             output["conditionsOfAccess"] = "Open" if visibility == "PUBLIC" else "Restricted"
-        elif properties_visibility := get_value("visibility"):
-            if properties_visibility is False:
-                output["conditionsOfAccess"] = "Open"
 
         output["distribution"] = []
         for encoding, path, size_key in (("cx", "v2/network", "cxFileSize"), ("cx2", "v3/networks", "cx2FileSize")):
