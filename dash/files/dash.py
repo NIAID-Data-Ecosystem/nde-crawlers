@@ -53,7 +53,7 @@ CITATION_AUTHORS = re.compile(r"^(.+?)\s*\(\d{4}\)\.")
 # Placeholders in the network and NICHD branch fields.
 PLACEHOLDERS = {"N/A", "Other Initiatives"}
 # Document types that describe the dataset's variables: they are part of it rather than its basis.
-CODEBOOKS = {"Codebook/Variable Dictionary", "Variable Information"}
+CODEBOOKS = {"codebook/variable dictionary", "variable information"}
 
 # The reuse publications table: one row per publication, with the columns
 # #, DASH Study, Title, Publication Citation, Authors and URL.
@@ -114,14 +114,6 @@ def _get_json(endpoint, **params):
     return response.json()
 
 
-def get_study(study_id):
-    return _get_json("studyDetails", studyId=study_id)
-
-
-def get_dataset(dataset_id):
-    return _get_json("datasetDetails", datasetId=dataset_id)
-
-
 def _cell_text(fragment):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", fragment))).strip()
 
@@ -167,9 +159,7 @@ def get_reuse_publications():
 
 
 def _text(value):
-    """A value as stripped text; lists are joined."""
-    if isinstance(value, list):
-        return ", ".join(text for text in (_text(item) for item in value) if text)
+    """A value as stripped text."""
     return str(value).strip() if value is not None else ""
 
 
@@ -180,13 +170,12 @@ def _texts(value):
 
 
 def _date(value):
-    """An ISO date from DASH's "March 8, 2010" or an ISO timestamp, else None."""
-    text = _text(value)
-    if not text:
+    """An ISO date from DASH's "March 8, 2010" or "2010-03-08", else None."""
+    if not (text := _text(value)):
         return None
-    for date_format in ("%B %d, %Y", "%b %d, %Y", "%Y-%m-%d"):
+    for date_format in ("%B %d, %Y", "%Y-%m-%d"):
         try:
-            return datetime.datetime.strptime(text.split("T")[0], date_format).date().isoformat()
+            return datetime.datetime.strptime(text, date_format).date().isoformat()
         except ValueError:
             continue
     logger.warning("Unparsed DASH date %r", text)
@@ -295,13 +284,9 @@ def parse_study(study):
     if temporal:
         study_dict["temporalCoverage"] = temporal
 
-    places = (population.get("population") or {}).get("Location") or []
-    if countries := list(dict.fromkeys(_text(place.get("label")) for place in places if isinstance(place, dict))):
-        study_dict["spatialCoverage"] = [
-            {"@type": "Place", "name": country} for country in countries if country and country != "Unknown"
-        ]
-        if not study_dict["spatialCoverage"]:
-            del study_dict["spatialCoverage"]
+    places = [_text(place.get("label")) for place in (population.get("population") or {}).get("Location") or []]
+    if places := [place for place in places if place and place != "Unknown"]:
+        study_dict["spatialCoverage"] = [{"@type": "Place", "name": place} for place in places]
 
     if approval_date := _date(study.get("approvalDate")):
         study_dict["datePublished"] = approval_date
@@ -310,9 +295,9 @@ def parse_study(study):
 
     # Codebooks describe the dataset's variables; the other documents are what it is based on.
     documents = [document for document in study.get("descriptiveDocuments") or [] if _text(document.get("fileName"))]
-    if has_part := [_document(d) for d in documents if _text(d.get("fileType")) in CODEBOOKS]:
+    if has_part := [_document(d) for d in documents if _text(d.get("fileType")).casefold() in CODEBOOKS]:
         study_dict["hasPart"] = has_part
-    if is_based_on := [_document(d) for d in documents if _text(d.get("fileType")) not in CODEBOOKS]:
+    if is_based_on := [_document(d) for d in documents if _text(d.get("fileType")).casefold() not in CODEBOOKS]:
         study_dict["isBasedOn"] = is_based_on
 
     return study_dict
@@ -372,7 +357,7 @@ def parse():
 
     count = 0
     for study_number, (study_id, dataset_ids) in enumerate(by_study.items(), 1):
-        study = get_study(study_id)
+        study = _get_json("studyDetails", studyId=study_id)
         if not study or not _text(study.get("Study Name")):
             logger.warning("No details for study %s, skipping its %s datasets", study_id, len(dataset_ids))
             continue
@@ -383,7 +368,7 @@ def parse():
         records = []
         for dataset_id in dataset_ids:
             try:
-                dataset = get_dataset(dataset_id)
+                dataset = _get_json("datasetDetails", datasetId=dataset_id)
             except requests.RequestException as error:
                 logger.error("Could not get dataset %s: %s", dataset_id, error)
                 continue
