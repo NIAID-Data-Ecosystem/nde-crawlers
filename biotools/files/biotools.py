@@ -37,9 +37,8 @@ def download_jsondocs():
     return jsondoclist
 
 
-# bio.tools types a credit as one of Person, Project, Division, Consortium,
-# Institute or Funding agency; everything that is not a Person maps onto
-# schema.org Organization.
+# bio.tools types a credit as one of Person, Project, Division, Consortium or
+# Institute; everything that is not a Person maps onto schema.org Organization.
 CREDIT_ENTITY_TYPES = {
     "Person": "Person",
     "Project": "Organization",
@@ -47,7 +46,6 @@ CREDIT_ENTITY_TYPES = {
     "Consortium": "Organization",
     "Institute": "Organization",
     "Organization": "Organization",
-    "Funding agency": "Organization",
 }
 AUTHOR_ROLES = {"Developer", "Primary contact"}
 CONTRIBUTOR_ROLES = {"Maintainer", "Provider", "Contributor", "Support", "Documentor"}
@@ -208,14 +206,7 @@ def parse():
                     continue
 
                 if credit.get("typeEntity") == "Funding agency":
-                    # Only the name and links describe the agency; its bio.tools
-                    # role ("Contributor") is not a role in the tool.
-                    funder = {"@type": "Organization", "name": credit["name"]}
-                    if identifier := _credit_identifier(credit):
-                        funder["identifier"] = identifier
-                    if url := credit.get("url"):
-                        funder["url"] = url
-                    funders.setdefault(credit["name"], funder)
+                    funders.setdefault(credit["name"], {"@type": "Organization", "name": credit["name"]})
                     continue
 
                 # A credit without a role is the tool's developer.
@@ -227,8 +218,8 @@ def parse():
 
             if authors:
                 output["author"] = list(authors.values())
-            if contributors := [entry for name, entry in contributors.items() if name not in authors]:
-                output["contributor"] = contributors
+            if contributors:
+                output["contributor"] = list(contributors.values())
             if funders:
                 output["funding"] = [{"@type": "MonetaryGrant", "funder": funder} for funder in funders.values()]
 
@@ -416,10 +407,6 @@ def parse():
                 else:
                     output.setdefault("downloadUrl", []).append(download_url)
                     logger.warning("Unknown download type: %s", download.get("type"))
-
-        # downloadUrl is a list of URLs, as in schema.org.
-        if output.get("downloadUrl"):
-            output["downloadUrl"] = list(dict.fromkeys(output["downloadUrl"]))
 
         if code_repositories:
             unique_repositories = {}

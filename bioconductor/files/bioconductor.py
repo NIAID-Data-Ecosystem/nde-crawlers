@@ -207,7 +207,6 @@ def parse():
         if date_published := normalize_date(metadata.get("Date/Publication")):
             output["datePublished"] = date_published
 
-        # downloadUrl is a list of URLs, as in schema.org.
         download_urls = []
         for key in ("source.ver", "win.binary.ver", "mac.binary.ver"):
             if download_url := metadata.get(key):
