@@ -33,18 +33,6 @@ services:
       dockerfile: Dockerfile
     volumes:
       - data:/data
-  bioconductor-crawler:
-    build:
-      context: bioconductor
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
-  biocontainers-crawler:
-    build:
-      context: biocontainers
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
   biosample-crawler:
     build:
       context: biosample
@@ -122,12 +110,6 @@ services:
   dde-crawler:
     build:
       context: dde_niaid
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
-  dockstore-crawler:
-    build:
-      context: dockstore
       dockerfile: Dockerfile
     volumes:
       - data:/data
@@ -231,13 +213,6 @@ services:
       dockerfile: Dockerfile
     volumes:
       - data:/data
-  ncbi_pmc-crawler:
-    build:
-      context: ncbi_pmc_oai-pmh
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
-      - cache:/cache
   ncbi_sra-crawler:
     build:
       context: ncbi_sra
@@ -309,12 +284,6 @@ services:
       dockerfile: Dockerfile
     volumes:
       - data:/data
-  sb_apps-crawler:
-    build:
-      context: sb_apps
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
   tycho-crawler:
     build:
       context: tycho_crawler
@@ -360,12 +329,6 @@ services:
   vivli-crawler:
     build:
       context: vivli
-      dockerfile: Dockerfile
-    volumes:
-      - data:/data
-  workflowhub-crawler:
-    build:
-      context: workflowhub
       dockerfile: Dockerfile
     volumes:
       - data:/data
