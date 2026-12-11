@@ -27,17 +27,13 @@ DBGAP_CATALOG = {
     "name": "NCBI Database of Genotypes and Phenotypes (NCBI dbGaP)",
     "url": "https://www.ncbi.nlm.nih.gov/gap/",
 }
-# Repositories of the accessions in a dataset's `associatedAccession` annotation ("dbgap:phs003417.v2.p1").
-ACCESSION_PREFIXES = {
-    "dbgap": (DBGAP_CATALOG, "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={value}"),
-}
 
 # NIH grant numbers in the acknowledgement statements: "UH2-AR067676", "UM2- AR067678"
 # (with a stray space) and full project numbers with an application type, "5P50AR080593".
 GRANT_ID = re.compile(r"\b(\d?[A-Z][A-Z0-9]{2})\s*(-?)\s*([A-Z]{2}\d{6})\b")
 
 # Diagnosis values that say nothing about the dataset, kept out of keywords.
-PLACEHOLDER_DIAGNOSES = {"unknown", "not applicable", "not specified"}
+PLACEHOLDER_DIAGNOSES = {"unknown"}
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
@@ -131,16 +127,6 @@ DIAGNOSIS_TERMS = {
         "url": "http://purl.obolibrary.org/obo/MONDO_0005083",
         "alternateName": ["PSO", "psoriasis (disease)"],
     },
-    # Datasets spell psoriasis out as well as abbreviating it.
-    "psoriasis": {
-        "@type": "DefinedTerm",
-        "identifier": "0005083",
-        "inDefinedTermSet": "MONDO",
-        "isCurated": False,
-        "name": "psoriasis",
-        "url": "http://purl.obolibrary.org/obo/MONDO_0005083",
-        "alternateName": ["PSO", "psoriasis (disease)"],
-    },
     "psa": {
         "@type": "DefinedTerm",
         "identifier": "0011849",
@@ -196,6 +182,8 @@ DIAGNOSIS_TERMS = {
         "alternateName": ["OA", "osteoarthritis (disease)", "arthrosis"],
     },
 }
+# Datasets spell psoriasis out as well as abbreviating it.
+DIAGNOSIS_TERMS["psoriasis"] = DIAGNOSIS_TERMS["pso"]
 
 IDENTIFIER_BASE_URLS = (
     (
@@ -221,10 +209,7 @@ def ark_release_date(value: Any) -> Optional[str]:
     match = re.fullmatch(r"\s*(\d{4})\.(\d{1,2})\.R\d+\s*", str(value or ""))
     if not match:
         return None
-    year, month = int(match.group(1)), int(match.group(2))
-    if not 1 <= month <= 12:
-        return None
-    return f"{year:04d}-{month:02d}"
+    return f"{int(match.group(1)):04d}-{int(match.group(2)):02d}"
 
 
 def format_size(size_bytes: Any) -> Optional[str]:
@@ -250,20 +235,11 @@ def build_distribution_entries(
     fallback_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Collect DataDownload entries for each file in a Synapse Dataset."""
-    # Every ARK dataset table checked has the file name and size columns, but a
-    # table without them should still give its files, as before.
-    queries = (
-        f"SELECT id, name, fileFormat, dataFileSizeBytes, modifiedOn, createdOn FROM {dataset_id}",
-        f"SELECT id, fileFormat, modifiedOn, createdOn FROM {dataset_id}",
-    )
-    df = None
-    for query in queries:
-        try:
-            df = syn.tableQuery(query).asDataFrame()
-            break
-        except Exception as error:
-            logger.warning("Failed to load distribution items for %s (%s): %s", dataset_id, query, error)
-    if df is None:
+    query = f"SELECT id, name, fileFormat, dataFileSizeBytes, modifiedOn, createdOn FROM {dataset_id}"
+    try:
+        df = syn.tableQuery(query).asDataFrame()
+    except Exception as error:
+        logger.warning("Failed to load distribution items for %s: %s", dataset_id, error)
         return []
 
     distribution: List[Dict[str, Any]] = []
@@ -446,25 +422,19 @@ def code_repository(url: str) -> Dict[str, str]:
 
 
 def related_accessions(entity: Any) -> List[Dict[str, Any]]:
-    """The external accessions in the dataset's `associatedAccession` annotation, as related datasets."""
-    try:
-        values = entity.annotations.get("associatedAccession") or []
-    except AttributeError:
-        return []
+    """The dbGaP studies in the dataset's `associatedAccession` annotation ("dbgap:phs003417.v2.p1")."""
     related = []
-    for value in values if isinstance(values, (list, tuple)) else [values]:
+    for value in entity.annotations.get("associatedAccession", []):
         prefix, _, accession = str(value).strip().partition(":")
-        if not accession or prefix.lower() not in ACCESSION_PREFIXES:
-            continue
-        catalog, url_template = ACCESSION_PREFIXES[prefix.lower()]
-        related.append(
-            {
-                "@type": "CreativeWork",
-                "identifier": accession,
-                "url": url_template.format(value=accession),
-                "includedInDataCatalog": dict(catalog),
-            }
-        )
+        if prefix.lower() == "dbgap" and accession:
+            related.append(
+                {
+                    "@type": "CreativeWork",
+                    "identifier": accession,
+                    "url": f"https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={accession}",
+                    "includedInDataCatalog": dict(DBGAP_CATALOG),
+                }
+            )
     return related
 
 
@@ -499,9 +469,7 @@ def process_dataset_row(syn: Synapse, row: pd.Series, dataset_names: Optional[Di
         "url": "https://help.arkportal.org/help/data-use-acknowledgment",
     },
         "includedInDataCatalog": {
-            "@type": "DataCatalog",
-            "name": "SAGE Arthritis and Autoimmune and Related Diseases Knowledge Portal (SAGE ARK Portal)",
-            "url": "https://arkportal.synapse.org/",
+            **ARK_CATALOG,
             "versionDate": datetime.date.today().isoformat(),
             "archivedAt": ARK_PORTAL_DATASET_URL.format(syn_id=digits_only_id),
         },
