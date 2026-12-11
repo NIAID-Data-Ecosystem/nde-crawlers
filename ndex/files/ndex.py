@@ -106,6 +106,15 @@ technique_lookup = {
     },
 }
 
+# author for the largest owner accounts that have no author attribute
+owner_authors = {
+    "klaskaris": {"@type": "Organization", "name": "INDRA"},
+    "geneontology": {"@type": "Organization", "name": "The Gene Ontology Consortium"},
+    "alondmnt": {"@type": "Person", "name": "Alon Diament"},
+    "mila_glavaski": {"@type": "Person", "name": "Mila Glavaški"},
+    "nci-pid": {"@type": "Organization", "name": "NCI Pathway Interaction Database"},
+}
+
 
 VALID_NETWORK_SETS = {
     "bdba6a7a-488a-11ec-b3be-0ac135e8bacf",  # INDRA-GO
@@ -359,8 +368,10 @@ def process_networks(networks, valid_network_ids):
             output["isPartOf"] = dict(network_set)
 
         author_name = get_value("author", "rightsHolder", "owner", "bel:author", "Author")
+        if author_name in owner_authors:
+            output["author"] = owner_authors[author_name]
         # some account names (owner) are personal e-mail addresses
-        if author_name and not re.fullmatch(r"\S+@\S+\.\S+", author_name.strip()):
+        elif author_name and not re.fullmatch(r"\S+@\S+\.\S+", author_name.strip()):
             output["author"] = {"@type": "Person", "name": strip_html_tags(author_name)}
 
         health_condition_list = []
