@@ -224,6 +224,7 @@ def parse():
 
         # Publication handling based on type
         if publications := tool.get("publication"):
+            usage_papers = []
             for pub in publications:
                 # A bio.tools publication is an article whether or not the
                 # metadata lookup returns a journal, and it ends up in citation,
@@ -272,6 +273,7 @@ def parse():
                     output.setdefault("isBasedOn", []).append(pub_entry)
                 elif pub_type == "Usage":
                     output.setdefault("citedBy", []).append(pub_entry)
+                    usage_papers.append(pub_entry)
                 elif pub_type == "Benchmarking study":
                     output.setdefault("isBasisFor", []).append(pub_entry)
                 elif pub_type in ["Review", "Other"]:
@@ -285,8 +287,13 @@ def parse():
 
             # Without a Primary publication, a tool's other papers are its own: an
             # audit of 10,931 such tools found 91% share an author with the tool.
+            # Papers bio.tools types Usage are by the tool's users and stay in citedBy.
             if "citation" not in output and "citedBy" in output:
-                output["citation"] = output.pop("citedBy")
+                own_papers = [paper for paper in output.pop("citedBy") if paper not in usage_papers]
+                if own_papers:
+                    output["citation"] = own_papers
+                if usage_papers:
+                    output["citedBy"] = usage_papers
 
         # Relations
         if relations := tool.get("relation"):
