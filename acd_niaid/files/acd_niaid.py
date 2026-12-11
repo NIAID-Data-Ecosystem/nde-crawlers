@@ -29,10 +29,6 @@ _DATE_DEFAULTS = (datetime(2000, 1, 1), datetime(2001, 2, 2))
 
 _CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov/"
 
-# The ImmPort accession in external_url ("https://www.immport.org/browser/?path=SDY1760").
-_IMMPORT_ACCESSION = re.compile(r"\bSDY\d+\b")
-_IMMPORT_STUDY_URL = "https://immport.org/shared/study/{}/summary"
-
 _ACTT_STUDY = {
     "name": "Adaptive COVID-19 Treatment Trial",
     "identifier": "ACTT",
@@ -178,9 +174,9 @@ def parse():
         if category := (study.get("category") or "").strip():
             result["measurementTechnique"] = [{"@type": "DefinedTerm", "name": category}]
         result["mainEntityOfPage"] = study.get("clinical_trial_website")
-        # external_url is ImmPort's login-gated file browser; sameAs is the public study page.
-        if accession := _IMMPORT_ACCESSION.search(study.get("external_url") or ""):
-            result["sameAs"] = _IMMPORT_STUDY_URL.format(accession.group())
+        # external_url is ImmPort's login-gated file browser ("https://www.immport.org/browser/?path=SDY1760").
+        if accession := re.search(r"SDY\d+", study.get("external_url") or ""):
+            result["sameAs"] = f"https://immport.org/shared/study/{accession.group()}/summary"
 
         citation_url = study.get("publications")
         if citation_url and validators.url(citation_url):
@@ -194,7 +190,7 @@ def parse():
 
         result["conditionsOfAccess"] = "Restricted" if study.get("data_available_for_request") else "Closed"
         # data_availability_status is "Available", "Pending — <reason>", blank or null.
-        status = (study.get("data_availability_status") or "").strip()
+        status = study.get("data_availability_status") or ""
         if status == "Available":
             result["creativeWorkStatus"] = "Active"
         elif status.startswith("Pending"):
