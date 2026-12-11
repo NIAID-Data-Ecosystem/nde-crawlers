@@ -29,3 +29,7 @@ totalSize,distribution.contentSize
 contentDescription,distribution.description
 lastModifiedDate,dateModified
 submissionDate,datePublished
+donorCount,sample.aggregateElement.sampleQuantity
+estimatedCellCount,sample.aggregateElement.sampleQuantity
+instrumentManufacturerModel,sample.aggregateElement.instrument
+nucleicAcidSource,sample.aggregateElement.sampleType

@@ -9,6 +9,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
 PROJECT_UUID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
+# e.g. "Illumina NovaSeq 6000 (EFO:0008637)"
+INSTRUMENT_EFO_RE = re.compile(r"([^(),]+) \((EFO:\d+)\)")
 
 
 def format_uuid(value):
@@ -132,9 +134,15 @@ def parse():
             continue
 
         if projects := metadata.get("projects"):
+            aggregate_element = {"@type": "Sample"}
             for project in projects:
                 if project_title := project.get("projectTitle"):
                     output["name"] = project_title
+
+                if cell_count := project.get("estimatedCellCount"):
+                    aggregate_element["sampleQuantity"] = [
+                        {"@type": "QuantitativeValue", "value": cell_count, "unitText": "cells"}
+                    ]
 
                 if project_description := project.get("projectDescription"):
                     output["description"] = project_description
@@ -234,7 +242,6 @@ def parse():
                 if len(usage_info) > 1:
                     output["usageInfo"] = usage_info
 
-            aggregate_element = {"@type": "Sample"}
             if samples := metadata.get("samples"):
                 keywords = []
                 for sample in samples:
@@ -277,7 +284,9 @@ def parse():
                 species_list = []
                 sexes = []
                 stages = []
+                donor_count = 0
                 for donor_organism in donor_organisms:
+                    donor_count += donor_organism.get("donorCount") or 0
                     for single_species in donor_organism.get("genusSpecies") or []:
                         term = {"@type": "DefinedTerm", "name": single_species}
                         if single_species is not None and term not in species_list:
@@ -296,6 +305,10 @@ def parse():
                     aggregate_element["developmentalStage"] = [
                         {"@type": "DefinedTerm", "name": stage} for stage in stages
                     ]
+                if donor_count:
+                    aggregate_element.setdefault("sampleQuantity", []).append(
+                        {"@type": "QuantitativeValue", "value": donor_count, "unitText": "donors"}
+                    )
 
             cell_types = []
             for cell_suspension in metadata.get("cellSuspensions") or []:
@@ -307,18 +320,37 @@ def parse():
                     {"@type": "DefinedTerm", "name": cell_type} for cell_type in cell_types
                 ]
 
-            if len(aggregate_element) > 1:
-                output["sample"] = {"@type": "SampleCollection", "aggregateElement": aggregate_element}
-
             techniques = []
+            instruments = []
+            sample_types = []
             for protocol in metadata.get("protocols") or []:
                 for technique in protocol.get("libraryConstructionApproach") or []:
                     if technique is not None and technique not in techniques:
                         techniques.append(technique)
+                for instrument in protocol.get("instrumentManufacturerModel") or []:
+                    if instrument is None:
+                        continue
+                    term = {"@type": "DefinedTerm", "name": instrument}
+                    if match := INSTRUMENT_EFO_RE.fullmatch(instrument):
+                        term = {"@type": "DefinedTerm", "name": match.group(1), "identifier": match.group(2)}
+                    if term not in instruments:
+                        instruments.append(term)
+                for nucleic_acid_source in protocol.get("nucleicAcidSource") or []:
+                    if nucleic_acid_source is not None and nucleic_acid_source not in sample_types:
+                        sample_types.append(nucleic_acid_source)
             if len(techniques):
                 output["measurementTechnique"] = [
                     {"@type": "DefinedTerm", "name": technique} for technique in techniques
                 ]
+            if len(instruments):
+                aggregate_element["instrument"] = instruments
+            if len(sample_types):
+                aggregate_element["sampleType"] = [
+                    {"@type": "DefinedTerm", "name": sample_type} for sample_type in sample_types
+                ]
+
+            if len(aggregate_element) > 1:
+                output["sample"] = {"@type": "SampleCollection", "aggregateElement": aggregate_element}
 
             # one DataDownload per file format summary; totalSize is the format's total in bytes
             distribution = []
