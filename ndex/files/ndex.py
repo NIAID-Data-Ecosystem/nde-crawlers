@@ -267,7 +267,7 @@ def process_networks(networks, valid_network_ids):
         list_properties = {
             prop["predicateString"].lower()
             for prop in raw_network.get("properties", [])
-            if prop["dataType"].startswith("list_of_")
+            if str(prop.get("dataType")).startswith("list_of_")
         }
 
         def get_value(*keys):
@@ -442,7 +442,10 @@ def process_networks(networks, valid_network_ids):
         for field in fields:
             if value := get_value(field):
                 if field.lower() in list_properties:
-                    value = [str(item) for item in json.loads(value)]
+                    try:
+                        value = [str(item) for item in json.loads(value)]
+                    except (TypeError, ValueError):
+                        pass
                 values = value if isinstance(value, list) else [value]
                 for raw in values:
                     for kw in split_and_clean(raw):
