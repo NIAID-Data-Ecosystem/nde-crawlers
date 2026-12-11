@@ -339,6 +339,8 @@ class TychoItemProcessorPipeline:
             if grants:
                 output["funding"] = grants
 
+        # No DataCite contributor is also a creator (0 of 1,465 on 600 DOIs)
+        a_list += item.get("contributors") or []
         if a_list:
             output["author"] = a_list
 
