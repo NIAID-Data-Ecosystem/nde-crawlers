@@ -15,14 +15,13 @@ import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from email.utils import parsedate_to_datetime
 from itertools import batched
 
 import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list, supports_description_enrichment
+from .common import _retry_after, as_list, supports_description_enrichment
 from .taxonomy import classify_from_lineage
 from .term_matching import (
     compact_term_text,
@@ -305,21 +304,6 @@ def _entity_types_param(entity_types):
     return " ".join(entity_types)
 
 
-def _retry_delay(response, attempt):
-    """Honor Retry-After when possible, otherwise use exponential backoff."""
-    retry_after = response.headers.get("Retry-After")
-    if retry_after:
-        try:
-            return max(0.0, float(retry_after))
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(retry_after)
-                return max(0.0, retry_at.timestamp() - time.time())
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return float(2**attempt)
-
-
 def _reset_extract_circuit():
     """Reset process-local EXTRACT service failure state."""
     global _extract_circuit_failures, _extract_circuit_open_until
@@ -401,7 +385,7 @@ def query_extract_api(description, entity_types, session=None):
             if attempt + 1 == _EXTRACT_MAX_ATTEMPTS:
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            delay = _retry_delay(response, attempt)
+            delay = _retry_after(response, 2**attempt)
             logger.warning(
                 "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs",
                 response.status_code,
