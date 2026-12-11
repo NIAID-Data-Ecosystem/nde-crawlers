@@ -1,4 +1,7 @@
+import copy
+
 from hub.dataload.nde import NDESourceUploader
+from hub.dataload.sources.dbgap.uploader import HOMO_SAPIENS
 from utils.csv_helper import get_source_data
 
 
@@ -15,3 +18,13 @@ class ClinEpiDB_Uploader(NDESourceUploader):
             }
         }
     }
+
+    def post_process(self, doc):
+        """Every ClinEpiDB study has human participants. Set after the stages, as for dbGaP, so the
+        descriptions stage, which skips records that have species, still mines infectiousAgent."""
+        species = doc.get("species", [])
+        if not isinstance(species, list):
+            species = [species]
+        others = [term for term in species if not (isinstance(term, dict) and term.get("identifier") == "9606")]
+        doc["species"] = [copy.deepcopy(HOMO_SAPIENS)] + others
+        return doc
