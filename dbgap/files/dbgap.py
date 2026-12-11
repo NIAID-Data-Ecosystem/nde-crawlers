@@ -181,6 +181,16 @@ def add_sample_quantity(sample: dict, subject_num_url: str):
         }
 
 
+def get_acknowledgement(url: str) -> str:
+    """Study's acknowledgement text without dbGaP's generic instructions; empty for a link to an uploaded PDF."""
+    response = requests.get(url)
+    statement = response.json().get("data", {}).get("acknowledgement_statement") if response else None
+    if not statement or statement.startswith("dbgapssws.cgi"):
+        return ""
+    paragraphs = [remove_html_tags(p).strip() for p in re.split(r"<br\s*/?>", statement) if p.strip()]
+    return "\n".join(p for p in paragraphs if p and "Approved Users are expected to acknowledge" not in p)
+
+
 def parse():
     download()
     # Define the path to the json directory
@@ -254,6 +264,7 @@ def parse():
                 output["_id"] = accession.split(".")[0]
                 subject_num_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/subject-count/?format=json"
                 info_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/info/?format=json"
+                ack_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/acknowledgement/?format=json"
                 sample = {}
                 add_sample_quantity(sample, subject_num_url)
                 add_info(sample, info_url)
@@ -414,6 +425,8 @@ def parse():
                 for element in root.xpath(f"studies/study/configuration/{tag}"):
                     if text := element.text_content().replace("]]>", "").strip():
                         descriptions.append(text)
+            if acknowledgement := get_acknowledgement(ack_url):
+                descriptions.append(acknowledgement)
             if descriptions:
                 output["description"] = "\n".join(descriptions)
 
