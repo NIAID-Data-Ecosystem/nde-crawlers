@@ -204,115 +204,6 @@ class Dataverse(NDEDatabase):
         return candidates[0]
 
     @staticmethod
-    def _funder_has_identifier(funder) -> bool:
-        if not isinstance(funder, dict):
-            return False
-        for key in ("identifier", "@id", "sameAs"):
-            value = funder.get(key)
-            if isinstance(value, str) and value.strip():
-                return True
-            if isinstance(value, list) and any(isinstance(v, str) and v.strip() for v in value):
-                return True
-            if isinstance(value, dict) and any(
-                isinstance(v, str) and v.strip() for v in value.values() if v is not None
-            ):
-                return True
-        return False
-
-    @classmethod
-    def _has_funder_identifiers(cls, document: dict) -> bool:
-        if not isinstance(document, dict):
-            return False
-        funders = []
-        funding = document.get("funding")
-        if isinstance(funding, dict) and isinstance(funding.get("funder"), list):
-            funders.extend(funding.get("funder"))
-        if isinstance(document.get("funder"), list):
-            funders.extend(document.get("funder"))
-        if isinstance(document.get("funder"), dict):
-            funders.append(document.get("funder"))
-        return any(cls._funder_has_identifier(f) for f in funders)
-
-    @classmethod
-    def _extract_funders(cls, document: dict) -> list[dict]:
-        """Extract funder objects from a JSON-LD document.
-
-        Returns a list of dict funders (normalizing strings to {'name': str}).
-        """
-        if not isinstance(document, dict):
-            return []
-
-        funders = []
-        funding = document.get("funding")
-        if isinstance(funding, dict) and isinstance(funding.get("funder"), list):
-            funders.extend(funding.get("funder"))
-
-        direct = document.get("funder")
-        if isinstance(direct, list):
-            funders.extend(direct)
-        elif isinstance(direct, dict) or isinstance(direct, str):
-            funders.append(direct)
-
-        normalized: list[dict] = []
-        for funder in funders:
-            if isinstance(funder, dict):
-                normalized.append(funder)
-            elif isinstance(funder, str) and funder.strip():
-                normalized.append({"name": funder.strip()})
-        return normalized
-
-    @staticmethod
-    def _norm_name(value) -> str:
-        if not value:
-            return ""
-        if isinstance(value, str):
-            return " ".join(value.split()).casefold()
-        return ""
-
-    @classmethod
-    def _merge_funder_identifiers(cls, schema_doc: dict, jsonld_doc: dict) -> bool:
-        """Merge funder identifiers from landing-page JSON-LD into schema.org export.
-
-        Returns True if schema_doc was modified.
-        """
-        if not isinstance(schema_doc, dict) or not isinstance(jsonld_doc, dict):
-            return False
-
-        jsonld_funders = [f for f in cls._extract_funders(jsonld_doc) if cls._funder_has_identifier(f)]
-        if not jsonld_funders:
-            return False
-
-        schema_funders_raw = schema_doc.get("funder")
-        if not isinstance(schema_funders_raw, list):
-            schema_funders: list = []
-        else:
-            schema_funders = schema_funders_raw
-
-        changed = False
-        schema_by_name = {}
-        for funder in schema_funders:
-            if isinstance(funder, dict):
-                name = cls._norm_name(funder.get("name"))
-                if name:
-                    schema_by_name[name] = funder
-
-        for jsonld_funder in jsonld_funders:
-            jsonld_name = cls._norm_name(jsonld_funder.get("name"))
-            if jsonld_name and jsonld_name in schema_by_name:
-                target = schema_by_name[jsonld_name]
-                for key in ("identifier", "@id", "sameAs"):
-                    if key in jsonld_funder and not target.get(key):
-                        target[key] = jsonld_funder.get(key)
-                        changed = True
-            else:
-                schema_funders.append(jsonld_funder)
-                changed = True
-
-        if changed:
-            schema_doc["funder"] = schema_funders
-        return changed
-
-    @staticmethod
     def _extract_dates_from_dataverse_json(dv_json):
         """Extract dateCreated and dateModified from a dataverse_json export.
 
@@ -689,17 +580,7 @@ class Dataverse(NDEDatabase):
                         f"schema.org export failed on {dv_schema_export}, {url}, {req.status_code}, {res.get('status')}, {res.get('message')}"
                     )
                     return False
-                else:
-                    if isinstance(res, dict):
-                        # Dataverse schema.org exporter may omit funder identifiers.
-                        # Always require/augment funder IDs by scraping landing-page JSON-LD and merging.
-                        if not self._has_funder_identifiers(res):
-                            document = self.extract_schema_json(url)
-                            if document and isinstance(document, dict):
-                                if self._merge_funder_identifiers(res, document):
-                                    logger.info(f"Augmented schema.org export with funder IDs from landing JSON-LD, {url}")
-                        return res
-                    return False
+                return res if isinstance(res, dict) else False
             except (requests.RequestException, json.decoder.JSONDecodeError) as e:
                 retries += 1
                 if retries > MAX_RETRIES:
