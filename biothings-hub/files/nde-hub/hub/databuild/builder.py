@@ -495,22 +495,16 @@ class NDEDataBuilder(builder.DataBuilder):
         `winning_catalog` record keeps its _id and wins the fields both have; the other record is deleted."""
         collection = mongo.get_target_db()[self.target_backend.target_name]
         query = {"includedInDataCatalog.name": catalog, "includedInDataCatalog.1": {"$exists": False}}
-        docs_by_nctid = {}
-        for doc in collection.find({**query, "nctid": {"$exists": True}}):
-            for nctid in _as_list(doc["nctid"]):
-                docs_by_nctid.setdefault(nctid, doc)
-        updates, merged_ids = [], set()
+        docs_by_nctid = {doc["nctid"]: doc for doc in collection.find({**query, "nctid": {"$exists": True}})}
         query = {"includedInDataCatalog.name": winning_catalog, "nctid": {"$in": list(docs_by_nctid)}}
+        updates, merged_ids = [], []
         for winning_doc in collection.find(query):
-            for nctid in _as_list(winning_doc["nctid"]):
-                if (doc := docs_by_nctid.get(nctid)) is not None and doc["_id"] not in merged_ids:
-                    winning_doc = merge_matched_docs(winning_doc, doc)
-                    merged_ids.add(doc["_id"])
-            updates.append(UpdateOne({"_id": winning_doc["_id"]}, {"$set": winning_doc}))
+            doc = docs_by_nctid[winning_doc["nctid"]]
+            updates.append(UpdateOne({"_id": winning_doc["_id"]}, {"$set": merge_matched_docs(winning_doc, doc)}))
+            merged_ids.append(doc["_id"])
         if updates:
             collection.bulk_write(updates)
-        if merged_ids:
-            collection.delete_many({"_id": {"$in": list(merged_ids)}})
+            collection.delete_many({"_id": {"$in": merged_ids}})
         self.logger.info(f"Merged {len(merged_ids)} {catalog} records into {winning_catalog} records by nctid")
 
     def post_merge(self, source_names, batch_size, job_manager):
