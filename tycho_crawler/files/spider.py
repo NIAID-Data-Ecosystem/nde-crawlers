@@ -8,7 +8,6 @@
 import html
 import json
 import logging
-import re
 
 import scrapy
 
@@ -39,17 +38,11 @@ class TychoSpider(scrapy.Spider):
         for table in [covid_table, us_table, dengue_table]:
             for row in table:
                 dataset_link = row.xpath("@data-href").get()
-                country = row.xpath("td[1]//text()").get()
                 if dataset_link:
-                    yield response.follow(
-                        base_url + dataset_link,
-                        self.parse_dataset,
-                        meta={"country": country},
-                    )
+                    yield response.follow(base_url + dataset_link, self.parse_dataset)
 
     def parse_dataset(self, response):
         logger.info(f"Processing dataset: {response.url}")
-        country = response.meta.get("country")
         zenodo_link = response.xpath('//a[contains(text(), "Download data and metadata from Zenodo")]/@href').get()
         # Recommended citation: the second paragraph under the "Citation" heading
         credit_text = response.xpath(
@@ -87,32 +80,18 @@ class TychoSpider(scrapy.Spider):
                     person["affiliation"] = [{"@type": "Organization", "name": affiliation}]
                 contributors.append(person)
 
-        # Try new format: metadata embedded in <script id="download-dats-json">
+        # DATS metadata in <script id="download-dats-json">
         metadata_script = response.xpath('//script[@id="download-dats-json"]/text()').get()
-        if metadata_script:
-            metadata = json.loads(metadata_script.strip())
-            if isinstance(metadata, str):
-                metadata = json.loads(metadata)
-        else:
-            # Fall back to old format: metadata in onclick attribute
-            metadata_download = response.xpath(
-                '//div[@class="service"]//a[contains(text(), "Download metadata in DATS JSON format")]/@onclick'
-            ).get()
-            if not metadata_download:
-                logger.warning(f"No metadata download link found for {response.url}, skipping.")
-                return
-            match = re.search(r"\{.*\}", metadata_download)
-            if not match:
-                logger.warning(f"Could not parse metadata from onclick for {response.url}, skipping.")
-                return
-            metadata = match.group(0)
-            metadata = metadata.encode("utf-8").decode("unicode_escape")
+        if not metadata_script:
+            logger.warning(f"No DATS metadata found for {response.url}, skipping.")
+            return
+        metadata = json.loads(metadata_script.strip())
+        if isinstance(metadata, str):
             metadata = json.loads(metadata)
 
         logger.info(f"Identifier: {metadata.get('identifier')}")
         logger.info(f"Zenodo link: {zenodo_link}")
         yield {
-            "country": country,
             "zenodo_url": zenodo_link,
             "credit_text": credit_text,
             "award_numbers": award_numbers,

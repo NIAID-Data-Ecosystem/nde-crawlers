@@ -46,12 +46,7 @@ class TychoItemProcessorPipeline:
         metadata = item.get("metadata")
         identifier = metadata["identifier"]["identifier"].split("/")[-1]
         _id = "tycho_" + identifier.casefold()
-        if metadata.get("access"):
-            if not isinstance(metadata["access"], list):
-                metadata["access"] = [metadata["access"]]
-            url = metadata["access"][0]["landingPage"]
-        else:
-            url = "https://www.tycho.pitt.edu/dataset/" + identifier
+        url = "https://www.tycho.pitt.edu/dataset/" + identifier
         output = {
             "@context": "http://schema.org/",
             "@type": "Dataset",
@@ -134,29 +129,17 @@ class TychoItemProcessorPipeline:
             output["description"] = description
 
         if dates := metadata.get("dates"):
-            if not isinstance(metadata["dates"], list):
-                dates = [metadata["dates"]]
             for date in dates:
                 if date.get("date") and date.get("type") and date["type"].get("value"):
                     if date["type"]["value"].casefold() == "available":
                         output["datePublished"] = date["date"]
-                    elif date["type"]["value"].casefold() == "created":
-                        output["dateCreated"] = date["date"]
 
         # storedIn.dates "Created" is the repository's date (2013-11-28); DataCite has the dataset's
         if date_created := item.get("date_created"):
             output["dateCreated"] = date_created
 
         if stored := metadata.get("storedIn"):
-            if dates := stored.get("dates"):
-                for date in dates:
-                    if date.get("date") and date.get("type") and date["type"].get("value"):
-                        if date["type"]["value"].casefold() == "available":
-                            output["datePublished"] = date["date"]
-
             if licenses := stored.get("licenses"):
-                if not isinstance(metadata["storedIn"]["licenses"], list):
-                    licenses = [metadata["storedIn"]["licenses"]]
                 output["license"] = [
                     license["identifier"]["identifier"]
                     for license in licenses
@@ -167,8 +150,6 @@ class TychoItemProcessorPipeline:
 
         s_cov = []
         if s_coverage := metadata.get("spatialCoverage"):
-            if not isinstance(metadata["spatialCoverage"], list):
-                s_coverage = [metadata["spatialCoverage"]]
             for coverage in s_coverage:
                 c = {"@type": "AdministrativeArea", "locationType": "other"}
                 if coverage.get("identifier") and coverage["identifier"].get("identifier"):
@@ -190,8 +171,6 @@ class TychoItemProcessorPipeline:
         vm_set.add(json.dumps(vm, sort_keys=True))
         mt_list = []
         if types := metadata.get("types"):
-            if not isinstance(metadata["types"], list):
-                types = [metadata["types"]]
             for t in types:
                 vm = {"@type": "DefinedTerm"}
                 mt = {"@type": "DefinedTerm"}
@@ -229,8 +208,6 @@ class TychoItemProcessorPipeline:
 
         if distributions := metadata.get("distributions"):
             d_list = []
-            if not isinstance(metadata["distributions"], list):
-                distributions = [metadata["distributions"]]
 
             for distribution in distributions:
                 d = {"@type": "DataDownload"}
@@ -260,8 +237,6 @@ class TychoItemProcessorPipeline:
         a_list = []
 
         if authors := metadata.get("creators"):
-            if not isinstance(metadata["creators"], list):
-                authors = [metadata["creators"]]
             for author in authors:
                 a = {"@type": "Person"}
                 if author_id := author.get("identifier"):
@@ -284,8 +259,6 @@ class TychoItemProcessorPipeline:
 
                 aff_list = []
                 if affiliations := author.get("affiliations"):
-                    if not isinstance(author["affiliations"], list):
-                        affiliations = [author["affiliations"]]
                     for affiliation in affiliations:
                         aff = {"@type": "Organization"}
                         if affiliation.get("name"):
@@ -301,8 +274,6 @@ class TychoItemProcessorPipeline:
 
         grants = []
         if acknowledges := metadata.get("acknowledges"):
-            if not isinstance(metadata["acknowledges"], list):
-                acknowledges = [metadata["acknowledges"]]
             award_numbers = item.get("award_numbers") or {}
             # One MonetaryGrant per DATS Grant; awardees are not mapped to author
             for acknowledge in acknowledges:
@@ -324,8 +295,6 @@ class TychoItemProcessorPipeline:
                     grant["identifier"] = award_number
                 f_list = []
                 if funders := acknowledge.get("funders"):
-                    if not isinstance(acknowledge["funders"], list):
-                        funders = [acknowledge["funders"]]
                     for funder in funders:
                         f = {"@type": "Organization"}
                         if funder.get("identifier") and funder["identifier"].get("identifier"):
@@ -353,8 +322,6 @@ class TychoItemProcessorPipeline:
 
         is_based_on_list = []
         if relatedIdentifiers := metadata.get("relatedIdentifiers"):
-            if not isinstance(metadata["relatedIdentifiers"], list):
-                relatedIdentifiers = [metadata["relatedIdentifiers"]]
             for relatedIdentifier in relatedIdentifiers:
                 is_based_on = {"@type": "CreativeWork"}
                 if relatedIdentifier.get("relationType") and relatedIdentifier["relationType"].get("value"):
@@ -371,8 +338,6 @@ class TychoItemProcessorPipeline:
         ia_list = []
         hc_list = []
         if about := metadata.get("isAbout"):
-            if not isinstance(metadata["isAbout"], list):
-                about = [metadata["isAbout"]]
             for a in about:
                 if a.get("name") and a.get("identifier"):
                     url = a["identifier"]["identifier"]
