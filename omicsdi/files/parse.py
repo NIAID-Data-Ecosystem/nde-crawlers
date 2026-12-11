@@ -79,6 +79,20 @@ def _variable_measured_entry(value):
     return {"@type": "DefinedTerm", "name": name}
 
 
+def _taxon_terms(value):
+    """DefinedTerms for the species names in `value`, with the NCBI taxon id a name carries."""
+    terms = []
+    for species_name in _coerce_species_names(value):
+        name, identifier = _clean_species_name(species_name)
+        if not name:
+            continue
+        term = {"@type": "DefinedTerm", "name": name}
+        if identifier:
+            term["identifier"] = identifier
+        terms.append(term)
+    return terms
+
+
 # Placeholder values OmicsDI sends in keyword, tissue and disease lists.
 _PLACEHOLDERS = frozenset(
     {"", "-", "n/a", "na", "none", "not applicable", "not available", "not provided", "not specified", "unknown"}
@@ -373,57 +387,11 @@ def parse(record, dataset_name, _id, url):
                     vm.append(vm_entry)
 
         for key in ["species", "Organism", "taxonomy"]:
-            if species_names := additional.get(key):
-                for species_name in _coerce_species_names(species_names):
-                    name, identifier = _clean_species_name(species_name)
-                    if not name:
-                        continue
-                    entry = {"@type": "DefinedTerm", "name": name}
-                    if identifier:
-                        entry["identifier"] = identifier
-                    species.append(entry)
-
-        if additional.get("GenotypeID") and not additional.get("Organism"):
-            for infectious_agent in _coerce_species_names(additional.get("GenotypeID")):
-                name, identifier = _clean_species_name(infectious_agent)
-                if not name:
-                    continue
-                entry = {"@type": "DefinedTerm", "name": name}
-                if identifier:
-                    entry["identifier"] = identifier
-                ia.append(entry)
-        elif species_names := additional.get("GenotypeID"):
-            for species_name in _coerce_species_names(species_names):
-                name, identifier = _clean_species_name(species_name)
-                if not name:
-                    continue
-                entry = {"@type": "DefinedTerm", "name": name}
-                if identifier:
-                    entry["identifier"] = identifier
-                species.append(entry)
-
-        if (
-            additional.get("GenotypeID_Systematic")
-            and not additional.get("Organism")
-            and not additional.get("GenotypeID")
-        ):
-            for infectious_agent in _coerce_species_names(additional.get("GenotypeID_Systematic")):
-                name, identifier = _clean_species_name(infectious_agent)
-                if not name:
-                    continue
-                entry = {"@type": "DefinedTerm", "name": name}
-                if identifier:
-                    entry["identifier"] = identifier
-                ia.append(entry)
-        elif species_names := additional.get("GenotypeID_Systematic"):
-            for species_name in _coerce_species_names(species_names):
-                name, identifier = _clean_species_name(species_name)
-                if not name:
-                    continue
-                entry = {"@type": "DefinedTerm", "name": name}
-                if identifier:
-                    entry["identifier"] = identifier
-                species.append(entry)
+            species.extend(_taxon_terms(additional.get(key)))
+        (species if additional.get("Organism") else ia).extend(_taxon_terms(additional.get("GenotypeID")))
+        (species if additional.get("Organism") or additional.get("GenotypeID") else ia).extend(
+            _taxon_terms(additional.get("GenotypeID_Systematic"))
+        )
 
         for key in ["condition", "disease"]:
             if hc_names := additional.get(key):
@@ -575,11 +543,6 @@ def parse(record, dataset_name, _id, url):
                             "url": url_template.format(identifier),
                         }
                     )
-
-        # if hc_names := cross_references.get("hp"):
-        #     for hc_name in hc_names:
-        #         if hc_name:
-        #             hc.append({"identifier": hc_name})
 
     # add lists to output
     if keywords_set:
