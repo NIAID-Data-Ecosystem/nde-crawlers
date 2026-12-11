@@ -1,5 +1,4 @@
 from hub.dataload.nde import NDESourceUploader
-from utils.csv_helper import get_source_data
 
 # Example __metadata__ dictionary:
 # <SOURCE_NAME> = https://api.data.niaid.nih.gov/v1/metadata
@@ -22,7 +21,6 @@ class FlowRepositoryUploader(NDESourceUploader):
                 "description": "FlowRepository is a database of flow cytometry experiments where you can query and download data collected and annotated according to the MIFlowCyt standard. It is primarily used as a data deposition place for experimental findings published in peer-reviewed journals in the flow cytometry field.",
                 "identifier": "Flow Repository",
                 "name": "Flow Repository",
-                "schema": get_source_data(name),
                 "url": "http://flowrepository.org/",
             }
         }

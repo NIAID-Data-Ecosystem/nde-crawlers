@@ -1,5 +1,4 @@
 from hub.dataload.nde import NDESourceUploader
-from utils.csv_helper import get_source_data
 
 # Example __metadata__ dictionary:
 # <SOURCE_NAME> = https://api.data.niaid.nih.gov/v1/metadata
@@ -22,7 +21,6 @@ class Biocontainers_Uploader(NDESourceUploader):
                 "description": "BioContainers is a community-driven project that provides the infrastructure and basic guidelines to create, manage and distribute bioinformatics containers with a special focus on omics fields such as proteomics, genomics, transcriptomics and metabolomics. The currently available BioContainers containers facilitate the usage, and reproducibility of software and algorithms. They can be integrated into more comprehensive bioinformatics pipelines and different architectures (local desktop, Cloud environments or HPC clusters). BioContainers is based on the popular frameworks Conda, Docker and Singularity.",
                 "identifier": "BioContainers",
                 "name": "BioContainers",
-                "schema": get_source_data(name),
                 "url": "https://biocontainers.pro/",
             }
         }

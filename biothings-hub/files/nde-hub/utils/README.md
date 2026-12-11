@@ -371,7 +371,6 @@ Helpers that uploaders call directly, outside the stages:
 | `dde.handle_dde_docs` | standardizes DDE terms that carry an ontology URL | dde |
 | `clinical_trials.load_ct_wrapper` | adds ClinicalTrials.gov contacts and officials to `creator` | vivli |
 | `sex.add_sex`, `sex.extract_sex` | normalizes free-text sex to Male, Female or Intersex | biosample, ncbi_geo |
-| `csv_helper.get_source_data` | reads `hub/dataload/sources/<source>/<source>.csv` for `__metadata__` | biocontainers, clinepidb, dash, dataverse, flowrepository, hca, hubmap, lincs, microbiomedb, qiita, vdj, workflowhub |
 | `common.iter_ndjson`, `common.retry` | reads `data.ndjson`; retry decorator | uploaders, dumpers |
 
 ## Configuration
@@ -398,7 +397,7 @@ Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `
 | Stage helpers | [`term_matching`](term_matching.py): whole-word mention matching for citations and descriptions. [`taxonomy`](taxonomy.py): host or infectious agent, from a UniProt lineage |
 | Data access | [`cache`](cache.py): cache.db. [`lookups`](lookups.py): Mongo lookup collections. [`article_ids`](article_ids.py): DOI and PMCID to PMID. [`drive_lookups`](drive_lookups.py): Sheets sync |
 | Finalize | [`validate`](validate.py), [`schema_types`](schema_types.py), [`../scores.py`](../scores.py) |
-| Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`sex`](sex.py), [`csv_helper`](csv_helper.py) |
+| Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`sex`](sex.py) |
 | Data files | [`additional_type_lookup/`](additional_type_lookup), [`catalog_identifier_lookup.tsv`](catalog_identifier_lookup.tsv) |
 
 Imports between modules. Dotted: imported inside a function. Nearly every module also imports `common`; those edges are left out.

@@ -1,5 +1,4 @@
 from hub.dataload.nde import NDESourceUploader
-from utils.csv_helper import get_source_data
 
 # Example __metadata__ dictionary:
 # <SOURCE_NAME> = https://api.data.niaid.nih.gov/v1/metadata
@@ -22,7 +21,6 @@ class WorkflowHub_Uploader(NDESourceUploader):
                 "description": "WorkflowHub is a registry for describing, sharing and publishing scientific computational workflows. The registry supports any workflow in its native repository. WorkflowHub aims to facilitate discovery and re-use of workflows in an accessible and interoperable way. This is achieved through extensive use of open standards and tools, including Common Workflow Language (CWL), RO-Crate, BioSchemas and TRS, in accordance with the FAIR principles.",
                 "identifier": "WorkflowHub",
                 "name": "WorkflowHub",
-                "schema": get_source_data(name),
                 "url": "https://workflowhub.eu/",
             }
         }
