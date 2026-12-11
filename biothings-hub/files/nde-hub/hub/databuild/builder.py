@@ -6,20 +6,23 @@ import biothings.hub.databuild.builder as builder
 import biothings.utils.mongo as mongo
 from biothings.utils.dataload import merge_struct
 from pymongo import UpdateOne
+from utils import combine
 
 BIOPROJECT_CATALOG = "NCBI BioProject"
 ACD_CATALOG = "accessclinicaldata@NIAID (ACD@NIAID)"
 
 
-def merge_matched_docs(base_doc, provenance_doc):
+def merge_matched_docs(base_doc, provenance_doc, combine_fields=()):
     """Merge two records of one dataset: catalogs are combined, a field only one record has is kept,
-    and the base record wins the other fields."""
-    return merge_struct(
+    the base record wins the other fields, except `combine_fields`, whose entries are combined."""
+    merged_doc = merge_struct(
         base_doc,
         provenance_doc,
         aslistofdict="includedInDataCatalog",
         include=["includedInDataCatalog"],
     )
+    combine.combine_fields(merged_doc, provenance_doc, combine_fields)
+    return merged_doc
 
 
 class NDEDataBuilder(builder.DataBuilder):
@@ -180,6 +183,7 @@ class NDEDataBuilder(builder.DataBuilder):
         source_catalogs,
         prefer_matching_catalog_doc=False,
         keep_identifier_source_id=False,
+        combine_fields=(),
     ):
         """Given a source catalog (e.g., Data Discovery Engine (DDE)) and a list of primary source catalogs
         (e.g., NCBI Gene Expression Omnibus (NCBI GEO)), find and match the identifers from the source catalog
@@ -195,6 +199,8 @@ class NDEDataBuilder(builder.DataBuilder):
             keep_identifier_source_id (bool): When True, the merged record keeps the identifier-source catalog _id
                 and the matching records are deleted. Otherwise it keeps the matching source catalog _id and the
                 identifier-source record is deleted.
+            combine_fields (tuple): Fields (keys of utils.combine.KEYS: "author", "funding") whose entries from both
+                records are combined and deduplicated instead of one record's winning.
 
         Flag combinations (I = identifier-source record, M = matching source catalog record):
 
@@ -347,7 +353,7 @@ class NDEDataBuilder(builder.DataBuilder):
                 else:
                     base_doc = identifier_doc
                     provenance_doc = matching_doc
-                merged_doc = merge_matched_docs(base_doc, provenance_doc)
+                merged_doc = merge_matched_docs(base_doc, provenance_doc, combine_fields)
                 merged_doc["_id"] = merged_id
                 bulk_operations.append(
                     UpdateOne(
@@ -431,11 +437,13 @@ class NDEDataBuilder(builder.DataBuilder):
             prefer_matching_catalog_doc=True,
         )
 
-        # Vivli's record wins. The Vivli uploader has already added RADx's grants and investigators to it.
+        # Vivli's record wins, but RADx's grants and investigators are kept beside Vivli's
+        # sponsor and organization author rather than dropped.
         self.identifier_deduplication(
             "Vivli",
             ["COVID Rapid Acceleration of Diagnostics (RADx) Data Hub"],
             keep_identifier_source_id=True,
+            combine_fields=("author", "funding"),
         )
 
         # ACD@NIAID's copy of a study that ImmPort or Vivli also holds is merged into their record, which wins.

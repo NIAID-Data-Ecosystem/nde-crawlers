@@ -1,7 +1,7 @@
 """Combining two records' entries of a field instead of letting one record win.
 
-The Vivli uploader adds the authors and funding of RADx's record of a study to Vivli's record, which wins the
-build's merge of the two.
+The build's identifier_deduplication calls it for `combine_fields`: when Vivli's and RADx's records of a study
+merge, the authors and funding of both are kept.
 """
 
 import re
