@@ -483,7 +483,8 @@ def process_networks(networks, valid_network_ids):
             sd_publisher_list.append({"@type": "DataCatalog", "name": data_source})
         if tcga_data_source := get_value("TCGA Data Source"):
             sd_publisher_list.append({"@type": "DataCatalog", "name": tcga_data_source})
-        if properties_source := get_value("source"):
+        # a source URL goes to isBasedOn
+        if (properties_source := get_value("source")) and not properties_source.startswith("http"):
             sd_publisher_list.append({"@type": "DataCatalog", "name": properties_source})
         if sd_publisher_list:
             output["sdPublisher"] = sd_publisher_list
@@ -493,11 +494,11 @@ def process_networks(networks, valid_network_ids):
             output["date"] = date_formatted
 
         is_based_on = []
+        if properties_source and properties_source.startswith("http"):
+            is_based_on.append({"@type": "DataCatalog", "url": properties_source})
         is_based_on_dict = {"@type": "CreativeWork"}
         if properties_data_source := get_value("dataSource"):
             is_based_on_dict["url"] = properties_data_source
-        if properties_source := get_value("Source"):
-            is_based_on_dict["url"] = properties_source
         if was_derived_from := get_value("prov:wasDerivedFrom"):
             if "http" in was_derived_from:
                 is_based_on_dict["url"] = was_derived_from
