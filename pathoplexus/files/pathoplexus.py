@@ -54,10 +54,6 @@ UNINFORMATIVE_TERMS = frozenset({"other", "others", "unspecified", "undetermined
 # hidden too, which is what the website counts (andv -> 548, not 601).
 CURRENT_ONLY = {"versionStatus": "LATEST_VERSION", "isRevocation": False}
 
-# Matches the website's default sort. Descending order is only expressible
-# through the POST body, so both calls below POST instead of GET.
-ORDER_BY = [{"field": "sampleCollectionDate", "type": "descending"}]
-
 
 # ---------------------------------------------------------------------------
 # Field mappings, from "Pathoplexus - Record Mapping (1).tsv".
@@ -808,7 +804,6 @@ def get_organism_info(organism, filters=None, top_n=MAX_VALUES):
         "organism": organism,
         "name": schema["instanceName"],
         "collectionSize": collection["collectionSize"],
-        # "version": collection["dataVersion"],
         "dateCreated": date_created,
         "dateModified": date_modified,
         "datePublished": published,
@@ -854,7 +849,6 @@ def build_record(organism, info=None):
             "minValue": info.get("collectionSize"),
             "unitText": "sequences",
         },
-        # "version": info.get("version"),
         "creativeWorkStatus": CURRENT_ONLY["versionStatus"],
         "conditionsOfAccess": "Open" if not restricted_count else "Varied",
         "license": "https://pathoplexus.org/about/terms-of-use/terms-of-service",

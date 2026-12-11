@@ -21,12 +21,6 @@ def apply_sex_mapping(doc, sex_mapping):
     return doc
 
 
-def parse_sex_docs(docs):
-    sex_mapping = load_sex_mapping()
-    for doc in docs:
-        yield apply_sex_mapping(doc, sex_mapping)
-
-
 def parse_sex(data_folder):
     """
     Parse a GEO SOFT platform file into a dictionary.

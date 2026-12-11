@@ -1003,8 +1003,6 @@ def parse_datasets(datasets, collections=None, publications=None):
                 distribution_dict = {"@type": "DataDownload"}
                 if file_description := file.get("description"):
                     distribution_dict["name"] = file_description
-                # if edam_term := file.get('edam_term'):
-                #     distribution_dict['encodingFormat'] = edam_term
                 if mapped_description := file.get("mapped_description"):
                     if "name" in distribution_dict:
                         distribution_dict["description"] = mapped_description

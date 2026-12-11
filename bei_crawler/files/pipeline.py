@@ -8,7 +8,6 @@
 # mapping https://docs.google.com/spreadsheets/d/19hQf4sQ6ZLwvt8ADYyvooYrqmQCsxh386kYnycX3xmg/edit#gid=0
 
 import datetime
-import json
 import logging
 import re
 

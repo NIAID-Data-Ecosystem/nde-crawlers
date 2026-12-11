@@ -8,17 +8,6 @@ import requests
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
-# for debugging
-# import http.client
-# http.client.HTTPConnection.debuglevel = 1
-
-# # You must initialize logging, otherwise you'll not see debug output.
-# logging.basicConfig()
-# logging.getLogger().setLevel(logging.DEBUG)
-# requests_log = logging.getLogger("requests.packages.urllib3")
-# requests_log.setLevel(logging.DEBUG)
-# requests_log.propagate = True
-
 total = 0
 
 # The crawl walks ~8700 studies one request at a time, so a single bad response
@@ -233,12 +222,6 @@ def get_ids():
         total = request.get("@odata.count")
 
         while True:
-            # for debugging
-            # start = time.time()
-            # request = session.get(url).json()
-            # end = time.time()
-            # print('Time: {}. url: {}'.format(end - start, url))
-
             request = get_json(session, url)
             time.sleep(0.5)
             for value in request["value"]:
@@ -452,7 +435,6 @@ def parse():
                         f"most recent: {failed[-10:]}"
                     ) from error
                 continue
-            # pprint(request)
             time.sleep(0.5)
 
             count += 1

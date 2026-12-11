@@ -228,26 +228,6 @@ def parse():
             ]
 
             # add sourceOrganization (as determined by the DDE portal to which the record was submitted) - this can be determined based on the @context
-            # remove mentions of the NDE entry point in the DDE by commenting, who knows this could change again
-            # resource_catalog_url = "https://discovery.biothings.io/" + hit["_id"].lower()
-            # if hit.get("@context") and "nde" in hit.get("@context"):
-            #    source_organization = None
-            #    included_in_data_catalog = [
-            #        {
-            #            "@type": "DataCatalog",
-            #            "name": "Data Discovery Engine",
-            #            "url": "https://discovery.biothings.io/",
-            #            "versionDate": datetime.date.today().isoformat(),
-            #            "dataset": resource_catalog_url,
-            #        },
-            #        {
-            #            "@type": "DataCatalog",
-            #            "name": "NIAID Data Ecosystem in DDE",
-            #            "url": "https://discovery.biothings.io/portal/nde",
-            #            "versionDate": datetime.date.today().isoformat(),
-            #            "dataset": resource_catalog_url,
-            #        }
-            #    ]
             source_organization = None
             # add revampp to included in sourceOrganization
             if hit.get("@context") and "revampp" in hit.get("@context"):
@@ -344,33 +324,6 @@ def parse():
                         a["displayName"] = re.sub(r"(?<!^)(?=[A-Z])", " ", name)
 
             # rename our id value and creator to author
-            # if authors := hit.pop("creator", None):
-            #     aff_list = []
-            #     if type(authors) is list:
-            #         for author in authors:
-            #             isString = False
-            #             if affiliations := author.get("affiliation") and isinstance(author.get("affiliation"), list):
-            #                 for affiliation in affiliations:
-            #                     if isinstance(affiliation, str):
-            #                         isString = True
-            #                         affiliations.append({"name": affiliation})
-            #             if isString:
-            #                 author["affiliation"] = aff_list
-            #             if affiliation := author.get("affiliation") and isinstance(author.get("affiliation"), str):
-            #                 author["affiliation"] = {"name": affiliation}
-            #     else:
-            #         isString = False
-            #         if affiliations := authors.get("affiliation") and isinstance(authors.get("affiliation"), list):
-            #             for affiliation in affiliations:
-            #                 if isinstance(affiliation, str):
-            #                     isString = True
-            #                     affiliations.append({"name": affiliation})
-            #         if isString:
-            #             authors["affiliation"] = aff_list
-            #         if affiliation := authors.get("affiliation") and isinstance(authors.get("affiliation"), str):
-            #             authors["affiliation"] = {"name": affiliation}
-            #     hit["author"] = authors
-
             if authors := hit.pop("creator", None):
                 hit["author"] = process_authors(authors)
 
@@ -389,14 +342,6 @@ def parse():
             if dates := hit.pop("_ts", None):
                 hit["dateCreated"] = datetime.datetime.fromisoformat(dates["date_created"]).date().isoformat()
                 hit["dateModified"] = datetime.datetime.fromisoformat(dates["last_updated"]).date().isoformat()
-
-            # WE DONT NEED TO CHANGE THIS
-            # adjust applicationSubCategory to fit our schema
-            # if app_subs := hit.pop('applicationSubCategory', None):
-            # hit['applicationSubCategory'] = []
-            # for app_sub in app_subs:
-            #     hit['applicationSubCategory'].append(
-            #         {'name': app_sub.get('name')})
 
             # query the ols to get measurementTechnique, infectiousAgent, healthCondition (infectiousDisease), and species
             if mts := hit.pop("measurementTechnique", None):

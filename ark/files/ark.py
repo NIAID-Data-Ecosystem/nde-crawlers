@@ -74,14 +74,6 @@ TOPIC_CATEGORY_MAPPING = {
 }
 
 DIAGNOSIS_TERMS = {
-    # "control": {
-    #     "identifier": "C61299",
-    #     "inDefinedTermSet": "NCIT",
-    #     "isCurated": False,
-    #     "name": "control",
-    #     "url": "http://purl.obolibrary.org/obo/NCIT_C61299",
-    #     "alternateName": ["Control Group"],
-    # },
     "sle": {
         "@type": "DefinedTerm",
         "identifier": "0007915",

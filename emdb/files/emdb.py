@@ -34,11 +34,6 @@ logger = logging.getLogger("nde-logger")
 # API endpoints
 # ---------------------------------------------------------------------------
 
-FACET_URL = (
-    "https://www.ebi.ac.uk/emdb/api/facet/"
-    "natural_source_ncbi_code%3A%5B*%20TO%20*%5D"
-    "?field=natural_source_ncbi_code"
-)
 
 SEARCH_URL_TEMPLATE = (
     "https://www.ebi.ac.uk/emdb/api/search/"
@@ -65,16 +60,6 @@ SEARCH_ALL_URL = (
 # Curated / static metadata
 # ---------------------------------------------------------------------------
 
-SOURCE_METADATA = {
-    "name": "EMDB (as DataCollection records)",
-    "url": "https://www.ebi.ac.uk/emdb/",
-    "description": (
-        "The Electron Microscopy Data Bank is a repository of 3D volume "
-        "maps and other processed images from Electron microscopy and "
-        "crystallography experiments."
-    ),
-    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
-}
 
 ABOUT_DEFINED_TERM = {
     "@type": "DefinedTerm",
@@ -328,13 +313,6 @@ def _make_record_id(code: str) -> str:
 # ---------------------------------------------------------------------------
 # API fetching
 # ---------------------------------------------------------------------------
-
-
-def _fetch_facet_codes() -> dict[str, int]:
-    """Return {ncbi_taxonomy_code: record_count} from the EMDB facet API."""
-    logger.info("Fetching EMDB facet data...")
-    data = _fetch_json(FACET_URL)
-    return data.get("natural_source_ncbi_code", {})
 
 
 def _fetch_all_taxonomy_codes() -> dict[str, int]:
@@ -694,7 +672,6 @@ def _build_data_collection(
             "To cite a record from EMDB, please visit "
             "https://www.ebi.ac.uk/emdb/about."
         ),
-        # "version": "3.0.9.3",
         "exampleOfWork": _build_example_of_work(code),
         "isBasedOn": _build_is_based_on(ABOUT_DEFINED_TERM["name"]),
     }

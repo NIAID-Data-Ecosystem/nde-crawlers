@@ -377,7 +377,6 @@ def get_records(data_folder):
             logger.info(dir)
             dirpath = os.path.join(root, dir)
             for file in os.listdir(dirpath):
-                # logger.info(file)
                 if file.endswith(".txt"):
                     fpath = os.path.join(dirpath, file)
                     try:
@@ -495,8 +494,6 @@ def parse_gse(data_folder):
             if variables := sample["aggregateElement"].pop("variableMeasured", None):
                 output["variableMeasured"] = variables
             if sample.get("itemListElement"):
-                # logger.info(f"gse_id: {output['_id']}")
-                # logger.info(f"sample: {sample}")
                 output["sample"] = sample
 
         if name := item.get("!Series_title"):

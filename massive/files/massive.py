@@ -170,32 +170,6 @@ def fetch_dataset_pages(session=None, page_size=PAGE_SIZE):
             session.close()
 
 
-def fetch_dataset_ids():
-    dataset_ids = []
-    with make_session() as session:
-        for row_data, _total_rows in fetch_dataset_pages(session=session):
-            for item in row_data:
-                if dataset_id := item.get("dataset"):
-                    dataset_ids.append(dataset_id)
-
-    return dataset_ids
-
-
-def fetch_dataset(dataset_id, session=None):
-    close_session = session is None
-    session = session or make_session()
-    params = {
-        "pageSize": 30,
-        "offset": 0,
-        "query": json.dumps({"title_input": dataset_id}, separators=(",", ":")),
-    }
-    try:
-        return _request_json(session, QUERY_DATASETS_URL, params=params)
-    finally:
-        if close_session:
-            session.close()
-
-
 def fetch_html_content(task, session=None):
     close_session = session is None
     url = f"https://massive.ucsd.edu/ProteoSAFe/dataset.jsp?task={task}"

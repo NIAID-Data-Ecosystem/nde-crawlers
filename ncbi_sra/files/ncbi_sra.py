@@ -475,10 +475,6 @@ class NCBI_SRA(NDEDatabase):
                     logger.info("Retrieved 1000 Studies in {} seconds".format(end - start))
                     start = time.time()
 
-        logger.info("Removing SRA_Accessions.tab")
-        # os.remove("SRA_Accessions.tab")
-        logger.info("Removed SRA_Accessions.tab")
-
     def parse(self, studies):
         logger.info("Parsing Individual Study Metadata")
 
@@ -917,7 +913,4 @@ class NCBI_SRA(NDEDatabase):
                     logger.info("Retrieved {} Studies in {} seconds".format(count, end - start))
                     start = time.time()
 
-        logger.info("Removing SRA_Accessions.tab")
-        # os.remove("SRA_Accessions.tab")
-        logger.info("Removed SRA_Accessions.tab")
         self.insert_last_updated()

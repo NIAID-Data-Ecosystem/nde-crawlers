@@ -56,7 +56,6 @@ class BeiSpider(scrapy.Spider):
         base_url = "https://www.beiresources.org"
 
         for link in response.xpath('//*[@class="resultsproductname"]/div[1]/a/@href'):
-            # logger.info(f"Found dataset link: {link.get()}")
             _id = os.path.splitext(os.path.basename(link.get()))[0]
             yield scrapy.Request(url=base_url + link.get(), callback=self.parse_dataset, meta={"id": _id})
 

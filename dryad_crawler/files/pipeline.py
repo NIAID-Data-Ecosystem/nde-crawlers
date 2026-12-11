@@ -219,10 +219,6 @@ class DryadItemProcessorPipeline:
             if coa.casefold() == "retracted":
                 output["creativeWorkStatus"] = "Retired"
 
-        # if date_pub := item.pop('datePublished'):
-        #     date_pub = datetime.datetime.strptime(date_pub.split(': ')[1], '%B %d, %Y').date().isoformat()
-        #     output['datePublished'] = date_pub
-
         # remove unneeded values
         item.pop("provider", None)
         item.pop("publisher", None)

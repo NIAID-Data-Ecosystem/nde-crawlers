@@ -447,7 +447,6 @@ def getPDBmetadata(id, summary=None):
             md["isPartOf"] = groups
         return md
     else:
-        # logger.info(f"ID {id} returned an error from the API")
         logger.warning(f"ID {id} returned an error from the API")
 
 

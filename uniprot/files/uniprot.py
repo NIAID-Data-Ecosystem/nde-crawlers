@@ -570,7 +570,6 @@ def _base_record(
         "variableMeasured": copy.deepcopy(VARIABLE_MEASURED),
         "date": date_modified or release.get("release_date") or _today(),
         "dateModified": date_modified or release.get("release_date") or _today(),
-        # "version": release.get("release"),
         "isAccessibleForFree": True,
         "keywords": copy.deepcopy(keywords),
         "exampleOfWork": _example_of_work(about, query_url),

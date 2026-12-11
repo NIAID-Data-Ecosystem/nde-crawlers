@@ -195,9 +195,6 @@ def parse():
             doi = doi.group(0).rstrip(".,;)")
             output["citation"] = [{"@type": "ScholarlyArticle", "doi": doi, "url": f"https://doi.org/{doi}"}]
 
-        # if distribution_content_url := record['attributes'].get('bulk_url_download'):
-        #     output['distribution'] = {'contentUrl': distribution_content_url}
-
         # set up author field
         if authors := record["tables"].get("Contacts"):
             a_list = []

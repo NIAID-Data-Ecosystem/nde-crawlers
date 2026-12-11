@@ -36,15 +36,6 @@ REQUEST_TIMEOUT = 60
 MAX_RETRIES = 4
 RETRY_BACKOFF = 5
 
-SOURCE_METADATA = {
-    "name": "DBAASP (as DataCollection records)",
-    "url": "https://dbaasp.org/",
-    "description": (
-        "Database of Antimicrobial Activity and Structure of Peptides "
-        "(DBAASP) records grouped by target organism as DataCollections."
-    ),
-    "license": "https://creativecommons.org/licenses/by-nc/4.0/",
-}
 
 ABOUT_DEFINED_TERM = {
     "@type": "DefinedTerm",
@@ -691,8 +682,6 @@ def _build_record(
         "exampleOfWork": _build_example_of_work(species),
         "isBasedOn": _build_is_based_on(species),
     }
-    # if version:
-    #     record["version"] = version
     return record
 
 

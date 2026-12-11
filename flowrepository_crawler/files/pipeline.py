@@ -64,7 +64,6 @@ class FlowRepositoryItemProcessorPipeline:
                 pass
 
         identifier = item.pop("Repository ID:")
-        # logger.info(f"Url: {url}, ID: {identifier}")
         assert isinstance(item.get("Organizations:"), list)
         assert isinstance(item.get("Manuscripts:"), list)
 

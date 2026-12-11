@@ -1,11 +1,10 @@
 import datetime
-import json
 import logging
 import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, Generator, List, Optional
+from typing import Any, Dict, Generator, Optional
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("bioproject-parser")
@@ -160,98 +159,6 @@ def get_ids():
     """Get iterator for parsing BioProject XML."""
     logger.info("Streaming records from BioProject XML")
     return ET.iterparse(BIOPROJECT_XML_PATH, events=("end",))
-
-
-def get_related_sra_projects(accession: str) -> List[str]:
-    """
-    Query NCBI Entrez API to find related SRA projects for a BioProject accession.
-    """
-    try:
-        # First, search for SRA studies linked to this BioProject
-        search_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-        search_params = {
-            "db": "sra",
-            "term": f"{accession}[BioProject]",
-            "retmax": "1000",  # Adjust as needed
-            "retmode": "xml",
-        }
-
-        search_query = search_url + "?" + urllib.parse.urlencode(search_params)
-
-        with urllib.request.urlopen(search_query) as response:
-            search_result = response.read()
-
-        search_root = ET.fromstring(search_result)
-
-        # Extract the SRA UIDs
-        uids = [uid.text for uid in search_root.findall(".//Id")]
-
-        if not uids:
-            logger.info("No SRA projects found for BioProject %s", accession)
-            return []
-
-        # Now get the SRA study accessions using esummary
-        summary_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
-        summary_params = {"db": "sra", "id": ",".join(uids), "retmode": "xml"}
-
-        summary_query = summary_url + "?" + urllib.parse.urlencode(summary_params)
-
-        with urllib.request.urlopen(summary_query) as response:
-            summary_result = response.read()
-
-        summary_root = ET.fromstring(summary_result)
-
-        # Extract SRP accessions from the summary
-        srp_accessions = []
-        for doc_sum in summary_root.findall(".//DocSum"):
-            for item in doc_sum.findall(".//Item"):
-                if item.get("Name") == "ExpXml":
-                    # Parse the ExpXml to find Study accession
-                    exp_xml = item.text
-                    if exp_xml:
-                        try:
-                            exp_root = ET.fromstring(exp_xml)
-                            study_acc = exp_root.findtext(".//Study/@acc")
-                            if study_acc and study_acc.startswith("SRP"):
-                                srp_accessions.append(study_acc)
-                        except ET.ParseError:
-                            continue
-
-        # Remove duplicates
-        logger.info("Found %d related SRA projects for BioProject %s", len(srp_accessions), accession)
-        return list(set(srp_accessions))
-
-    except Exception as e:
-        logger.warning(f"Failed to get related SRA projects for {accession}: {e}")
-        return []
-
-
-def debug_xml_structure():
-    """Debug function to inspect the XML structure."""
-    try:
-        # Parse just the beginning of the file to see structure
-        with open(BIOPROJECT_XML_PATH, "rb") as f:
-            # Read first few KB to see the structure
-            sample = f.read(5000).decode("utf-8", errors="ignore")
-            print("First 5000 characters of XML:")
-            print(sample)
-            print("\n" + "=" * 50 + "\n")
-
-        # Try to parse and see what the root element actually is
-        tree = ET.parse(BIOPROJECT_XML_PATH)
-        root = tree.getroot()
-        print(f"Root element tag: {root.tag}")
-        print(f"Root element attributes: {root.attrib}")
-
-        # Print first few child elements
-        print("First 5 child elements:")
-        for i, child in enumerate(root):
-            if i >= 5:
-                break
-            print(f"  {i}: {child.tag} - {child.attrib}")
-
-    except Exception as e:
-        print(f"Error debugging XML: {e}")
 
 
 def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) -> Optional[Dict[str, Any]]:

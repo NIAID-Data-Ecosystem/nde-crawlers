@@ -25,17 +25,6 @@ class DryadSpider(SitemapSpider):
     sitemap_urls = ["https://datadryad.org/sitemap.xml"]
     sitemap_rules = [("/dataset/", "extract_from_jsonld")]
 
-    # for testing purposes limit requests to urls
-    # limit = 70  # Limit entries
-    # count = 0  # Entries counter
-    #
-    # def sitemap_filter(self, entries):
-    #     for entry in entries:
-    #         if self.count >= self.limit:
-    #             continue
-    #         self.count += 1
-    #         yield entry
-
     def extract_from_jsonld(self, response, **kwargs):
         jslds = JsonLdExtractor().extract(response.body)
 
