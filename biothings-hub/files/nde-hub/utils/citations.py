@@ -29,7 +29,7 @@ from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries, pubmed_date, retry
+from .common import as_list, dict_entries, in_catalog, pubmed_date, retry
 from .funding import standardize_funder
 from .term_matching import (
     is_ambiguous_short_mention as _is_ambiguous_short_mention,
@@ -342,18 +342,6 @@ def _lists_name(rec, fields, name):
     return any(str(entry.get("name") or "").lower() == name for field in fields for entry in dict_entries(rec, field))
 
 
-_BACDIVE_CATALOG_NAME = "bacterial diversity metadatabase (bacdive)"
-
-
-def is_bacdive_record(rec):
-    for catalog in as_list(rec.get("includedInDataCatalog")):
-        if isinstance(catalog, dict) and str(catalog.get("name", "")).lower() == _BACDIVE_CATALOG_NAME:
-            return True
-        if isinstance(catalog, str) and catalog.lower() == _BACDIVE_CATALOG_NAME:
-            return True
-    return False
-
-
 def _record_text(rec):
     """The record text a PubTator term must appear in before we trust it."""
     return (
@@ -412,7 +400,7 @@ def update_record_disease(rec, disease_data):
 
 def update_record_species(rec, species_data):
     """Add PubTator species mentioned in the record's own text."""
-    if is_bacdive_record(rec):
+    if in_catalog(rec, "bacterial diversity metadatabase (bacdive)"):
         logger.debug("Skipping PMID species augmentation for BacDive record %s", rec.get("_id"))
         return
 

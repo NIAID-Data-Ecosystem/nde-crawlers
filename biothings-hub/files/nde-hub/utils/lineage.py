@@ -12,10 +12,9 @@ from biothings_client import get_client
 from config import logger
 
 from .cache import Cache
-from .common import _iter_string_values, _record_types, dict_entries, supports_description_enrichment
+from .common import _record_types, dict_entries, in_catalog, supports_description_enrichment
 
 _TAXA_CHUNK_SIZE = 1000
-_BIOTOOLS_CATALOG_NAME = "bio.tools"
 
 # taxid -> its ancestors' taxids
 LINEAGES = Cache("taxon_lineage", normalize=False)
@@ -28,18 +27,10 @@ def _client():
     return get_client("taxon")
 
 
-def _is_biotools_record(record):
-    return any(
-        value.strip().lower() == _BIOTOOLS_CATALOG_NAME
-        for catalog in dict_entries(record, "includedInDataCatalog")
-        for value in _iter_string_values(catalog.get("name"))
-    )
-
-
 def _should_annotate_lineage(record):
     """True for resource records, BioSample samples and bio.tools ComputationalTools."""
     return supports_description_enrichment(record) or (
-        "ComputationalTool" in _record_types(record) and _is_biotools_record(record)
+        "ComputationalTool" in _record_types(record) and in_catalog(record, "bio.tools")
     )
 
 

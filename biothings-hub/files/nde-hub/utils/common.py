@@ -162,6 +162,15 @@ def dict_entries(doc, field):
             yield entry
 
 
+def in_catalog(doc, name):
+    """True when an `includedInDataCatalog` entry, or its `name`, is `name` (lowercase), ignoring case and spaces."""
+    return any(
+        value.strip().lower() == name
+        for catalog in as_list(doc.get("includedInDataCatalog"))
+        for value in _iter_string_values(catalog.get("name") if isinstance(catalog, dict) else catalog)
+    )
+
+
 _MONTHS = {
     name: number
     for number, name in enumerate(
