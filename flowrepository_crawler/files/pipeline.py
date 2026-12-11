@@ -228,8 +228,13 @@ class FlowRepositoryItemProcessorPipeline:
             if funding.strip(string.punctuation + string.whitespace).casefold() not in NO_FUNDING:
                 output["funding"] = {"@type": "MonetaryGrant", "description": funding}
 
-        # pop unneeded values
-        item.pop("MIFlowCyt score:", None)
+        # A percentage, e.g. "100.00%"
+        if score := re.fullmatch(r"(\d+(?:\.\d+)?)%", item.pop("MIFlowCyt score:", "")):
+            output["aggregateRating"] = {
+                "@type": "AggregateRating",
+                "ratingValue": float(score.group(1)),
+                "reviewAspect": "MIFlowCyt score",
+            }
 
         if item:
             logger.warning("Haven't parsed all keys in flowrepo_crawler: " + ", ".join(item.keys()))

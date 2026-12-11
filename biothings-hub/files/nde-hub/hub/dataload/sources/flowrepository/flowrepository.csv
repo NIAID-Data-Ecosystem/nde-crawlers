@@ -1,6 +1,7 @@
 source_property,nde_property
 Repository ID:,identifier
 Experiment Name:,name
+MIFlowCyt score:,aggregateRating.ratingValue
 Primary researcher:,author.name
 PI/manager:,author.name
 Uploaded by:,author.name
