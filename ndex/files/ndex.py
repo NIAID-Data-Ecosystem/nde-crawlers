@@ -389,6 +389,14 @@ def process_networks(networks, valid_network_ids):
         if health_condition_list:
             output["healthCondition"] = health_condition_list
 
+        sample = {"@type": "Sample"}
+        if tissue := get_value("tissue"):
+            sample["anatomicalStructure"] = [{"@type": "DefinedTerm", "name": tissue.strip()}]
+        if cell := get_value("Cell"):
+            sample["cellType"] = [{"@type": "DefinedTerm", "name": n.strip()} for n in strip_html_tags(cell).split(",")]
+        if len(sample) > 1:
+            output["sample"] = sample
+
         species_list = []
         seen_species = set()
         for field in ["organism", "species", "idmapper.species", "species_common_name", "ORGANISM"]:
