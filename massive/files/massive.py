@@ -369,24 +369,12 @@ def _split_identifier_values(value):
     return [part.strip() for part in value.split() if part.strip()]
 
 
-def _unique_identifiers(identifiers):
-    unique = []
-    seen = set()
-    for identifier in identifiers:
-        key = identifier.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(identifier)
-    return unique
-
-
 def _get_px_accessions(item):
     accessions = _split_identifier_values(item.get("px"))
     for annotation in item.get("annotations") or []:
         if annotation.get("name") == "px_accession":
             accessions.extend(_split_identifier_values(annotation.get("value")))
-    return _unique_identifiers(accessions)
+    return _unique(accessions)
 
 
 def _repair_text(value):
@@ -551,8 +539,6 @@ def map_publications(publications):
             citation["citation"] = reference
             if doi := DOI.search(reference):
                 citation["doi"] = doi.group(0).rstrip(".,;:)]}'")
-        if abstract := _text(publication.get("abstract")):
-            citation["abstract"] = abstract
         if "name" in citation or "citation" in citation:
             citations.append(citation)
 
@@ -584,7 +570,7 @@ def parse_dataset_row(
     }
 
     if px_accessions := _get_px_accessions(item):
-        output["identifier"] = _unique_identifiers([identifier] + px_accessions)
+        output["identifier"] = _unique([identifier] + px_accessions)
 
     doi = item.get("doi")
     license_url = item.get("license")
@@ -615,8 +601,6 @@ def parse_dataset_row(
 
     if title := item.get("title"):
         output["name"] = title
-
-    # "site" names the ProteoSAFe server (massive.ucsd.edu), not a publisher, so it isn't mapped.
 
     if description := item.get("description"):
         if description != "null":
