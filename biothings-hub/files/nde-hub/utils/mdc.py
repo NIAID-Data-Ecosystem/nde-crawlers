@@ -54,7 +54,6 @@ EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 CROSSREF_URL = "https://api.crossref.org/works"
 _TOOL = "nde-hub"
 
-_DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 _DOI = re.compile(r"10\.\d{4,9}/\S+")
 # Version suffixes, stripped on both sides so any version of a dataset matches.
 _VERSIONED = (
@@ -121,12 +120,10 @@ def kept_links(rows, counts):
 # Matching
 # ---------------------------------------------------------------------------
 def normalize_id(value):
-    """`value` casefolded, without a `doi:` or doi.org prefix; None if empty."""
+    """`value` as `article_ids.normalize_doi` gives it; an int as its digits."""
     if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
-    if not isinstance(value, str):
-        return None
-    return _DOI_PREFIX.sub("", value.strip()).casefold() or None
+    return article_ids.normalize_doi(value)
 
 
 def version_base(key):
