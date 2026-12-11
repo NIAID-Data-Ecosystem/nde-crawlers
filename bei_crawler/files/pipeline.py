@@ -155,9 +155,10 @@ class BeiItemProcessorPipeline:
         if description := item.get("Additional Information:"):
             insert_value(output, "description", description, extend=True)
 
-        if description := item.get("Ownership statement:"):
-            usage_info = output.setdefault("usageInfo", {"@type": "CreativeWork"})
-            insert_value(usage_info, "description", description, extend=True)
+        for label in ("Ownership statement:", "Patents or other restrictions:", "Disclaimers:"):
+            if description := item.get(label):
+                usage_info = output.setdefault("usageInfo", {"@type": "CreativeWork"})
+                insert_value(usage_info, "description", description, extend=True)
 
         if additional_property := item.get("Insert Size:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Insert Size", "value": additional_property})
@@ -174,14 +175,6 @@ class BeiItemProcessorPipeline:
 
         if additional_property := item.get("Thawing and Growth:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Thawing and Growth", "value": additional_property})
-
-        if description := item.get("Patents or other restrictions:"):
-            usage_info = output.setdefault("usageInfo", {"@type": "CreativeWork"})
-            insert_value(usage_info, "description", description, extend=True)
-
-        if description := item.get("Disclaimers:"):
-            usage_info = output.setdefault("usageInfo", {"@type": "CreativeWork"})
-            insert_value(usage_info, "description", description, extend=True)
 
         if additional_property := item.get("SubTaxon:"):
             insert_value(output.setdefault("species", {}), "additionalProperty", {"@type": "PropertyValue", "name": "SubTaxon", "value": additional_property})
