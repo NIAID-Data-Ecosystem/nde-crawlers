@@ -34,6 +34,8 @@ GATEWAY = f"{BASE_URL}/gateway/repository-api/dash/public"
 # The most datasets /explore/dataset lists on one page.
 PAGE_SIZE = 100
 MAX_RELATED = 100
+# The share of the listed datasets that may give no record (no details, or a failed request).
+MAX_MISSING = 0.01
 CATALOG_NAME = "NICHD Data and Specimen Hub (NICHD DASH)"
 
 DATASET_ITEM = re.compile(
@@ -397,3 +399,6 @@ def parse():
         logger.info("Study %s of %s (%s): %s datasets", study_number, len(by_study), study_id, len(records))
 
     logger.info("Finished parsing. Total datasets: %s", count)
+    # Raising here discards this crawl's file, and the hub keeps the last one.
+    if (missing := len(dataset_studies) - count) > MAX_MISSING * len(dataset_studies):
+        raise RuntimeError(f"{missing} of the {len(dataset_studies)} listed datasets gave no record")
