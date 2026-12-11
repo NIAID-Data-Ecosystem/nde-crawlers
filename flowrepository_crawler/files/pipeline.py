@@ -44,7 +44,7 @@ class FlowRepositoryItemProcessorPipeline:
     def match(self, authors, author_name, role):
         for author in authors:
             if author["name"] == author_name:
-                author.setdefault("role", []).append(role)
+                author["role"].append(role)
                 return authors
         authors.append({"@type": "Person", "name": author_name, "role": [role]})
 
@@ -55,7 +55,7 @@ class FlowRepositoryItemProcessorPipeline:
         url = item.pop("url")
         updated_at = item.pop("updated_at", None)
         download_url = item.pop("download_url", None)
-        journals = item.pop("journals", None) or []
+        journals = item.pop("journals")
         # convert keys that are not organizations or manuscripts
         for key, value in item.items():
             if key != "Organizations:" and key != "Manuscripts:":
@@ -134,7 +134,7 @@ class FlowRepositoryItemProcessorPipeline:
 
         # One role stays a string
         for author in authors:
-            if len(author.get("role", [])) == 1:
+            if len(author["role"]) == 1:
                 author["role"] = author["role"][0]
 
         if authors:
@@ -209,7 +209,7 @@ class FlowRepositoryItemProcessorPipeline:
                 output["pmids"] = pmids
 
         # Records with a PMID or PMC id get their citation from PubMed in the hub
-        if journals and not output.get("pmids") and not output.get("pmcs"):
+        if journals and not manuscripts:
             output["citation"] = [{"@type": "ScholarlyArticle", "journalName": journal} for journal in journals]
 
         # format the description
