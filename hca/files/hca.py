@@ -11,6 +11,7 @@ logger = logging.getLogger("nde-logger")
 PROJECT_UUID_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])")
 # e.g. "Illumina NovaSeq 6000 (EFO:0008637)"
 INSTRUMENT_EFO_RE = re.compile(r"([^(),]+) \((EFO:\d+)\)")
+SAMPLE_ENTITY_TYPES = {"specimens": "specimen", "cellLines": "cell line", "organoids": "organoid"}
 
 
 def format_uuid(value):
@@ -242,9 +243,12 @@ def parse():
                 if len(usage_info) > 1:
                     output["usageInfo"] = usage_info
 
+            sample_types = []
             if samples := metadata.get("samples"):
                 keywords = []
                 for sample in samples:
+                    for entity_type in sample.get("sampleEntityType") or []:
+                        sample_types.append(SAMPLE_ENTITY_TYPES.get(entity_type, entity_type))
                     if eff_organs := sample.get("effectiveOrgan"):
                         for eff_organ in eff_organs:
                             if eff_organ is not None:
@@ -322,7 +326,6 @@ def parse():
 
             techniques = []
             instruments = []
-            sample_types = []
             for protocol in metadata.get("protocols") or []:
                 for technique in protocol.get("libraryConstructionApproach") or []:
                     if technique is not None and technique not in techniques:

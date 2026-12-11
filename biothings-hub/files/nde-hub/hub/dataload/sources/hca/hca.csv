@@ -33,3 +33,4 @@ donorCount,sample.aggregateElement.sampleQuantity
 estimatedCellCount,sample.aggregateElement.sampleQuantity
 instrumentManufacturerModel,sample.aggregateElement.instrument
 nucleicAcidSource,sample.aggregateElement.sampleType
+sampleEntityType,sample.aggregateElement.sampleType
