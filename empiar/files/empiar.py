@@ -210,8 +210,6 @@ EXPERIMENT_MAPPINGS = {
 # such entry so far holds electron microscopy images (micrographs, tilt series,
 # particles), so it gets the same generic term as an EMDB-linked entry.
 EXPERIMENT_MAPPINGS["Exception"] = EXPERIMENT_MAPPINGS["EMDB"]
-# Experiment types that are not a technique, so not a keyword either.
-NON_TECHNIQUE_TYPES = {"Exception"}
 
 # EMPIAR's FAQ: "All data in EMPIAR is freely and publicly available to the
 # global community under the CC0 license."
@@ -641,7 +639,7 @@ def _citation_from_record(raw_citation):
     if title := _clean_text(raw_citation.get("title")):
         citation["name"] = title
     # Some citation DOIs come as "doi:10.7554/eLife.00461".
-    doi = re.sub(r"^(doi:|https?://(dx\.)?doi\.org/)", "", _clean_text(raw_citation.get("doi")) or "", flags=re.I)
+    doi = re.sub(r"^doi:", "", _clean_text(raw_citation.get("doi")) or "", flags=re.I)
     if doi := _clean_text(doi):
         citation["doi"] = doi
         citation["identifier"] = doi
@@ -792,12 +790,11 @@ def _segmentations(record, download_url):
                 continue
             part = {
                 "@type": "CreativeWork",
-                "name": _clean_text(segmentation.get("description")) or path.rsplit("/", 1)[-1],
+                "name": _clean_text(segmentation.get("description")),
                 "identifier": path,
                 "url": f"{download_url.rstrip('/')}/{path}",
             }
-            if part not in parts:
-                parts.append(part)
+            parts.append(part)
     return parts
 
 
@@ -915,7 +912,7 @@ def parse(ids: Iterable[str] | None = None):
 
         keywords = []
         for key in ("experiment_type", "scale"):
-            if (value := _clean_text(record.get(key))) and value not in NON_TECHNIQUE_TYPES:
+            if (value := _clean_text(record.get(key))) and value != "Exception":
                 keywords.append(value)
         for image_set in _as_list(record.get("imagesets")):
             if isinstance(image_set, dict) and (category := _clean_text(image_set.get("category"))):
