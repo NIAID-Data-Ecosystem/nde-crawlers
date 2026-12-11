@@ -149,6 +149,8 @@ def parse():
                 output["name"] = name
             if description := metadata.get("description"):
                 output["description"] = description
+            if method := metadata.get("method"):
+                output["isBasedOn"] = {"@type": "CreativeWork", "name": "Protocol", "description": method}
             if contributors := metadata.get("contributors"):
                 authors = []
                 for contributor in contributors:
