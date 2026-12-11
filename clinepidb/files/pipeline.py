@@ -138,7 +138,7 @@ def _split_csv(value):
         return parts
     if not isinstance(value, str):
         value = str(value)
-    return [part.strip() for part in value.split(",") if part and part.strip()]
+    return [re.sub(r"^and\s+", "", part.strip()) for part in value.split(",") if part and part.strip()]
 
 
 def _coerce_int(value):
