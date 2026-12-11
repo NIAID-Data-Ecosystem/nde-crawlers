@@ -16,15 +16,9 @@ def is_niaid(funder):
     """Whether a funding entry's funder is NIAID, by its ROR or CrossRef id or its name."""
     if not isinstance(funder, dict):
         return False
-    identifiers = " ".join(str(funder.get(key) or "") for key in ("identifier", "url"))
-    if any(niaid_id in identifiers for niaid_id in NIAID_IDS):
+    if any(niaid_id in str(funder.get("identifier") or "") for niaid_id in NIAID_IDS):
         return True
-    names = [funder.get("name"), *as_list(funder.get("alternateName"))]
-    return any(
-        NIAID_NAME.search(" ".join(str(name).replace("&", "and").split()).casefold())
-        for name in names
-        if name
-    )
+    return bool(NIAID_NAME.search(str(funder.get("name") or "").casefold()))
 
 
 class PDB_Uploader(NDESourceUploader):

@@ -214,17 +214,11 @@ def getPDBmetadata(id, summary=None):
         raw_data = resp.json()
 
         today = date.today().strftime("%Y-%m-%d")
-        url = f"https://www.rcsb.org/structure/{raw_data['rcsb_id']}"
+        url = STRUCTURE_URL.format(raw_data["rcsb_id"])
 
         md = {
             "@type": "Dataset",
-            "includedInDataCatalog": {
-                "@type": "DataCatalog",
-                "archivedAt": url,
-                "name": "Protein Data Bank (PDB)",
-                "url": "https://www.rcsb.org/",
-                "versionDate": date.today().isoformat(),
-            },
+            "includedInDataCatalog": {**PDB_CATALOG, "archivedAt": url, "versionDate": date.today().isoformat()},
             "license": "https://creativecommons.org/publicdomain/zero/1.0/",
             "conditionsOfAccess": "Open",
             "usageInfo": {"@type": "CreativeWork", "url": "https://www.rcsb.org/pages/policies"},
@@ -416,10 +410,9 @@ def getPDBmetadata(id, summary=None):
         if molecules := getMolecules(summary):
             known = {keyword.casefold() for keyword in md.get("keywords", [])}
             md["keywords"] = [*md.get("keywords", []), *(name for name in molecules if name.casefold() not in known)]
-        # Integrative structures have no exptl block. Integrative modeling is an
-        # analysis technique rather than a measurement, so it is a keyword.
+        # Integrative modeling is an analysis technique rather than a measurement, so it is a keyword.
         method = raw_data.get("rcsb_entry_info", {}).get("experimental_method")
-        if not raw_data.get("exptl") and method == "Integrative":
+        if method == "Integrative":
             md["keywords"] = [*md.get("keywords", []), "Integrative modeling"]
         if credit_text := getCreditText(raw_data, pdb_database, md["doi"]):
             md["creditText"] = credit_text
@@ -651,7 +644,7 @@ def getCreditText(raw_data, pdb_database, entry_doi):
     extended_id = pdb_database.get("pdbx_database_accession") or f"pdb_0000{rcsb_id.lower()}"
     primary = next((c for c in raw_data.get("citation", []) if c.get("id") == "primary"), {})
     journal = str(primary.get("rcsb_journal_abbrev") or primary.get("journal_abbrev") or "").strip()
-    title = str(primary.get("title") or raw_data.get("struct", {}).get("title") or "").strip().rstrip(".")
+    title = str(primary.get("title") or raw_data["struct"]["title"]).strip().rstrip(".")
 
     if journal and journal.casefold() != "to be published" and primary.get("year"):
         authors = ", ".join(_initials_first(author) for author in primary.get("rcsb_authors") or [])
@@ -665,10 +658,8 @@ def getCreditText(raw_data, pdb_database, entry_doi):
         return text
 
     # Without a publication RCSB cites the entry's own title.
-    title = str(raw_data.get("struct", {}).get("title") or title).strip().rstrip(".")
-    deposited = str(raw_data.get("rcsb_accession_info", {}).get("deposit_date") or "")[:10]
-    if not deposited:
-        return None
+    title = raw_data["struct"]["title"].strip().rstrip(".")
+    deposited = raw_data["rcsb_accession_info"]["deposit_date"][:10]
     authors = ", ".join(
         _initials_first(author["name"]) for author in raw_data.get("audit_author", []) if author.get("name")
     )
@@ -679,18 +670,13 @@ def getCreditText(raw_data, pdb_database, entry_doi):
 
 
 def getSample(raw_data):
-    """The specimen the structure was determined from, as a Sample.
-
-    sampleState follows the experimental method (crystalline, vitrified or in
-    solution); an EM specimen gives its concentration (mg/mL), aggregation state
-    and preparation; a crystal gives its growth method.
-    """
+    """The specimen the structure was determined from, as a Sample."""
     sample = {"@type": "Sample"}
 
     states = [state for exptl in raw_data.get("exptl", []) for state in SAMPLE_STATES.get(exptl.get("method"), ())]
     if raw_data.get("exptl_crystal"):
         states.append("crystalline")
-    specimens = [specimen for specimen in raw_data.get("em_specimen") or [] if isinstance(specimen, dict)]
+    specimens = raw_data.get("em_specimen") or []
     if any(str(specimen.get("vitrification_applied") or "").upper() == "YES" for specimen in specimens):
         states.append("vitrified")
     if states:
@@ -705,10 +691,8 @@ def getSample(raw_data):
     if quantities:
         sample["sampleQuantity"] = quantities[0] if len(quantities) == 1 else quantities
 
-    experiments = raw_data.get("em_experiment") or []
-    for experiment in experiments if isinstance(experiments, list) else [experiments]:
-        if state := str(experiment.get("aggregation_state") or "").strip():
-            sample["sampleType"] = {"@type": "DefinedTerm", "name": AGGREGATION_STATES.get(state, state.lower())}
+    if state := str((raw_data.get("em_experiment") or {}).get("aggregation_state") or "").strip():
+        sample["sampleType"] = {"@type": "DefinedTerm", "name": AGGREGATION_STATES.get(state, state.lower())}
 
     # Specimen preparation: how the crystals were grown, or what was done to the EM specimen.
     processes = [str(grow.get("method") or "").strip().lower() for grow in raw_data.get("exptl_crystal_grow") or []]
