@@ -245,6 +245,8 @@ class FlowRepositoryItemProcessorPipeline:
             output["aggregateRating"] = {
                 "@type": "AggregateRating",
                 "ratingValue": float(score.group(1)),
+                "bestRating": 100,
+                "worstRating": 0,
                 "reviewAspect": "MIFlowCyt score",
             }
 
