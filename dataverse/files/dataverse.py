@@ -2,7 +2,6 @@ import datetime
 import html
 import json
 import logging
-import math
 import os
 import re
 import sqlite3
@@ -40,21 +39,13 @@ def unescape(value):
     return CHARREF.sub(lambda match: html.unescape(match.group()), value)
 
 
-def format_size(size_bytes):
-    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
-    try:
-        size = float(size_bytes)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(size) or size <= 0:
-        return None
-    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
-        if size < 1000 or unit == "PB":
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
             break
         size /= 1000
-    if unit == "bytes":
-        return f"{int(size)} bytes"
-    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 class Dataverse(NDEDatabase):
@@ -352,34 +343,14 @@ class Dataverse(NDEDatabase):
 
         return dates
 
-    @staticmethod
-    def _extract_funding_from_dataverse_json(dv_json):
+    @classmethod
+    def _extract_funding_from_dataverse_json(cls, dv_json):
         """Extract funding info from the grantNumber fields of a dataverse_json export.
 
         Returns a list of funding dicts (Schema.org Grant-style), or an empty list.
         """
-        if not isinstance(dv_json, dict):
-            return []
-
-        version = dv_json.get("datasetVersion", {})
-        if not isinstance(version, dict):
-            return []
-
-        metadata_blocks = version.get("metadataBlocks", {})
-        citation = metadata_blocks.get("citation", {}) if isinstance(metadata_blocks, dict) else {}
-        fields = citation.get("fields", []) if isinstance(citation, dict) else []
-
-        grant_field = None
-        for field in fields:
-            if isinstance(field, dict) and field.get("typeName") == "grantNumber":
-                grant_field = field
-                break
-
-        if not grant_field or not isinstance(grant_field.get("value"), list):
-            return []
-
         funding = []
-        for grant in grant_field["value"]:
+        for grant in cls._dataverse_json_fields(dv_json).get("grantNumber") or []:
             if not isinstance(grant, dict):
                 continue
 
@@ -405,11 +376,8 @@ class Dataverse(NDEDatabase):
             if isinstance(grant_number, dict) and grant_number.get("value"):
                 entry["identifier"] = grant_number["value"]
 
-            if funder:
-                entry["funder"] = funder
-
-            if entry:
-                funding.append(entry)
+            entry["funder"] = funder
+            funding.append(entry)
 
         return funding
 
@@ -1217,8 +1185,8 @@ class Dataverse(NDEDatabase):
                                 data_dict["contentUrl"] = data_dict.pop("identifier")
                             # the export's contentSize is the file size in bytes
                             if "contentSize" in data_dict:
-                                if size := format_size(data_dict.pop("contentSize")):
-                                    data_dict["contentSize"] = size
+                                if size := data_dict.pop("contentSize"):
+                                    data_dict["contentSize"] = format_size(size)
                             if "description" in data_dict and "https://" in data_dict["description"]:
                                 data_dict.pop("description")
 
@@ -1309,17 +1277,6 @@ class Dataverse(NDEDatabase):
                             "name": dataset.pop("name_of_dataverse"),
                         }
 
-                    if "subjects" in dataset:
-                        if not dataset["subjects"]:
-                            pass
-                        elif len(dataset["subjects"]) > 1:
-                            dataset["topicCategory"] = []
-                            for subject in dataset["subjects"]:
-                                dataset["topicCategory"].append({"@type": "DefinedTerm", "description": subject})
-                        else:
-                            dataset["topicCategory"] = {"@type": "DefinedTerm", "description": dataset["subjects"][0]}
-                        dataset.pop("subjects")
-
                     if "keywords" in dataset:
                         if keywords := self._values(dataset.pop("keywords")):
                             dataset["keywords"] = keywords
@@ -1360,7 +1317,7 @@ class Dataverse(NDEDatabase):
                         "majorVersion",
                         "producers",
                         "relatedMaterial",
-                        "topicCategory",
+                        "subjects",
                         "publisher",
                         "citationHtml",
                         "storageIdentifier",
