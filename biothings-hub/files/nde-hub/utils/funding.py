@@ -441,6 +441,5 @@ def _build_employees(program_officers):
             employee["familyName"] = last_name
         if first_name and last_name:
             employee["name"] = f"{first_name} {last_name}"
-        # Program officers' e-mail addresses are left out, as authors' are.
         employees.append(employee)
     return employees

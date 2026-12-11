@@ -394,7 +394,6 @@ class CeirrItemProcessorPipeline:
             insert_value(output, "isPartOf", {"@type": "CreativeWork", "identifier": study_id})
 
     def add_contributors(self, output, item):
-        # The contact's e-mail address is left out.
         contact_name = clean_value(item.get("contact_name"))
         institution = clean_value(item.get("contributing_institution"))
         if contact_name:

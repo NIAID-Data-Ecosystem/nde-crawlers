@@ -272,9 +272,6 @@ class Figshare(NDEDatabase):
             if (issued := metadata.get("issued")) and not str(issued[0]).startswith(NO_DATE):
                 output["datePublished"] = issued[0]
 
-            # Each sponsor pairs with the grant number at its position. A user-entered
-            # sponsor has grant number "0" and may itself be a grant number or a statement
-            # that there was no funding.
             if fundings := map_funding(metadata.get("sponsor") or [], metadata.get("grantnumber") or []):
                 output["funding"] = fundings[0] if len(fundings) == 1 else fundings
 
