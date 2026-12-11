@@ -418,6 +418,12 @@ class Dataverse(NDEDatabase):
             output["inLanguage"] = [{"@type": "Language", "name": language} for language in languages]
         if alternate_names := cls._values(fields.get("alternativeTitle")):
             output["alternateName"] = alternate_names
+        # added to identifier after the DOI
+        other_ids = cls._values([cls._subfield(other_id, "otherIdValue") for other_id in fields.get("otherId") or []])
+        if other_ids:
+            output["otherId"] = other_ids
+            if nctids := [value.upper() for value in other_ids if re.fullmatch(r"NCT\d{8}", value, re.IGNORECASE)]:
+                output["nctid"] = nctids
 
         # a restricted file needs an approved request; a dataset with any is Restricted
         if files := dv_json.get("datasetVersion", {}).get("files"):
@@ -947,6 +953,8 @@ class Dataverse(NDEDatabase):
                         .replace("http://doi.org/", "")
                         .replace("doi:", "")
                     )
+                    if other_ids := dataset.pop("otherId", None):
+                        dataset["identifier"] = [dataset["identifier"], *other_ids]
                     # Handle-based datasets (hdl:11272.1/AB2/OCZYSQ) get the same Dataverse_ prefix as DOIs.
                     dataset["_id"] = (
                         dataset.get("doi", "")
@@ -1015,6 +1023,9 @@ class Dataverse(NDEDatabase):
                         dataset["funding"] = {"@type": "MonetaryGrant", "funder": dataset.pop("funder")}
                         for data_dict in dataset["funding"]["funder"]:
                             data_dict.setdefault("@type", "Organization")
+                            # the export names a funder by its ROR URL
+                            if str(data_dict.get("name", "")).startswith("http"):
+                                data_dict["identifier"] = data_dict.pop("name")
                     elif "funder" in dataset and "funding" in dataset:
                         # funding already set (e.g. from dataverse_json); drop raw funder
                         dataset.pop("funder", None)
