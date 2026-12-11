@@ -36,3 +36,4 @@ nucleicAcidSource,sample.aggregateElement.sampleType
 sampleEntityType,sample.aggregateElement.sampleType
 tissueAtlas,isPartOf.name
 bionetworkName,isPartOf.name
+donorOrganisms.disease,sample.aggregateElement.associatedPhenotype

@@ -300,8 +300,14 @@ def parse():
                 sexes = []
                 stages = []
                 donor_count = 0
+                # donor diseases other than the specimen diseases in healthCondition
+                health_condition_names = [term["name"] for term in output.get("healthCondition", [])]
+                phenotypes = []
                 for donor_organism in donor_organisms:
                     donor_count += donor_organism.get("donorCount") or 0
+                    for disease in donor_organism.get("disease") or []:
+                        if disease not in (None, "normal", *health_condition_names, *phenotypes):
+                            phenotypes.append(disease)
                     for single_species in donor_organism.get("genusSpecies") or []:
                         term = {"@type": "DefinedTerm", "name": single_species}
                         if single_species is not None and term not in species_list:
@@ -324,6 +330,10 @@ def parse():
                     aggregate_element.setdefault("sampleQuantity", []).append(
                         {"@type": "QuantitativeValue", "value": donor_count, "unitText": "donors"}
                     )
+                if len(phenotypes):
+                    aggregate_element["associatedPhenotype"] = [
+                        {"@type": "DefinedTerm", "name": phenotype} for phenotype in phenotypes
+                    ]
 
             cell_types = []
             for cell_suspension in metadata.get("cellSuspensions") or []:
