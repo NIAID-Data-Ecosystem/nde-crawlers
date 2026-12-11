@@ -1,7 +1,6 @@
 import datetime
 import json
 import logging
-import math
 import re
 
 import ndex2.client as nc
@@ -152,10 +151,9 @@ def get_valid_network_ids():
                 network_set = {
                     "@type": "CreativeWork",
                     "identifier": network_set_id,
+                    "name": data["name"],
                     "url": f"https://www.ndexbio.org/folders/{network_set_id}",
                 }
-                if set_name := data.get("name"):
-                    network_set["name"] = set_name
                 for network_id in data.get("networks", []):
                     valid_networks[network_id] = network_set
                 logger.info(f"Fetched {len(data.get('networks', []))} networks from {url}")
@@ -172,21 +170,13 @@ def strip_html_tags(text: str) -> str:
     return re.sub(r"<[^>]*>", "", text)
 
 
-def format_size(size_bytes):
-    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
-    try:
-        size = float(size_bytes)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(size) or size <= 0:
-        return None
-    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
-        if size < 1000 or unit == "PB":
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1000 or unit == "GB":
             break
         size /= 1000
-    if unit == "bytes":
-        return f"{int(size)} bytes"
-    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def process_reference(ref: str) -> tuple:
@@ -277,7 +267,7 @@ def process_networks(networks, valid_network_ids):
         list_properties = {
             prop["predicateString"].lower()
             for prop in raw_network.get("properties", [])
-            if str(prop.get("dataType", "")).startswith("list_of_")
+            if prop["dataType"].startswith("list_of_")
         }
 
         def get_value(*keys):
@@ -345,33 +335,26 @@ def process_networks(networks, valid_network_ids):
             if properties_visibility is False:
                 output["conditionsOfAccess"] = "Open"
 
-        # cxFileSize/cx2FileSize match the downloads for networks without cxFormat. For cxFormat "cx2"
-        # networks they are often stale upload-time sizes, and the accurate ones can't be told apart.
-        sizes_match_downloads = not get_value("cxFormat")
-        cx_distribution = {
-            "@type": "DataDownload",
-            "contentUrl": f"https://www.ndexbio.org/v2/network/{external_id}",
-            "encodingFormat": "cx",
-        }
-        if sizes_match_downloads and (cx_file_size := format_size(get_value("cxFileSize"))):
-            cx_distribution["contentSize"] = cx_file_size
-        cx2_distribution = {
-            "@type": "DataDownload",
-            "contentUrl": f"https://www.ndexbio.org/v3/networks/{external_id}",
-            "encodingFormat": "cx2",
-        }
-        if sizes_match_downloads and (cx2_file_size := format_size(get_value("cx2FileSize"))):
-            cx2_distribution["contentSize"] = cx2_file_size
-        output["distribution"] = [cx_distribution, cx2_distribution]
+        output["distribution"] = []
+        for encoding, path, size_key in (("cx", "v2/network", "cxFileSize"), ("cx2", "v3/networks", "cx2FileSize")):
+            download = {
+                "@type": "DataDownload",
+                "contentUrl": f"https://www.ndexbio.org/{path}/{external_id}",
+                "encodingFormat": encoding,
+            }
+            # the sizes match the downloads only for networks without cxFormat
+            if not get_value("cxFormat") and (size := get_value(size_key)):
+                download["contentSize"] = format_size(size)
+            output["distribution"].append(download)
 
         if network_set := valid_network_ids.get(external_id):
-            output["isPartOf"] = dict(network_set)
+            output["isPartOf"] = network_set
 
         author_name = get_value("author", "rightsHolder", "owner", "bel:author", "Author")
         if author_name in owner_authors:
             output["author"] = owner_authors[author_name]
         # some account names (owner) are personal e-mail addresses
-        elif author_name and not re.fullmatch(r"\S+@\S+\.\S+", author_name.strip()):
+        elif author_name and not re.fullmatch(r"\S+@\S+\.\S+", author_name):
             output["author"] = {"@type": "Person", "name": strip_html_tags(author_name)}
 
         health_condition_list = []
@@ -458,13 +441,8 @@ def process_networks(networks, valid_network_ids):
 
         for field in fields:
             if value := get_value(field):
-                if isinstance(value, str) and field.lower() in list_properties:
-                    try:
-                        decoded = json.loads(value)
-                    except ValueError:
-                        decoded = None
-                    if isinstance(decoded, list):
-                        value = [str(item) for item in decoded]
+                if field.lower() in list_properties:
+                    value = [str(item) for item in json.loads(value)]
                 values = value if isinstance(value, list) else [value]
                 for raw in values:
                     for kw in split_and_clean(raw):
