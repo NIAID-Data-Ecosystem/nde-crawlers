@@ -48,6 +48,20 @@ def format_size(size):
     return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
+def period_date(value):
+    """A time period's start or end as YYYY, YYYY-MM or YYYY-MM-DD, or None. The index maps both as dates,
+    and Dataverse also takes text such as "[1688?]" and "0100 BC"."""
+    match = re.fullmatch(r"(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", (value or "").strip())
+    if not match:
+        return None
+    year, month, day = match.groups()
+    try:
+        datetime.date(int(year), int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+    return "-".join(part.zfill(2) for part in (year, month, day) if part)
+
+
 class Dataverse(NDEDatabase):
     SQL_DB = "dataverse.db"
     EXPIRE = datetime.timedelta(days=90)
@@ -334,10 +348,10 @@ class Dataverse(NDEDatabase):
         """A TemporalInterval from a schema.org export period, "start/end" (either part may be empty)"""
         start, _, end = period.partition("/")
         interval = {"@type": "TemporalInterval"}
-        if start.strip():
-            interval["startDate"] = start.strip()
-        if end.strip():
-            interval["endDate"] = end.strip()
+        if start_date := period_date(start):
+            interval["startDate"] = start_date
+        if end_date := period_date(end):
+            interval["endDate"] = end_date
         return interval
 
     @staticmethod
@@ -403,9 +417,9 @@ class Dataverse(NDEDatabase):
         ):
             for period in fields.get(field) or []:
                 interval = {"@type": "TemporalInterval"}
-                if start_date := cls._subfield(period, start):
+                if start_date := period_date(cls._subfield(period, start)):
                     interval["startDate"] = start_date
-                if end_date := cls._subfield(period, end):
+                if end_date := period_date(cls._subfield(period, end)):
                     interval["endDate"] = end_date
                 if len(interval) > 1:
                     if temporal_type:
