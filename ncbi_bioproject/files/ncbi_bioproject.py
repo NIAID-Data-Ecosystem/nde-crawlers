@@ -35,8 +35,8 @@ RELEVANCE_KEYWORDS = {
     "ModelOrganism": "model organism",
 }
 # An umbrella project lists its members, which also point back to it with isPartOf.
-# Organism overview projects list every project of their organism (~100k for human),
-# so only umbrella (TopAdmin) links are used, and the list is capped.
+# Members also link their organism overview (TopSingle) project, so only umbrella
+# (TopAdmin) links are used. The list is capped: PRJNA28331 has ~3k members.
 MAX_PARTS = 1000
 
 # Global variable to cache summary data
@@ -349,8 +349,8 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
         if method_type := method.get("method_type"):
             output["measurementTechnique"] = {"@type": "DefinedTerm", "name": method_type.lstrip("e")}
 
-    # Extract species/organism information. Umbrella and organism overview
-    # projects name their organism directly under the project type.
+    # Extract species/organism information. Umbrella projects name their
+    # organism directly under the project type.
     organism = project_elem.find(".//ProjectTypeSubmission/Target/Organism")
     if organism is None:
         organism = project_elem.find("ProjectType/*/Organism")
@@ -448,7 +448,7 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
         if db == "ePubmed" and pub_id.isdigit():
             pmids.append(pub_id)
             continue
-        if db in ("ePMC", "ePubMedCentral") and pub_id:
+        if db == "ePMC" and pub_id:
             pmcs.append(pub_id if pub_id.upper().startswith("PMC") else f"PMC{pub_id}")
             continue
         citation = {"@type": "ScholarlyArticle"}

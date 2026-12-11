@@ -64,7 +64,6 @@ HOST_TAGS = ("host", "host_scientific_name")
 # A library's source (GENOMIC, TRANSCRIPTOMIC, ...) and selection (RANDOM, PCR, cDNA, ...), enumerated
 # values that the hub's measurementTechnique lookup maps to ontology terms alongside its strategy.
 LIBRARY_TECHNIQUE_FIELDS = ("library_source", "library_selection")
-LIBRARY_PLACEHOLDERS = {"other", "unspecified"}
 # isolation_source is free text ("Stock", "Patient isolate"), so it is a keyword; a study
 # keeps at most this many. BioSample records carry each sample's own.
 MAX_ISOLATION_SOURCES = 50
@@ -431,7 +430,7 @@ class NCBI_SRA(NDEDatabase):
             logger.error(f"Error for {study_acc}: {e}")
             return (study_acc, json.dumps(None))
 
-    def read_live_studies(self, path="SRA_Accessions.tab"):
+    def read_live_studies(self):
         """The live STUDY rows of SRA_Accessions.tab.
 
         The file lists every SRA object (36 GB), so it is read in chunks and only the
@@ -441,7 +440,7 @@ class NCBI_SRA(NDEDatabase):
         studies = pd.concat(
             chunk[(chunk["Status"] == "live") & (chunk["Type"] == "STUDY")]
             for chunk in pd.read_csv(
-                path, sep="\t", usecols=STUDY_COLUMNS + ["Received", "Visibility"], chunksize=1_000_000
+                "SRA_Accessions.tab", sep="\t", usecols=STUDY_COLUMNS + ["Received", "Visibility"], chunksize=1_000_000
             )
         )
         self.study_access = dict(zip(studies["Accession"], zip(studies["Visibility"], studies["Received"])))
@@ -587,7 +586,7 @@ class NCBI_SRA(NDEDatabase):
                 if (file_url := run_metadata.get("sra_file_url")) and len(run_files) < MAX_RUN_FILES:
                     run_file = {
                         "@type": "DataDownload",
-                        "name": run_metadata.get("run") or file_url,
+                        "name": run_metadata.get("run"),
                         "contentUrl": file_url,
                     }
                     if size := file_size(run_metadata.get("sra_file_size")):
@@ -624,7 +623,7 @@ class NCBI_SRA(NDEDatabase):
                     value
                     for field in LIBRARY_TECHNIQUE_FIELDS
                     if (value := clean_attribute(run_metadata.get(field)))
-                    and value.casefold() not in LIBRARY_PLACEHOLDERS
+                    and value.casefold() != "other"
                 ]
                 for measurement_technique in techniques:
                     if measurement_technique and measurement_technique not in seen_measurements_techniques:
