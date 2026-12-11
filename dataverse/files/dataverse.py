@@ -1086,9 +1086,9 @@ class Dataverse(NDEDatabase):
                                 data_dict["encodingFormat"] = data_dict.pop("fileFormat")
                             if "identifier" in data_dict:
                                 data_dict["contentUrl"] = data_dict.pop("identifier")
-                            # the export's contentSize is the file size in bytes
+                            # the export's contentSize is the file size in bytes; a few files have 0 or -1
                             if "contentSize" in data_dict:
-                                if size := data_dict.pop("contentSize"):
+                                if (size := data_dict.pop("contentSize")) and size > 0:
                                     data_dict["contentSize"] = format_size(size)
                             if "description" in data_dict and "https://" in data_dict["description"]:
                                 data_dict.pop("description")
