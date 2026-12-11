@@ -45,6 +45,12 @@ def storage_temperature(text):
     return temperature
 
 
+def sample_quantity(text):
+    """QuantitativeValue for "contains [approximately] N mL/µL" in "Material Provided:"."""
+    if match := re.search(r"contains ((?:approximately )?(\d+(?:\.\d+)?) ?(mL|[µμ]L))", text):
+        return {"@type": "QuantitativeValue", "name": match[1], "value": float(match[2]), "unitText": match[3]}
+
+
 def publication(text):
     """Citation object for one citing publication."""
     if match := PMID_RE.search(text):
@@ -72,8 +78,21 @@ class BeiItemProcessorPipeline:
             },
             "conditionsOfAccess": "Restricted",
             "isAccessibleForFree": True,
-            "additionalType": "BioSample"
+            "additionalType": "BioSample",
+            "usageInfo": {
+                "@type": "CreativeWork",
+                "name": "BEI Resources Material Transfer Agreement",
+                "url": "https://www.beiresources.org/Register/RegistrationForms.aspx",
+            },
         }
+
+        if name := item.get("category"):
+            insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": name})
+
+        if links := item.get("ncbi_links"):
+            output["isRelatedTo"] = [
+                {"@type": "CreativeWork", "identifier": accession, "url": url} for url, accession in links.items()
+            ]
 
         if name := item.get("Organism:"):
             insert_value(output, "species", {"@type": "DefinedTerm", "name": name})
@@ -130,6 +149,8 @@ class BeiItemProcessorPipeline:
 
         if sample_state := item.get("Material Provided:"):
             insert_value(output, "sampleState", sample_state, extend=True)
+            if quantity := sample_quantity(sample_state):
+                insert_value(output, "sampleQuantity", quantity)
 
         if name := item.get("Manufacturer:"):
             insert_value(output, "author", {"@type": "Organization", "name": name})
@@ -156,8 +177,7 @@ class BeiItemProcessorPipeline:
 
         for label in ("Ownership statement:", "Patents or other restrictions:", "Disclaimers:"):
             if description := item.get(label):
-                usage_info = output.setdefault("usageInfo", {"@type": "CreativeWork"})
-                insert_value(usage_info, "description", description, extend=True)
+                insert_value(output["usageInfo"], "description", description, extend=True)
 
         if additional_property := item.get("Insert Size:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Insert Size", "value": additional_property})

@@ -146,6 +146,21 @@ class BeiSpider(scrapy.Spider):
         ):
             output["title"] = title[0]
 
+        # Catalog section, shown as "(Bacteria)".
+        if category := self.clean_texts(
+            [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTemplateName"])').get()]
+        ):
+            output["category"] = category[0].strip("() ")
+
+        # NCBI record links (GenBank, BioProject, BioSample, SRA); PubMed links are in publications.
+        links = {}
+        for a in response.xpath('//*[contains(@id, "ctl10_")]//a[contains(@href, "ncbi.nlm.nih.gov")]'):
+            url = a.xpath("@href").get().strip().rstrip("?").replace("http://", "https://", 1)
+            if "pubmed" not in url and (accession := a.xpath("normalize-space(.)").get()):
+                links.setdefault(url, accession)
+        if links:
+            output["ncbi_links"] = links
+
         cells = response.xpath('//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblPublicationsValue"]')
         if publications := [block for cell in cells for block in self.cell_blocks(cell)]:
             output["publications"] = publications
