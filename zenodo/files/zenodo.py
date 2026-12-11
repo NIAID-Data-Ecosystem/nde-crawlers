@@ -344,6 +344,8 @@ def build_doc(content, record_id, types, missing_types):
         orcid = creator.find(f"./{NS}nameIdentifier[@nameIdentifierScheme='ORCID']")
         if name is not None:
             author["name"] = name.text
+            if name.get("nameType") == "Organizational":
+                author["@type"] = "Organization"
         affiliations = []
         for affiliation in creator.findall(f"./{NS}affiliation"):
             # elasticsearch cannot index strings longer than 32766 chars
@@ -360,8 +362,6 @@ def build_doc(content, record_id, types, missing_types):
             author["identifier"] = orcid.text
         if role:
             author["role"] = ["contributor", role]
-            if name.get("nameType") == "Organizational":
-                author["@type"] = "Organization"
         output["author"].append(author)
 
     # license / conditionsOfAccess
