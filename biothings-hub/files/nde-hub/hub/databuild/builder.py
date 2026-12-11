@@ -14,6 +14,7 @@ DEGREES = re.compile(r",\s*(?:ph\.?\s?d|m\.?d|m\.?p\.?h|m\.?sc?|dr\.?\s?p\.?h|sc
 # An INSDC study accession (ENA ERP, SRA SRP, DDBJ DRP): the SRA crawler's records are ncbi_sra_<accession>.
 SRA_STUDY = re.compile(r"[EDS]RP\d+")
 BIOPROJECT_CATALOG = "NCBI BioProject"
+ACD_CATALOG = "accessclinicaldata@NIAID (ACD@NIAID)"
 
 
 def _as_list(value):
@@ -489,6 +490,29 @@ class NDEDataBuilder(builder.DataBuilder):
             delete_result.deleted_count,
         )
 
+    def nctid_deduplication(self, catalog, winning_catalog):
+        """Merge each record only `catalog` holds into the `winning_catalog` record with its nctid. The
+        `winning_catalog` record keeps its _id and wins the fields both have; the other record is deleted."""
+        collection = mongo.get_target_db()[self.target_backend.target_name]
+        query = {"includedInDataCatalog.name": catalog, "includedInDataCatalog.1": {"$exists": False}}
+        docs_by_nctid = {}
+        for doc in collection.find({**query, "nctid": {"$exists": True}}):
+            for nctid in _as_list(doc["nctid"]):
+                docs_by_nctid.setdefault(nctid, doc)
+        updates, merged_ids = [], set()
+        query = {"includedInDataCatalog.name": winning_catalog, "nctid": {"$in": list(docs_by_nctid)}}
+        for winning_doc in collection.find(query):
+            for nctid in _as_list(winning_doc["nctid"]):
+                if (doc := docs_by_nctid.get(nctid)) is not None and doc["_id"] not in merged_ids:
+                    winning_doc = merge_matched_docs(winning_doc, doc)
+                    merged_ids.add(doc["_id"])
+            updates.append(UpdateOne({"_id": winning_doc["_id"]}, {"$set": winning_doc}))
+        if updates:
+            collection.bulk_write(updates)
+        if merged_ids:
+            collection.delete_many({"_id": {"$in": list(merged_ids)}})
+        self.logger.info(f"Merged {len(merged_ids)} {catalog} records into {winning_catalog} records by nctid")
+
     def post_merge(self, source_names, batch_size, job_manager):
         duplicate = "zenodo"
         sources = ["dryad", "tycho"]
@@ -523,6 +547,12 @@ class NDEDataBuilder(builder.DataBuilder):
             keep_identifier_source_id=True,
             combine_fields=("author", "funding"),
         )
+
+        # ACD@NIAID's copy of a study that ImmPort or Vivli also holds is merged into their record, which wins.
+        self.identifier_deduplication(
+            ACD_CATALOG, ["Immunology Database and Analysis Portal (ImmPort)"], prefer_matching_catalog_doc=True
+        )
+        self.nctid_deduplication(ACD_CATALOG, "Vivli")
 
         if "empiar" in source_names:
             self.delete_unmerged_empiar_records()
