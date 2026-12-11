@@ -319,9 +319,6 @@ def map_study(study, samples=None):
     if study_tags := study.get("study_tags"):
         output["keywords"] = study_tags
 
-    # if owner := study.get('owner'):
-    #     print(owner)
-
     # The PI's mailto link is never kept, only its name.
     if pi := study.get("pi"):
         name = next(iter(_link_texts(pi)), "")

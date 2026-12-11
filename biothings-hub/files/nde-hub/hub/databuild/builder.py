@@ -65,7 +65,6 @@ def combine_entries(first, second, key):
 def merge_matched_docs(base_doc, provenance_doc, combine_fields=()):
     """Merge two records of one dataset: catalogs are combined, a field only one record has is kept,
     the base record wins the other fields, except `combine_fields`, whose entries are combined."""
-    before_merge = {field: copy.deepcopy(base_doc.get(field)) for field in combine_fields}
     merged_doc = merge_struct(
         base_doc,
         provenance_doc,
@@ -73,7 +72,7 @@ def merge_matched_docs(base_doc, provenance_doc, combine_fields=()):
         include=["includedInDataCatalog"],
     )
     for field in combine_fields:
-        if combined := combine_entries(before_merge[field], provenance_doc.get(field), COMBINE_KEYS[field]):
+        if combined := combine_entries(merged_doc.get(field), provenance_doc.get(field), COMBINE_KEYS[field]):
             merged_doc[field] = combined
     return merged_doc
 
