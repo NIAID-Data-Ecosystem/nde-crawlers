@@ -269,7 +269,7 @@ def get_collections():
 def get_publications():
     """The publications HuBMAP registered against the datasets they used, as citations, by dataset uuid."""
     by_dataset = {}
-    fields = ["uuid", "title", "publication_doi", "publication_url", "immediate_ancestor_ids"]
+    fields = ["title", "publication_doi", "publication_url", "immediate_ancestor_ids"]
     for publication in _search_sources("Publication", fields):
         citation = {"@type": "ScholarlyArticle"}
         if title := _first_text(publication.get("title")):
@@ -583,12 +583,7 @@ def _dataset_links(entries, titles):
 
 
 def _donor_conditions(donor):
-    """The donor's medical history and mechanism of injury, with HuBMAP's SNOMED CT codes.
-
-    The coded clinical data (`metadata.organ_donor_data` / `living_donor_data`) carry
-    each term's code; `mapped_metadata` has the same terms as names only, and is used
-    when a donor has no coded data.
-    """
+    """The donor's medical history and mechanism of injury, with HuBMAP's SNOMED CT codes."""
     if not isinstance(donor, dict):
         return []
     donor_metadata = donor.get("metadata") if isinstance(donor.get("metadata"), dict) else {}
@@ -599,17 +594,11 @@ def _donor_conditions(donor):
         if isinstance(item, dict)
         and str(item.get("grouping_concept_preferred_term") or "").strip().casefold() in CONDITION_GROUPS
     ]
-    if not items:
-        mapped = donor.get("mapped_metadata") if isinstance(donor.get("mapped_metadata"), dict) else {}
-        items = [{"preferred_term": name} for name in _ensure_list(mapped.get("medical_history"))] + [
-            {"preferred_term": name, "grouping_concept_preferred_term": MECHANISM_OF_INJURY}
-            for name in _ensure_list(mapped.get("mechanism_of_injury"))
-        ]
 
     conditions = []
     seen = set()
     for item in items:
-        name = _first_text(item.get("preferred_term")) or _first_text(item.get("data_value"))
+        name = _first_text(item.get("preferred_term"))
         if not name or str(name).casefold() in seen:
             continue
         seen.add(str(name).casefold())
@@ -956,7 +945,6 @@ def parse_datasets(datasets, collections=None, publications=None):
             },
             "@type": "Dataset",
             "species": dict(HOMO_SAPIENS),
-            # Constants HuBMAP's own landing-page JSON-LD states for every dataset.
             "license": LICENSE,
             "funding": [{"@type": "MonetaryGrant", "funder": dict(FUNDER)}],
         }
@@ -1056,8 +1044,6 @@ def parse_datasets(datasets, collections=None, publications=None):
 
         dataset_metadata = metadata.get("metadata") if isinstance(metadata.get("metadata"), dict) else {}
 
-        # Preparation and other protocols, the analysis pipelines of a processed dataset, and the dataset it was
-        # derived from.
         is_based_on = (
             _protocols(dataset_metadata)
             + _pipelines(metadata)
@@ -1073,7 +1059,7 @@ def parse_datasets(datasets, collections=None, publications=None):
             output["citation"] = [dict(citation) for citation in citations]
 
         # "RNA", "Protein", "Nucleic acid + protein"
-        analyte_class = _first_text(metadata.get("analyte_class")) or _first_text(dataset_metadata.get("analyte_class"))
+        analyte_class = _first_text(metadata.get("analyte_class"))
         analytes = [part.strip() for part in str(analyte_class or "").split(" + ") if part.strip()]
         if analytes:
             output["variableMeasured"] = [
@@ -1081,7 +1067,7 @@ def parse_datasets(datasets, collections=None, publications=None):
             ]
         # The proteins a multiplexed imaging dataset's antibody panel targets. Autofluorescence datasets
         # ("Endogenous fluorophore") have an antibodies file too, of placeholder rows or another dataset's panel.
-        has_panel = dataset_metadata.get("number_of_antibodies") or dataset_metadata.get("antibodies_path")
+        has_panel = dataset_metadata.get("antibodies_path")
         measures_protein = not analytes or any(analyte.casefold() == "protein" for analyte in analytes)
         if uuid and has_panel and measures_protein:
             if antibody_variables := _antibody_variables(uuid):
