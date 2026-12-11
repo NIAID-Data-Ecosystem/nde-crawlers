@@ -27,9 +27,6 @@ CONDITIONS_OF_ACCESS = {
     "prerelease": "Restricted",
 }
 
-# The host a study category names. Rodent, Insect and Veterinary each cover several species.
-HOST_SPECIES = {"Human": "Homo sapiens"}
-
 
 def _obi_term(name, number):
     return {
@@ -52,8 +49,6 @@ MASS_SPECTROMETRY = _obi_term("mass spectrometry assay", "0000470")
 GUEST_URL = "https://microbiomedb.org/mbio/service/users/current"
 EDA_STUDY_URL = "https://microbiomedb.org/eda/studies/{}"
 ASSAYS = {"OBI_0002623": METAGENOME, "OBI_0000470": MASS_SPECTROMETRY}
-# The entities above the assays: participants, their repeated measures and samples.
-NOT_ASSAYS = {"EUPATH_0000096", "EUPATH_0000738", "EUPATH_0000609"}
 
 DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+")
 
@@ -74,8 +69,6 @@ def _assay_term(entity):
     if entity_id.startswith("OBI_"):
         # An assay with no term here yet keeps MicrobiomeDB's name for it.
         return _obi_term(name, entity_id.removeprefix("OBI_"))
-    if entity_id not in NOT_ASSAYS:
-        logger.warning("No measurementTechnique for MicrobiomeDB entity %s (%s)", entity_id, name)
     return None
 
 
@@ -143,8 +136,9 @@ def parse():
         if keywords := record["attributes"].get("study_categories"):
             keywords = json.loads(keywords)
             k = keywords + k
-            if hosts := [HOST_SPECIES[category] for category in keywords if category in HOST_SPECIES]:
-                output["species"] = [{"@type": "DefinedTerm", "name": host} for host in dict.fromkeys(hosts)]
+            # Only Human names one species: Rodent, Insect and Veterinary each cover several.
+            if "Human" in keywords:
+                output["species"] = [{"@type": "DefinedTerm", "name": "Homo sapiens"}]
 
         # type should only be a string
         if keyword := record["attributes"].get("type"):
@@ -171,8 +165,6 @@ def parse():
         if eda_study_id := record["attributes"].get("eda_study_id"):
             if measurement_techniques := get_assays(eda_study_id):
                 output["measurementTechnique"] = measurement_techniques
-        else:
-            logger.warning("%s has no analysis study, so no measurementTechnique", record_id)
 
         # Join all descriptions into one string
         if output_description:
