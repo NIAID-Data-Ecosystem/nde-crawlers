@@ -361,7 +361,7 @@ flowchart TD
 |---|---|---|
 | `skip_stages = ("descriptions",)` | the listed stages don't run; an unknown name raises `ValueError` | gxa |
 | `post_process(self, doc)` | runs after stage 9, before the first active of `mdc`, `lineage`, `corrections`; return the record, or `None` to drop it | bei, biosample, covid_radx, pdb |
-| its own `load_data`, decorated `@nde_upload_wrapper` | parses the records before the pipeline | biostudies, dde, figshare, immunespace, ncbi_geo, vivli, zenodo |
+| its own `load_data`, decorated `@nde_upload_wrapper` | parses the records before the pipeline | biostudies, dde, figshare, immunespace, ncbi_geo, qiita, vivli, zenodo |
 
 Helpers that uploaders call directly, outside the stages:
 
@@ -370,6 +370,7 @@ Helpers that uploaders call directly, outside the stages:
 | `citations.standardize_fields` | replaces PMID stubs in `isBasedOn`, `isBasisFor`, `citedBy`, `isPartOf`, `hasPart` with PubMed citations | dde |
 | `dde.handle_dde_docs` | standardizes DDE terms that carry an ontology URL | dde |
 | `clinical_trials.load_ct_wrapper` | adds ClinicalTrials.gov contacts and officials to `creator` | vivli |
+| `lookups.ready`, `lookups.find_in` | reads the BioProject accessions of SRA studies from the `ncbi_sra` collection | qiita |
 | `sex.add_sex`, `sex.extract_sex` | normalizes free-text sex to Male, Female or Intersex | biosample, ncbi_geo |
 | `common.iter_ndjson`, `common.retry` | reads `data.ndjson`; retry decorator | uploaders, dumpers |
 

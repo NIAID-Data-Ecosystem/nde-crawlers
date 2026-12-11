@@ -11,8 +11,6 @@ from pymongo import UpdateOne
 # ("1U01HL150852-01" and "U01HL150852" are one grant).
 NIH_PROJECT_NUMBER = re.compile(r"[1-9]?([A-Z][0-9A-Z]{2}[A-Z]{2}\d{6})(?:-\d{2}[0-9A-Z]*)?")
 DEGREES = re.compile(r",\s*(?:ph\.?\s?d|m\.?d|m\.?p\.?h|m\.?sc?|dr\.?\s?p\.?h|sc\.?d|r\.?n|dvm|pharm\.?d)\b.*$", re.I)
-# An INSDC study accession (ENA ERP, SRA SRP, DDBJ DRP): the SRA crawler's records are ncbi_sra_<accession>.
-SRA_STUDY = re.compile(r"[EDS]RP\d+")
 BIOPROJECT_CATALOG = "NCBI BioProject"
 ACD_CATALOG = "accessclinicaldata@NIAID (ACD@NIAID)"
 
@@ -430,48 +428,6 @@ class NDEDataBuilder(builder.DataBuilder):
             delete_result = collection.delete_many({"_id": {"$in": records_to_delete}})
             self.logger.info(f"Deleted {delete_result.deleted_count} duplicate records")
 
-    def add_sra_bioprojects(self, catalog):
-        """Add the BioProject accessions of the SRA studies a catalog's records name in identifier.
-
-        The SRA record of a study (ncbi_sra_<accession>) names the study's BioProject in isBasedOn, so
-        identifier_deduplication can then match the catalog's records to the BioProject records.
-        """
-        db = mongo.get_target_db()
-        collection = db[self.target_backend.target_name]
-
-        identifiers = {}
-        for doc in collection.find({"includedInDataCatalog.name": catalog}, {"identifier": 1}):
-            if any(SRA_STUDY.fullmatch(str(value)) for value in _as_list(doc.get("identifier"))):
-                identifiers[doc["_id"]] = _as_list(doc.get("identifier"))
-        sra_ids = {
-            f"ncbi_sra_{str(value).lower()}"
-            for values in identifiers.values()
-            for value in values
-            if SRA_STUDY.fullmatch(str(value))
-        }
-        bioprojects = defaultdict(list)
-        for sra_doc in collection.find({"_id": {"$in": sorted(sra_ids)}}, {"isBasedOn": 1}):
-            for based_on in _as_list(sra_doc.get("isBasedOn")):
-                if not isinstance(based_on, dict) or not based_on.get("identifier"):
-                    continue
-                catalogs = _as_list(based_on.get("includedInDataCatalog"))
-                if any(isinstance(c, dict) and c.get("name") == BIOPROJECT_CATALOG for c in catalogs):
-                    bioprojects[sra_doc["_id"]].append(based_on["identifier"])
-
-        operations = []
-        for _id, values in identifiers.items():
-            found = [
-                bioproject
-                for value in values
-                if SRA_STUDY.fullmatch(str(value))
-                for bioproject in bioprojects.get(f"ncbi_sra_{str(value).lower()}", [])
-            ]
-            if new := [bioproject for bioproject in dict.fromkeys(found) if bioproject not in values]:
-                operations.append(UpdateOne({"_id": _id}, {"$set": {"identifier": values + new}}))
-        if operations:
-            collection.bulk_write(operations)
-        self.logger.info("Added BioProject accessions to %d %s records", len(operations), catalog)
-
     def delete_unmerged_empiar_records(self):
         """Remove direct EMPIAR records that did not merge with OMICS-DI."""
         db = mongo.get_target_db()
@@ -511,10 +467,9 @@ class NDEDataBuilder(builder.DataBuilder):
         sources = ["dryad", "tycho"]
         self.deduplication(sources, duplicate)
 
-        # A Qiita study submitted to EBI is also a BioProject record. Qiita, the originating source, wins
-        # the fields both have. The BioProject record keeps its _id, so the SRA record's isBasedOn link to it
-        # still holds and DDE's curation below still merges into it.
-        self.add_sra_bioprojects("Qiita")
+        # A Qiita study submitted to EBI is also a BioProject record, whose accession the Qiita uploader adds.
+        # Qiita, the originating source, wins the fields both have. The BioProject record keeps its _id, so the
+        # SRA record's isBasedOn link to it still holds and DDE's curation below still merges into it.
         self.identifier_deduplication("Qiita", [BIOPROJECT_CATALOG])
 
         identifier_source_catalog = "Data Discovery Engine (DDE)"
