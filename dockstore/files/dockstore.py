@@ -113,16 +113,18 @@ def parse():
                 output["includedInDataCatalog"]["archivedAt"] = dataset_url
                 for key in topic_dict:
                     if url[10:] in topic_dict[key]:
-                        output["topicCategory"] = {
-                            "@type": "DefinedTerm",
-                            "name": key,
-                            "url": "https://dockstore.org/search?categories.name.keyword=" + key,
-                            "curatedBy": {
-                                "@type": "SoftwareApplication",
-                                "name": "Dockstore",
-                                "url": "https://dockstore.org/search?entryType=workflows&searchMode=files",
-                            },
-                        }
+                        output.setdefault("topicCategory", []).append(
+                            {
+                                "@type": "DefinedTerm",
+                                "name": key,
+                                "url": "https://dockstore.org/search?categories.name.keyword=" + key,
+                                "curatedBy": {
+                                    "@type": "SoftwareApplication",
+                                    "name": "Dockstore",
+                                    "url": "https://dockstore.org/search?entryType=workflows&searchMode=files",
+                                },
+                            }
+                        )
                 if "github.com" in url:
                     output["codeRepository"] = "https://" + url[10:].split(":")[0]
             elif url.startswith("#service/"):

@@ -80,16 +80,18 @@ def parse_metadata(metadata):
         if tags := attributes.get("tags"):
             output["keywords"] = tags
             if "covid-19" in tags:
-                output["topicCategory"] = {
-                    "@type": "DefinedTerm",
-                    "name": "COVID-19",
-                    "url": "https://workflowhub.eu/workflows?filter%5Btag%5D=covid-19",
-                    "curatedBy": {
-                        "@type": "SoftwareApplication",
-                        "name": "WorkflowHub",
-                        "url": "https://workflowhub.eu/",
-                    },
-                }
+                output["topicCategory"] = [
+                    {
+                        "@type": "DefinedTerm",
+                        "name": "COVID-19",
+                        "url": "https://workflowhub.eu/workflows?filter%5Btag%5D=covid-19",
+                        "curatedBy": {
+                            "@type": "SoftwareApplication",
+                            "name": "WorkflowHub",
+                            "url": "https://workflowhub.eu/",
+                        },
+                    }
+                ]
 
         if versions := attributes.get("versions"):
             if isinstance(versions, list):
