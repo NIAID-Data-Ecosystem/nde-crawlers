@@ -246,6 +246,14 @@ class TychoItemProcessorPipeline:
                     d["contentSize"] = f"{size} MB"
                 if d:
                     d_list.append(d)
+                # conformsTo: the Project Tycho data standard, linked by its URL alternateIdentifier
+                for standard in distribution.get("conformsTo") or []:
+                    for alt_id in standard.get("alternateIdentifiers") or []:
+                        if alt_id.get("identifierSource") == "URL" and alt_id.get("identifier"):
+                            related = {"@type": "CreativeWork", "url": alt_id["identifier"]}
+                            if standard.get("name"):
+                                related["name"] = standard["name"]
+                            output.setdefault("isRelatedTo", []).append(related)
 
             if d_list:
                 output["distribution"] = d_list
