@@ -280,8 +280,10 @@ class NDESourceUploader(BaseSourceUploader):
                     "affiliation": {
                         "properties": {
                             "@type": {"type": "keyword", "copy_to": ["all"]},
+                            "identifier": {"type": "keyword", "copy_to": ["all"]},
                             "name": {"type": "keyword", "copy_to": ["all"]},
                             "sameAs": {"type": "keyword", "copy_to": ["all"]},
+                            "url": {"type": "keyword"},
                         }
                     },
                     "email": {"type": "text", "copy_to": ["all"]},
@@ -458,11 +460,7 @@ class NDESourceUploader(BaseSourceUploader):
                 }
             },
             "doi": {"type": "text", "copy_to": ["all"], "fields": {"keyword": {"type": "keyword"}}},
-            "downloadUrl": {
-                "properties": {
-                    "name": {"type": "text", "copy_to": ["all"]},
-                }
-            },
+            "downloadUrl": {"type": "text", "copy_to": ["all"]},
             "exampleOfWork": {
                 "properties": {
                     "@type": {"type": "keyword"},
@@ -1082,7 +1080,101 @@ class NDESourceUploader(BaseSourceUploader):
                                 }
                             },
                             "experimentalPurpose": {"type": "text"},
+                            "healthCondition": {
+                                "properties": {
+                                    "@type": {"type": "keyword"},
+                                    "identifier": {"type": "text", "copy_to": ["all"]},
+                                    "inDefinedTermSet": {"type": "text", "copy_to": ["all"]},
+                                    "name": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                        "fields": {"raw": {"type": "keyword"}},
+                                    },
+                                    "url": {"type": "text", "copy_to": ["all"]},
+                                    "alternateName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "originalName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "isCurated": {"type": "boolean"},
+                                    "fromEXTRACT": {"type": "boolean"},
+                                    "fromPMID": {"type": "boolean"},
+                                    "curatedBy": {
+                                        "properties": {
+                                            "name": {"type": "keyword", "copy_to": ["all"]},
+                                            "url": {"type": "text", "copy_to": ["all"]},
+                                            "dateModified": {"type": "date"},
+                                        }
+                                    },
+                                    "sameAs": {
+                                        "properties": {
+                                            "identifier": {"type": "text", "copy_to": ["all"]},
+                                            "name": {
+                                                "type": "keyword",
+                                                "normalizer": "keyword_lowercase_normalizer",
+                                                "copy_to": ["all"],
+                                            },
+                                            "url": {"type": "text", "copy_to": ["all"]},
+                                        }
+                                    },
+                                }
+                            },
                             "identifier": {"type": "text", "copy_to": ["all"]},
+                            "infectiousAgent": {
+                                "properties": {
+                                    "@type": {"type": "keyword"},
+                                    "identifier": {"type": "keyword", "copy_to": ["all"]},
+                                    "inDefinedTermSet": {"type": "text", "copy_to": ["all"]},
+                                    "name": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "url": {"type": "text", "copy_to": ["all"]},
+                                    "alternateName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "originalName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "commonName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "displayName": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                        "fields": {"raw": {"type": "keyword"}},
+                                    },
+                                    "isCurated": {"type": "boolean"},
+                                    "fromEXTRACT": {"type": "boolean"},
+                                    "fromPMID": {"type": "boolean"},
+                                    "classification": {
+                                        "type": "keyword",
+                                        "normalizer": "keyword_lowercase_normalizer",
+                                        "copy_to": ["all"],
+                                    },
+                                    "curatedBy": {
+                                        "properties": {
+                                            "name": {"type": "keyword", "copy_to": ["all"]},
+                                            "url": {"type": "text", "copy_to": ["all"]},
+                                            "dateModified": {"type": "date"},
+                                        }
+                                    },
+                                }
+                            },
                             "instrument": {
                                 "properties": {
                                     "identifier": {"type": "text", "copy_to": ["all"]},
@@ -1201,6 +1293,7 @@ class NDESourceUploader(BaseSourceUploader):
                         }
                     },
                     "sampleAvailability": {"type": "boolean"},
+                    "sampleProcess": {"type": "text", "copy_to": ["all"]},
                     "sampleQuantity": {
                         "properties": {
                             "@type": {"type": "keyword"},
@@ -1526,6 +1619,7 @@ class NDESourceSampleUploader(BaseSourceUploader):
             "additionalProperty": {
                 "properties": {
                     "@type": {"type": "keyword"},
+                    "name": {"type": "text", "copy_to": ["all"]},
                     "propertyID": {"type": "keyword", "copy_to": ["all"]},
                     "value": {"type": "text", "copy_to": ["all"]},
                 }

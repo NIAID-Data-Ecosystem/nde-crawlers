@@ -24,7 +24,6 @@ import datetime as dt
 import json
 import logging
 import re
-import ssl
 import time
 import urllib.request
 from collections import defaultdict
@@ -79,12 +78,10 @@ META_COLLECTION_DATE = 37
 META_ISOLATION_COUNTRY = 38
 META_HOST_NAME = 45
 META_DISEASE = 63
-META_MIN_COLS = 64
 
 # genome_summary column indices (0-based)
 SUMMARY_TAXON_ID = 2
 SUMMARY_DATE_MODIFIED = 19
-SUMMARY_MIN_COLS = 20
 
 # genome_lineage column indices (0-based)
 LINEAGE_TAXON_ID = 2
@@ -97,21 +94,6 @@ LINEAGE_MIN_COLS = 12
 # Curated / static metadata
 # ---------------------------------------------------------------------------
 
-SOURCE_METADATA = {
-    "name": "BV-BRC (as DataCollection records)",
-    "url": "https://www.bv-brc.org/",
-    "description": (
-        "BV-BRC is a comprehensive resource for bacterial and viral "
-        "genomics, bioinformatics, and data analysis. The goal of BV-BRC "
-        "is to provide researchers with access to high-quality, curated "
-        "data and bioinformatics tools to support their research in the "
-        "field of infectious diseases."
-    ),
-    "license": (
-        "https://www.bv-brc.org/docs/system_documentation/"
-        "data_management_sharing.html"
-    ),
-}
 
 _DDE_CURATED_BY = {
     "name": "Data Discovery Engine",
@@ -910,10 +892,6 @@ def _build_data_collection(
             {"@type": "DefinedTerm", "name": d}
             for d in sorted(group_data["diseases"])
         ]
-
-    # Version
-    # if version:
-        # record["version"] = version
 
     # Funding
     record["funding"] = [

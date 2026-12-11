@@ -7,7 +7,8 @@ Runs whenever a batch of records carries `pmids`, `pmcs` or a `citation.doi`:
   * PMIDs are batch-queried against NCBI E-utilities for citation + funding
     metadata (cached, so repeat runs skip NCBI entirely),
   * species and diseases PubTator annotated on those PMIDs are added to the
-    record when the term also appears in its title / abstract / description.
+    record when the term also appears in its title / abstract / description,
+    unless the record already lists a term by that name.
     The annotations are read from the `pubtator` source's collections.
 
 Helpful links used to write this module:
@@ -19,7 +20,6 @@ import json
 import re
 import time
 import urllib.error
-from datetime import datetime
 from itertools import batched
 from typing import Dict, Iterable, Optional
 
@@ -29,7 +29,7 @@ from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries, retry
+from .common import as_list, dict_entries, in_catalog, pubmed_date, retry
 from .funding import standardize_funder
 from .term_matching import (
     is_ambiguous_short_mention as _is_ambiguous_short_mention,
@@ -40,13 +40,12 @@ from .term_matching import (
 )
 from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, query_condition
 
-# PMID -> its E-utilities citation and funding
-PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False)
+# PMID -> its E-utilities citation and funding; fetched again after 90 days, as PubMed adds DOIs and grants
+PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False, max_age=90 * 86400)
 # MeSH id -> its names, preferred name first; a miss is an id NCBI's MeSH database reports it doesn't have
 MESH_NAMES = Cache("mesh_names", normalize=False)
 # "<MeSH or taxon id>|<mention>" for PubTator pairs whose term doesn't match the mention, as misses
 PUBTATOR_REJECTS = Cache("pubtator_rejects")
-_REJECT_SECONDS = 90 * 86400
 _TERMS = {"species": SPECIES_TERMS, "health_conditions": HEALTH_CONDITION_TERMS}
 
 # PubTator3 annotations by entity type, as uploaded by the `pubtator` source:
@@ -78,8 +77,6 @@ _VALID_PMID_RE = re.compile(r"^[1-9]\d{0,8}$")
 # MeSH ids per ESearch + ESummary pair.
 _MESH_CHUNK_SIZE = 200
 _MESH_ID_RE = re.compile(r"^[CD]\d{6,9}$")
-# A MeSH id NCBI reported missing is asked again after 90 days.
-_MESH_MISS_SECONDS = 90 * 86400
 
 # PubTator sometimes annotates these as diseases for COVID-19; they are not.
 _INCORRECT_COVID_TERMS = frozenset(
@@ -264,7 +261,7 @@ def _warm_mesh_names(mesh_ids):
     An id NCBI neither names nor reports missing stays uncached and is asked again next batch.
     """
     mesh_ids = sorted(mesh_id for mesh_id in mesh_ids if _MESH_ID_RE.match(mesh_id))
-    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids, max_age=_MESH_MISS_SECONDS)
+    known = MESH_NAMES.get_many(mesh_ids).keys() | MESH_NAMES.misses(mesh_ids)
     for chunk in batched([mesh_id for mesh_id in mesh_ids if mesh_id not in known], _MESH_CHUNK_SIZE):
         try:
             names, missing = _fetch_mesh_names(chunk)
@@ -280,7 +277,7 @@ def get_disease_details(identifier, original_name):
     identifier = identifier.split(":")[-1]
     reject_key = f"{identifier}|{original_name}"
 
-    if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
+    if PUBTATOR_REJECTS.misses([reject_key]):
         return None
 
     if lookup_result := pubtator_lookup(original_name, "health_conditions"):
@@ -339,24 +336,10 @@ def get_disease_details(identifier, original_name):
 # ---------------------------------------------------------------------------
 # Adding PubTator species / diseases to a record
 # ---------------------------------------------------------------------------
-def remove_first_by_name(lst, target):
-    target_lower = target.lower()
-    for i, item in enumerate(lst):
-        if item.get("name", "").lower() == target_lower:
-            lst.pop(i)
-            break
-
-
-_BACDIVE_CATALOG_NAME = "bacterial diversity metadatabase (bacdive)"
-
-
-def is_bacdive_record(rec):
-    for catalog in as_list(rec.get("includedInDataCatalog")):
-        if isinstance(catalog, dict) and str(catalog.get("name", "")).lower() == _BACDIVE_CATALOG_NAME:
-            return True
-        if isinstance(catalog, str) and catalog.lower() == _BACDIVE_CATALOG_NAME:
-            return True
-    return False
+def _lists_name(rec, fields, name):
+    """True when the record already lists a term named `name` in one of `fields`."""
+    name = name.lower()
+    return any(str(entry.get("name") or "").lower() == name for field in fields for entry in dict_entries(rec, field))
 
 
 def _record_text(rec):
@@ -398,6 +381,10 @@ def update_record_disease(rec, disease_data):
                 logger.debug("Skipping non-specific disease mention %r in %s", name, rec.get("_id"))
                 continue
 
+            if _lists_name(rec, ("healthCondition",), name):
+                # The record's own term for this condition stays.
+                break
+
             logger.debug("Adding %s to record %s", name, rec["_id"])
             try:
                 standardized_dict = get_disease_details(mesh_id, name)
@@ -407,15 +394,13 @@ def update_record_disease(rec, disease_data):
             if not standardized_dict:
                 continue
 
-            if any(d.get("name", "").lower() == name.lower() for d in rec.get("healthCondition", [])):
-                remove_first_by_name(rec["healthCondition"], name)
             rec["healthCondition"] = rec.get("healthCondition", []) + [standardized_dict]
             break
 
 
 def update_record_species(rec, species_data):
     """Add PubTator species mentioned in the record's own text."""
-    if is_bacdive_record(rec):
+    if in_catalog(rec, "bacterial diversity metadatabase (bacdive)"):
         logger.debug("Skipping PMID species augmentation for BacDive record %s", rec.get("_id"))
         return
 
@@ -441,6 +426,10 @@ def update_record_species(rec, species_data):
                 logger.debug("Blacklisted: %s in record: %s, skipping", name, rec["_id"])
                 continue
 
+            if _lists_name(rec, ("species", "infectiousAgent"), name):
+                # The record's own term for this taxon stays.
+                break
+
             if lookup_result := pubtator_lookup(name, "species"):
                 if not _species_term_matches_mention(lookup_result, name):
                     logger.debug(
@@ -452,7 +441,7 @@ def update_record_species(rec, species_data):
                 standardized_dict = _as_augmented(lookup_result)
             else:
                 reject_key = f"{taxonomy_id}|{name}"
-                if PUBTATOR_REJECTS.misses([reject_key], max_age=_REJECT_SECONDS):
+                if PUBTATOR_REJECTS.misses([reject_key]):
                     continue
                 try:
                     standardized_dict = get_species_details(name, taxonomy_id)
@@ -473,11 +462,6 @@ def update_record_species(rec, species_data):
                 pubtator_add(name, "species", standardized_dict)
                 standardized_dict = _as_augmented(standardized_dict)
 
-            if any(spec.get("name", "").lower() == name.lower() for spec in rec.get("species", [])):
-                remove_first_by_name(rec["species"], name)
-            elif any(spec.get("name", "").lower() == name.lower() for spec in rec.get("infectiousAgent", [])):
-                remove_first_by_name(rec["infectiousAgent"], name)
-
             if standardized_dict.get("classification") == "infectiousAgent":
                 rec["infectiousAgent"] = rec.get("infectiousAgent", []) + [standardized_dict]
             else:
@@ -490,52 +474,6 @@ def update_record_species(rec, species_data):
 # ---------------------------------------------------------------------------
 # E-utilities
 # ---------------------------------------------------------------------------
-def _get_pub_date(date: str):
-    """Turn a MedLine publication date such as "2000 Spring" into an ISO date.
-
-    https://www.nlm.nih.gov/bsd/mms/medlineelements.html#dp
-
-    Seasons use the metrological start (Winter: Dec 1, Spring: Mar 1,
-    Summer: Jun 1, Fall: Sep 1). Y/M/D-D takes the first day, Y/M or Y/M-M the
-    first day of that month, Y or Y-Y the first day of that year.
-    TODO: Not important since only one instance so far but fix edge case "2016 11-12"
-    """
-    months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
-    seasons = {"spring": " mar 1", "summer": " jun 1", "fall": " sep 1", "winter": " dec 1"}
-
-    s_date = date.lower().split()
-    date_len = len(s_date)
-    # if length is 1 can either be year or year-year
-    if date_len == 1:
-        return datetime.strptime(s_date[0].split("-")[0], "%Y").date().isoformat()
-    # if length is 2 can either be year season or year month or year month-month
-    if date_len == 2:
-        if s_date[1][:3] in months:
-            return datetime.strptime(s_date[0] + " " + s_date[1][:3], "%Y %b").date().isoformat()
-        if season := seasons.get(s_date[1]):
-            return datetime.strptime(s_date[0] + season, "%Y %b %d").date().isoformat()
-        logger.warning("Need to update isoformat transformation: %s", date)
-        return None
-    # if length is 3 should be year month day or year month day-day or year month-month day
-    if date_len == 3:
-        year = s_date[0]
-        og_month = s_date[1].split("-")[0]
-        day = s_date[2].split("-")[0]
-        month = next((month for month in months if month in og_month), None)
-        if month and day.isdigit():
-            return datetime.strptime(year + " " + month + " " + day, "%Y %b %d").date().isoformat()
-        if month and day[:3] in months:
-            # malformed month-range like "2005 Feb Nov" -- use the starting month
-            return datetime.strptime(year + " " + month, "%Y %b").date().isoformat()
-        logger.warning("Need to update isoformat transformation: %s", date)
-        return None
-    # exception case there are quite a few entries with this case "2020 Jan - Feb"
-    if date_len == 4 and s_date[1] in months and s_date[3] in months and s_date[2] == "-":
-        return datetime.strptime(s_date[0] + " " + s_date[1], "%Y %b").date().isoformat()
-    logger.warning("Need to update isoformat transformation: %s", date)
-    return None
-
-
 def _parse_citation(record):
     citation = {}
     if name := record.get("TI"):
@@ -550,9 +488,8 @@ def _parse_citation(record):
             break
     if journal_name := record.get("JT"):
         citation["journalName"] = journal_name
-    if date_published := record.get("DP"):
-        if date := _get_pub_date(date_published):
-            citation["datePublished"] = date
+    if date_published := pubmed_date(record.get("DP") or ""):
+        citation["datePublished"] = date_published
 
     # make an empty list if there is some kind of author
     if record.get("AU") or record.get("CN"):
@@ -732,7 +669,7 @@ def _collect_pmids(docs):
     return sorted(pmid_list)
 
 
-def add_citations(docs):
+def add_citations(docs, source=None):
     """Add citations, funding, species and diseases from each record's PMIDs.
 
     `docs` is one batch of records; PMIDs across the whole batch are queried in

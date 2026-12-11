@@ -25,7 +25,7 @@ LOOKUP_FILE = Path(__file__).resolve().parent / "catalog_identifier_lookup.tsv"
 _unmapped_names = set()
 
 
-def lookup_file():
+def lookup_file(source=None):
     return str(LOOKUP_FILE)
 
 

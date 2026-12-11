@@ -18,6 +18,14 @@ logger = logging.getLogger("nde-logger")
 ftp_url = "ftp.ncbi.nlm.nih.gov"
 root_directory = "/dbgap/studies"
 
+# Inline base64 <img> in a CDATA description. A truncated payload has no closing quote, so the
+# lenient HTML parser reads the rest of the file into the attribute (phs002203, phs002978).
+INLINE_IMAGE_RE = re.compile(rb'<img\b[^>]*?\ssrc="data:image/[\w.+-]+;base64,[A-Za-z0-9+/=\s]*(?:"[^>]*>)?', re.I)
+
+
+def strip_inline_images(raw):
+    return INLINE_IMAGE_RE.sub(b"", raw)
+
 
 def retry(retry_num, retry_sleep_sec):
     """
@@ -99,15 +107,16 @@ def download_highest_version_xml(ftp, phs_dir, highest_version_dir, download_dir
         logger.info(f"Downloaded: {highest_xml} to {local_filepath}")
     else:
         logger.info(f"No xml file found in {highest_version_dir}")
+    return files
 
 @retry(retry_num=10, retry_sleep_sec=5)
 def write_json(ftp, download_dir, json_dir, phs, highest_version_dir):
-    download_highest_version_xml(ftp, phs, highest_version_dir)
+    files = download_highest_version_xml(ftp, phs, highest_version_dir)
     local_filepath = os.path.join(download_dir, phs + ".xml")
 
     if os.path.exists(local_filepath):
         with open(local_filepath, "rb") as xml_file:
-            root = html.fromstring(xml_file.read())
+            root = html.fromstring(strip_inline_images(xml_file.read()))
             try:
                 parsed_xml = xmltodict.parse(etree.tostring(root))
             except ExpatError as e:
@@ -116,6 +125,9 @@ def write_json(ftp, download_dir, json_dir, phs, highest_version_dir):
 
             parsed_xml["gapexchange"]["studies"]["study"].pop("analyses", None)
             parsed_xml["gapexchange"]["studies"]["study"].pop("annotations", None)
+            if "pheno_variable_summaries" in files:
+                url = f"https://{ftp_url}{highest_version_dir}/pheno_variable_summaries/"
+                parsed_xml["gapexchange"]["studies"]["study"]["datadictionaryurl"] = url
         with open(f"{json_dir}/{phs}.json", "w", encoding="utf-8") as json_file:
             json.dump(parsed_xml, json_file, indent=2)
     else:

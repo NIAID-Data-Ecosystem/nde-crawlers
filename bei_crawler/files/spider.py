@@ -26,7 +26,7 @@ class BeiSpider(scrapy.Spider):
         }
     }
 
-    start_urls = ["https://www.beiresources.org/Catalog.aspx?f_instockflag=In+Stock%23%7e%23Temporarily+Out+of+Stock%23%7e%23Made%2bto%2bOrder&pagesize=100"]
+    start_urls = ["https://www.beiresources.org/Catalog.aspx?f_instockflag=In+Stock%23%7e%23Temporarily+Out+of+Stock%23%7e%23Made%2bto%2bOrder%23%7e%23Discontinued&pagesize=100"]
 
     def build_form_payload(self, response):
         form = response.xpath("//form[@id='Form']")
@@ -56,7 +56,6 @@ class BeiSpider(scrapy.Spider):
         base_url = "https://www.beiresources.org"
 
         for link in response.xpath('//*[@class="resultsproductname"]/div[1]/a/@href'):
-            # logger.info(f"Found dataset link: {link.get()}")
             _id = os.path.splitext(os.path.basename(link.get()))[0]
             yield scrapy.Request(url=base_url + link.get(), callback=self.parse_dataset, meta={"id": _id})
 
@@ -100,6 +99,19 @@ class BeiSpider(scrapy.Spider):
             elif current_key:
                 output[current_key] = (output[current_key] + " " + text) if current_key in output else text
 
+    def cell_blocks(self, cell):
+        """Cleaned text of a table cell, split at <br> and <p>."""
+        blocks, current = [], []
+        for node in cell.xpath(".//text() | .//br | .//p"):
+            if isinstance(node.root, str):
+                current.append(node.root)
+            elif current:
+                blocks.append("".join(current))
+                current = []
+        if current:
+            blocks.append("".join(current))
+        return self.clean_texts(blocks)
+
     def parse_dataset(self, response):
         table1_keys = response.xpath(
             '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
@@ -120,5 +132,36 @@ class BeiSpider(scrapy.Spider):
         output["_id"] = response.meta["id"]
         output["url"] = response.url
         self.populate_output(table1_keys, table1, output)
-        self.populate_output(table2_keys, table2, output)
+        table2_output = {}
+        self.populate_output(table2_keys, table2, table2_output)
+        # Some labels are in both tables with the same text, e.g. "Material Provided:".
+        for key, value in table2_output.items():
+            if key not in output:
+                output[key] = value
+            elif output[key] != value:
+                output[key] += " " + value
+
+        if title := self.clean_texts(
+            [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTitle"])').get()]
+        ):
+            output["title"] = title[0]
+
+        # Catalog section, shown as "(Bacteria)".
+        if category := self.clean_texts(
+            [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTemplateName"])').get()]
+        ):
+            output["category"] = category[0].strip("() ")
+
+        # NCBI record links (GenBank, BioProject, BioSample, SRA); PubMed links are in publications.
+        links = {}
+        for a in response.xpath('//*[contains(@id, "ctl10_")]//a[contains(@href, "ncbi.nlm.nih.gov")]'):
+            url = a.xpath("@href").get().strip().rstrip("?").replace("http://", "https://", 1)
+            if "pubmed" not in url and (accession := a.xpath("normalize-space(.)").get()):
+                links.setdefault(url, accession)
+        if links:
+            output["ncbi_links"] = links
+
+        cells = response.xpath('//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblPublicationsValue"]')
+        if publications := [block for cell in cells for block in self.cell_blocks(cell)]:
+            output["publications"] = publications
         yield output

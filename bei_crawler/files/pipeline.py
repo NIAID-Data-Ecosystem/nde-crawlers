@@ -8,7 +8,6 @@
 # mapping https://docs.google.com/spreadsheets/d/19hQf4sQ6ZLwvt8ADYyvooYrqmQCsxh386kYnycX3xmg/edit#gid=0
 
 import datetime
-import json
 import logging
 import re
 
@@ -35,6 +34,30 @@ def insert_value(d, key, value, extend=False):
         d[key] = value
 
 
+PMID_RE = re.compile(r"PubMed:\s*(\d+)")
+
+
+def storage_temperature(text):
+    """QuantitativeValue for "Store at:"; numbers only for "N°C" and "N°C or colder"."""
+    temperature = {"@type": "QuantitativeValue", "name": text}
+    if match := re.fullmatch(r"(-?\d+)\s*°C( or colder)?", text):
+        temperature.update({"maxValue" if match[2] else "value": int(match[1]), "unitText": "°C"})
+    return temperature
+
+
+def sample_quantity(text):
+    """QuantitativeValue for "contains [approximately] N mL/µL" in "Material Provided:"."""
+    if match := re.search(r"contains ((?:approximately )?(\d+(?:\.\d+)?) ?(mL|[µμ]L))", text):
+        return {"@type": "QuantitativeValue", "name": match[1], "value": float(match[2]), "unitText": match[3]}
+
+
+def publication(text):
+    """Citation object for one citing publication."""
+    if match := PMID_RE.search(text):
+        return {"@type": "ScholarlyArticle", "citation": text, "pmid": match[1]}
+    return {"@type": "CreativeWork", "citation": text}
+
+
 class BeiItemProcessorPipeline:
 
     def process_item(self, item):
@@ -55,14 +78,27 @@ class BeiItemProcessorPipeline:
             },
             "conditionsOfAccess": "Restricted",
             "isAccessibleForFree": True,
-            "additionalType": "BioSample"
+            "additionalType": "BioSample",
+            "usageInfo": {
+                "@type": "CreativeWork",
+                "name": "BEI Resources Material Transfer Agreement",
+                "url": "https://www.beiresources.org/Register/RegistrationForms.aspx",
+            },
         }
+
+        if name := item.get("category"):
+            insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": name})
+
+        if links := item.get("ncbi_links"):
+            output["isRelatedTo"] = [
+                {"@type": "CreativeWork", "identifier": accession, "url": url} for url, accession in links.items()
+            ]
 
         if name := item.get("Organism:"):
             insert_value(output, "species", {"@type": "DefinedTerm", "name": name})
 
-        if "Product Name:" not in item and "Designations:" in item:
-            name = item.get("Designations:")
+        # Page title is the catalog number followed by the product title.
+        if name := re.sub(rf"^{re.escape(_id)}\s*", "", item.get("title", ""), flags=re.I):
             insert_value(output, "name", name)
 
         if keywords := item.get("Biosafety Level:"):
@@ -87,8 +123,8 @@ class BeiItemProcessorPipeline:
                 insert_value(output, "sampleAvailability", False)
 
 
-        if name := item.get("Storage Temperature:"):
-            insert_value(output, "sampleStorageTemperature", {"@type": "QuantitativeValue", "name": name})
+        if name := item.get("Store at:"):
+            insert_value(output, "sampleStorageTemperature", storage_temperature(name))
 
         if name := item.get("Contributor:"):
             insert_value(output, "contributor", {"@type": "Person", "name": name})
@@ -99,17 +135,11 @@ class BeiItemProcessorPipeline:
         if credit_text := item.get("Citations:"):
             insert_value(output, "creditText", credit_text, extend=True)
 
-        if citation := item.get("Publications Citing this Reagent:"):
-            insert_value(output, "citedBy", {"@type": "CreativeWork", "citation": citation})
+        for text in item.get("publications", []):
+            insert_value(output, "citedBy", publication(text))
 
         if license := item.get("Restrictions On Use:"):
             insert_value(output, "license", license)
-
-        if name := item.get("Product Name:"):
-            insert_value(output, "name", name)
-
-        if description := item.get("Description:"):
-            insert_value(output.setdefault("usageInfo", {}), "description", description, extend=True)
 
         if credit_text := item.get("References:"):
             insert_value(output, "creditText", credit_text, extend=True)
@@ -119,6 +149,8 @@ class BeiItemProcessorPipeline:
 
         if sample_state := item.get("Material Provided:"):
             insert_value(output, "sampleState", sample_state, extend=True)
+            if quantity := sample_quantity(sample_state):
+                insert_value(output, "sampleQuantity", quantity)
 
         if name := item.get("Manufacturer:"):
             insert_value(output, "author", {"@type": "Organization", "name": name})
@@ -140,11 +172,12 @@ class BeiItemProcessorPipeline:
             identifiers = [id.strip() for id in identifiers if id.strip()]
             output["hasPart"] = [{"@type": "CreativeWork", "identifier": id} for id in identifiers]
 
-        if name := item.get("Additional Information:"):
-            insert_value(output, "isRelatedTo", {"@type": "CreativeWork", "name": name})
+        if description := item.get("Additional Information:"):
+            insert_value(output, "description", description, extend=True)
 
-        if description := item.get("Ownership statement:"):
-            insert_value(output.setdefault("usageInfo", {}), "description", description, extend=True)
+        for label in ("Ownership statement:", "Patents or other restrictions:", "Disclaimers:"):
+            if description := item.get(label):
+                insert_value(output["usageInfo"], "description", description, extend=True)
 
         if additional_property := item.get("Insert Size:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Insert Size", "value": additional_property})
@@ -161,9 +194,6 @@ class BeiItemProcessorPipeline:
 
         if additional_property := item.get("Thawing and Growth:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Thawing and Growth", "value": additional_property})
-
-        if description := item.get("Patents or other restrictions:"):
-            insert_value(output.setdefault("usageInfo", {}), "description", description, extend=True)
 
         if additional_property := item.get("SubTaxon:"):
             insert_value(output.setdefault("species", {}), "additionalProperty", {"@type": "PropertyValue", "name": "SubTaxon", "value": additional_property})

@@ -19,6 +19,35 @@ __all__ = [
     "DryadItemProcessorPipeline",
 ]
 
+# API relatedWorks relationship -> NDE property. primary_article is the JSON-LD citation; other relationships are
+# not mapped.
+RELATED_WORKS = {
+    "software": "isBasedOn",
+    "dataset": "isRelatedTo",
+}
+
+DOI_URL = re.compile(r"^https?://(dx\.)?doi\.org/", re.IGNORECASE)
+# A Crossref Funder ID as a DOI URL; sent as the bare number, Crossref's own form.
+CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
+
+# API metrics key -> (InteractionCounter name, Action name, Action url). metrics.citations has no NDE property.
+METRICS = {
+    "views": ("Views", "View", "https://schema.org/ViewAction"),
+    "downloads": ("Downloads", "Download", "https://schema.org/DownloadAction"),
+}
+
+# A keyword that is only a year range, e.g. "1996 - 2008": Dryad Classic's temporal coverage field
+YEAR_RANGE = re.compile(r"([0-9]{4})\s*[-–/]\s*([0-9]{4})")
+
+
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            break
+        size /= 1000
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
 
 class DryadItemProcessorPipeline:
     def format_date(self, date_string):
@@ -36,7 +65,7 @@ class DryadItemProcessorPipeline:
         return None
 
     def process_item(self, item: dict, spider):
-        last_part = item["@id"].split("/")[-1]
+        last_part = item.pop("@id").split("/")[-1]
         if "dryad." in last_part:
             last_part = last_part.replace("dryad.", "")
         url = item.pop("url")
@@ -73,31 +102,25 @@ class DryadItemProcessorPipeline:
 
         if keywords := item.pop("keywords", None):
             output["keywords"] = keywords
+            if ranges := dict.fromkeys(
+                match.groups() for keyword in keywords if (match := YEAR_RANGE.fullmatch(keyword))
+            ):
+                output["temporalCoverage"] = [
+                    {"@type": "TemporalInterval", "startDate": start, "endDate": end} for start, end in ranges
+                ]
 
         # we want to convert author.sameAs to author.url. If orcid url then convert to author.identifier
         if authors := item.pop("creator", None):
-            author_list = []
-            # checks if there is a list of authors
-            if not isinstance(authors, list):
-                if same_as := authors.pop("sameAs", None):
+            for author in authors if isinstance(authors, list) else [authors]:
+                if same_as := author.pop("sameAs", None):
                     if "orcid" in same_as:
-                        authors["identifier"] = same_as
+                        author["identifier"] = same_as
                     else:
-                        authors["url"] = same_as
+                        author["url"] = same_as
                 # Dryad's JSON-LD does not always type its creators, and
                 # check_schema rejects an untyped author.
-                authors.setdefault("@type", "Person")
-                output["author"] = authors
-            else:
-                for author in authors:
-                    if same_as := author.pop("sameAs", None):
-                        if "orcid" in same_as:
-                            author["identifier"] = same_as
-                        else:
-                            author["url"] = same_as
-                    author.setdefault("@type", "Person")
-                    author_list.append(author)
-                output["author"] = author_list
+                author.setdefault("@type", "Person")
+            output["author"] = authors
 
         # change distribution
         if distribution := item.pop("distribution", None):
@@ -107,49 +130,39 @@ class DryadItemProcessorPipeline:
                 distribution["hasPart"] = content_url
             else:
                 pass
+            # storageSize: total bytes of the dataset's files
+            if (size := item.pop("storageSize", None) or 0) > 0:
+                distribution["contentSize"] = format_size(size)
             distribution.setdefault("@type", "DataDownload")
             output["distribution"] = distribution
 
-        # There are 2 different cases and 4 different time format
-        """
-            Case 1: No list (contains one of the formats)
-            Case 2: List (we assume it contains format 1 and  at least one format 2-4)
-            Format 1: Y (2019)
-            Format 2: Y-M-D (2018-12-13)
-            Format 3: Python datetime (2015-10-16T00:00:00+00:00)
-            Format 4: Military datetime (2015-10-16T00:00:00Z)
-        """
-        if temp_cov := item.pop("temporalCoverage", None):
-            if isinstance(temp_cov, list):
-                for tc in temp_cov:
-                    # we assume there will be a format 2-4 in a list
-                    if date := self.format_date(tc):
-                        output["temporalCoverage"] = {"@type": "TemporalInterval", "endDate": date}
-            else:
-                # we cannot assume format 2-4 is in the no list
-                if date := self.format_date(temp_cov):
-                    pass
-                else:
-                    date = datetime.datetime.strptime(temp_cov, "%Y").date().isoformat()
-                output["temporalCoverage"] = {"@type": "TemporalInterval", "endDate": date}
+        # the landing page's file list (spider.py), after the dataset's zip
+        if files := item.pop("files", None):
+            output["distribution"] = [output["distribution"]] if "distribution" in output else []
+            for file in files:
+                download = {"@type": "DataDownload", "name": file["name"]}
+                if file["size"] > 0:
+                    download["contentSize"] = format_size(file["size"])
+                output["distribution"].append(download)
 
-            if not output.get("temporalCoverage"):
-                logger.info("No temporal coverage: " + " ".join(temp_cov))
-                logger.info("ID is %s", output["_id"])
+        # API location place names; points (about 100 datasets) and boxes are not mapped
+        if places := [location["place"] for location in item.pop("locations", None) or [] if location.get("place")]:
+            output["spatialCoverage"] = [{"@type": "AdministrativeArea", "name": place} for place in places]
 
-        if spatial_covs := item.pop("spatialCoverage", None):
-            if isinstance(spatial_covs, list):
-                sc = []
-                for spatial_cov in spatial_covs:
-                    if isinstance(spatial_cov, str):
-                        sc.append({"@type": "AdministrativeArea", "name": spatial_cov})
-                output["spatialCoverage"] = sc
-            else:
-                if isinstance(spatial_covs, str):
-                    output["spatialCoverage"] = {"@type": "AdministrativeArea", "name": spatial_covs}
-
+        # primary article; its doi feeds the hub's PubMed citations stage
         if citation := item.pop("citation", None):
-            output["citation"] = {"@type": "CreativeWork", "url": citation}
+            if isinstance(citation, str) and (match := DOI_URL.match(citation)):
+                output["citation"] = {"@type": "ScholarlyArticle", "doi": citation[match.end() :], "url": citation}
+            else:
+                output["citation"] = {"@type": "CreativeWork", "url": citation}
+
+        for work in item.pop("relatedWorks", None) or []:
+            field = RELATED_WORKS.get(work.get("relationship"))
+            if field and (link := work.get("identifier") or "").startswith("http"):
+                entry = {"@type": "CreativeWork", "url": link}
+                if work.get("identifierType") == "DOI":
+                    entry["identifier"] = DOI_URL.sub("", link)
+                output.setdefault(field, []).append(entry)
 
         if license_obj := item.pop("license", None):
             output["license"] = license_obj
@@ -158,14 +171,26 @@ class DryadItemProcessorPipeline:
             date_pub = datetime.datetime.fromisoformat(date_pub).date().isoformat()
             output["datePublished"] = date_pub
 
+        if date_mod := self.format_date(item.pop("lastModificationDate", None) or ""):
+            output["dateModified"] = date_mod
+
+        metrics = item.pop("metrics", None) or {}
+        counters = []
+        for key, (name, action, action_url) in METRICS.items():
+            if count := metrics.get(key):
+                counters.append(
+                    {
+                        "@type": "InteractionCounter",
+                        "name": name,
+                        "userInteractionCount": count,
+                        "interactionType": {"@type": "Action", "name": action, "url": action_url},
+                    }
+                )
+        if counters:
+            output["interactionStatistic"] = counters
+
         if is_accessible := item.pop("isAccessibleForFree", None):
             output["isAccessibleForFree"] = is_accessible
-
-        if coa := item.pop("visibility", None):
-            if coa.casefold() == "public":
-                output["conditionsOfAccess"] = "Open"
-            else:
-                output["conditionsOfAccess"] = coa
 
         if funding := item.pop("funders", None):
             fds = []
@@ -173,10 +198,11 @@ class DryadItemProcessorPipeline:
                 fd = {"@type": "MonetaryGrant"}
                 if name := funder.get("organization"):
                     fd["funder"] = {"@type": "Organization", "name": name}
-                if add_type := funder.get("identifierType"):
-                    fd["additionalType"] = add_type
-                if url := funder.get("identifier"):
-                    fd["url"] = url
+                    # the funder's ROR id or Crossref Funder ID, per identifierType
+                    if funder_id := funder.get("identifier"):
+                        fd["funder"]["identifier"] = CROSSREF_FUNDER_URL.sub("", funder_id)
+                if award_uri := funder.get("awardURI"):
+                    fd["url"] = award_uri
                 if identifier := funder.get("awardNumber"):
                     fd["identifier"] = identifier
                 fds.append(fd)
@@ -189,10 +215,9 @@ class DryadItemProcessorPipeline:
                 output["conditionsOfAccess"] = "Embargoed"
             else:
                 output["conditionsOfAccess"] = "Restricted"
-
-        # if date_pub := item.pop('datePublished'):
-        #     date_pub = datetime.datetime.strptime(date_pub.split(': ')[1], '%B %d, %Y').date().isoformat()
-        #     output['datePublished'] = date_pub
+            # public statuses: Published, Embargoed, Retracted
+            if coa.casefold() == "retracted":
+                output["creativeWorkStatus"] = "Retired"
 
         # remove unneeded values
         item.pop("provider", None)
@@ -209,19 +234,22 @@ class DryadItemProcessorPipeline:
         item.pop("title", None)
         # provided in json+ld as creators
         item.pop("authors", None)
-        item.pop("relatedWorks", None)
         item.pop("versionNumber", None)
         item.pop("versionStatus", None)
         item.pop("versionChanges", None)
-        item.pop("lastModificationDate", None)
         item.pop("sharingLink", None)
         item.pop("userId", None)
         item.pop("changedFields", None)
         item.pop("license", None)
-        # already in spatialCoverage
-        item.pop("locations", None)
+        # JSON-LD copy of API locations
+        item.pop("spatialCoverage", None)
+        # JSON-LD list of DataCite system dates (created, issued, ...), not coverage
+        item.pop("temporalCoverage", None)
         item.pop("_links", None)
         item.pop("fieldOfScience", None)
+        item.pop("hsiStatement", None)
+        # curationStatus sets conditionsOfAccess
+        item.pop("visibility", None)
         callback_url = item.pop("callback_url", None)
 
         if item:

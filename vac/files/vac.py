@@ -748,8 +748,6 @@ def build_authors(records):
         if not name:
             continue
         person = people.setdefault(name.casefold(), {"@type": "Person", "name": name, "role": "Point of contact"})
-        if email := _clean(record.get("pocEmail")):
-            insert_value(person, "email", email)
         if title := _clean(record.get("pocTitle")):
             insert_value(person, "title", title)
         if institute := _clean(_get(record, "pocInstitute", "name")):

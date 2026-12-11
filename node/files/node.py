@@ -1,5 +1,6 @@
 import datetime
 import logging
+import math
 import time
 
 import dateutil.parser
@@ -10,7 +11,7 @@ from urllib3.util import Retry
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
 
-from sample import add_aggregate_element, get_samples, insert_value, parse_sample
+from sample import add_aggregate_element, add_project_terms, get_samples, insert_value, parse_sample
 
 # Every NODE endpoint answers 200 with {"msg", "code", "data"}, including for an
 # unknown project (data is just empty). A transient backend error still answers
@@ -20,6 +21,23 @@ from sample import add_aggregate_element, get_samples, insert_value, parse_sampl
 API_TIMEOUT = 120
 API_RETRIES = 4
 API_BACKOFF = 15
+
+
+def format_size(size_bytes):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"; None unless a positive number."""
+    try:
+        size = float(size_bytes)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(size) or size <= 0:
+        return None
+    for unit in ("bytes", "KB", "MB", "GB", "TB", "PB"):
+        if size < 1000 or unit == "PB":
+            break
+        size /= 1000
+    if unit == "bytes":
+        return f"{int(size)} bytes"
+    return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
 
 
 def make_session_with_retries(total=3, backoff_factor=1, status_forcelist=(429,500,502,503,504), allow_post=True, pool_maxsize=10):
@@ -161,7 +179,7 @@ def parse():
                         distribution["contentUrl"] = f"https://www.biosino.org/node/download/node/data/public/{_id}"
                     else:
                         output["conditionsOfAccess"] = "Restricted"
-                if content_size := data.get("fileSize"):
+                if content_size := format_size(data.get("fileSize")):  # fileSize is in bytes
                     distribution["contentSize"] = content_size
                 if encoding_format := data.get("dataType"):
                     distribution["encodingFormat"] = encoding_format
@@ -184,6 +202,8 @@ def parse():
                             output["pmids"] = pmid
                         else:
                             output["pmids"] += f", {pmid}"
+                    elif doi := publish.get("doi"):
+                        insert_value(output, "citation", {"@type": "ScholarlyArticle", "doi": doi})
 
             author = {}
             if given_name := author_info.get("firstName"):
@@ -209,7 +229,7 @@ def parse():
             s = {
                 "@type": "SampleCollection",
                 "itemListElement": [],
-                "aggregateElement": {},
+                "aggregateElement": {"@type": "Sample"},
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
             for sample in get_samples(get_list_page, table_info, project_id):
@@ -222,6 +242,10 @@ def parse():
                     }
                     if output.get("name"):
                         parsed_sample["isBasisFor"]["name"] = output["name"]
+                    parsed_sample["creditText"] = output["creditText"]
+                    # Open means every file of the project is public; Restricted says nothing about this sample's.
+                    if output["conditionsOfAccess"] == "Open":
+                        parsed_sample["conditionsOfAccess"] = "Open"
 
                     yield parsed_sample
 
@@ -235,6 +259,7 @@ def parse():
                     )
                     s["numberOfItems"]["value"] += 1
                     add_aggregate_element(s["aggregateElement"], parsed_sample)
+                    add_project_terms(output, parsed_sample)
 
             if s.get("itemListElement"):
                 output["sample"] = s
@@ -271,6 +296,9 @@ def parse():
                         if page > 1:
                             exp_table_data = get_experiment_page(page)
                         for exp in exp_table_data.get("content", []):
+                            if exp_type := exp.get("expType"):
+                                insert_value(output, "keywords", exp_type)
+
                             if date_created := exp.get("createDate"):
                                 try:
                                     date_created = dateutil.parser.parse(date_created).date().isoformat()
@@ -297,9 +325,8 @@ def parse():
                                     author["@type"] = "Person"
                                     insert_value(output, "author", author)
 
+                            # library_selection (PCR, RANDOM, cDNA, ...) is how fragments were selected, not a technique.
                             if attributes := exp.get("attributes"):
-                                if name := attributes.get("library_selection"):
-                                    insert_value(output, "measurementTechnique", {"@type": "DefinedTerm", "name": name})
                                 if name := attributes.get("library_strategy"):
                                     insert_value(output, "measurementTechnique", {"@type": "DefinedTerm", "name": name})
                                 if name := attributes.get("platform"):

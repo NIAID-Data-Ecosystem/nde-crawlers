@@ -1,8 +1,9 @@
 import json
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 
 import dateutil.parser as parser
 import requests
@@ -11,13 +12,8 @@ from requests.packages.urllib3.util.retry import Retry
 from sickle import Sickle
 from sickle.oaiexceptions import OAIError
 
-# used to test single record
-# record = sickle.GetRecord(
-#     identifier='doi:10.17632/s6y4yzssy6.1', metadataPrefix='datacite')
-# properties = ['creator', 'title', 'publisher', 'description', 'subject',
-#               'contributor', 'type', 'identifier', 'rights', 'relation', 'date']
-# publishers = ['Mendeley Data', 'Elsevier BV',
-#               'San Raffaele Open Research Data Repository', 'Teesside University', 'MURI/AUSMURI Project', 'University of La Laguna', 'Simon Bolivar University', 'Bicocca Open Archive Research Data', 'University of Canberra', 'University of Nottingham Ningbo China', 'Meiji University']
+# A Crossref Funder ID as a DOI URL; sent as the bare number, Crossref's own form.
+CROSSREF_FUNDER_URL = re.compile(r"^https?://(dx\.)?doi\.org/10\.13039/", re.IGNORECASE)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
@@ -71,6 +67,16 @@ def with_oai_retries(call):
             time.sleep(delay)
 
 
+def format_size(size):
+    """A byte count as text with a 1000-based unit, e.g. 1754012023 -> "1.75 GB"."""
+    if size < 1000:
+        return f"{size} bytes"
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1000
+        if size < 1000 or unit == "TB":
+            return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
 def parse():
     sickle = Sickle("https://data.mendeley.com/oai", max_retries=3)
     records = with_oai_retries(lambda: sickle.ListRecords(metadataPrefix="oai_dc", ignore_deleted=True))
@@ -92,13 +98,7 @@ def parse():
             metadata = record.metadata
 
             if relation := metadata.get("relation"):
-                (
-                    urls.append(
-                        "https://data.mendeley.com/api/datasets-v2/datasets/"
-                        + relation[0].split("/")[-1]
-                        + "?fields=repository.*"
-                    )
-                )
+                urls.append("https://data.mendeley.com/public-api/datasets/" + relation[0].split("/")[-1])
 
         except StopIteration:
             logger.info("Finished Retrieving ids. Total ids: %s", count)
@@ -108,15 +108,10 @@ def parse():
     logger.info("Retrieving Metadata Sources")
 
     # After we have the ids we use the function declared above and map the list of ids we've obtained from the OAI-PMH and ping their api for metadata.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        response_list = list(pool.map(get_url, urls))
-        # TODO RESPONSE_LIST IS WHAT WE WANT TO CACHE
+    # Responses are parsed in order as they arrive.
+    response_list = ThreadPoolExecutor(max_workers=3).map(get_url, urls)
+    # TODO RESPONSE_LIST IS WHAT WE WANT TO CACHE
 
-    logger.info("Finished Retrieving Metadata Sources. Total Metadata Sources: %s", url_count)
-
-    logger.info("Parsing records")
-
-    # Finally we handle the transformations after retrieving all the metadata.
     for response in response_list:
         if response and response.status_code == 200:
             metadata_count += 1
@@ -141,6 +136,9 @@ def parse():
                 output["name"] = name
             if description := metadata.get("description"):
                 output["description"] = description
+            if method := metadata.get("method"):
+                output["isBasedOn"] = {"@type": "CreativeWork", "name": "Protocol", "description": method}
+            credit_names = []
             if contributors := metadata.get("contributors"):
                 authors = []
                 for contributor in contributors:
@@ -151,36 +149,32 @@ def parse():
                         author_obj["familyName"] = last_name
                     if first_name and last_name:
                         author_obj["name"] = first_name + " " + last_name
+                    credit_names.append(", ".join(part for part in (last_name, first_name) if part))
+                    # orcid_id is a bare ORCID iD; ror_id is a full ROR URL.
+                    if orcid_id := contributor.get("orcid_id"):
+                        author_obj["identifier"] = "https://orcid.org/" + orcid_id
+                    institution = contributor.get("institution") or {}
+                    if institution_name := institution.get("name"):
+                        author_obj["affiliation"] = {"@type": "Organization", "name": institution_name}
+                        if ror_id := institution.get("ror_id"):
+                            author_obj["affiliation"]["identifier"] = ror_id
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
-                distribution_obj = {"@type": "DataDownload"}
+                output["distribution"] = []
                 for file in files:
-                    if filename := file.get("filename"):
-                        distribution_obj["name"] = filename
-                    if content_details := file.get("content_details"):
-                        if content_type := content_details.get("content_type"):
-                            distribution_obj["encodingFormat"] = content_type
-                        if size := content_details.get("size"):
-                            distribution_obj["contentSize"] = size
-                        if created_date := content_details.get("created_date"):
-                            distribution_obj["dateModified"] = parser.parse(created_date).strftime("%Y-%m-%d")
-                        if download_url := content_details.get("download_url"):
-                            distribution_obj["contentUrl"] = download_url
-                    if metrics := content_details.get("metrics"):
-                        if downloads := metrics.get("downloads"):
-                            distribution_obj["aggregateRating"] = {
-                                "@type": "AggregateRating",
-                                "reviewCount": downloads,
-                                "reviewAspect": "downloads",
-                            }
-                        if previews := metrics.get("previews"):
-                            distribution_obj["aggregateRating"] = {
-                                "@type": "AggregateRating",
-                                "reviewCount": previews,
-                                "reviewAspect": "downloads",
-                            }
-                output["distribution"] = distribution_obj
+                    details = file.get("content_details") or {}
+                    download = {
+                        "@type": "DataDownload",
+                        "name": file.get("filename"),
+                        "encodingFormat": details.get("content_type"),
+                        "contentUrl": details.get("download_url"),
+                    }
+                    if size := details.get("size"):
+                        download["contentSize"] = format_size(size)
+                    if created_date := details.get("created_date"):
+                        download["dateModified"] = parser.parse(created_date).strftime("%Y-%m-%d")
+                    output["distribution"].append({key: value for key, value in download.items() if value})
 
             citation_list = []
             if articles := metadata.get("articles"):
@@ -190,10 +184,8 @@ def parse():
                         citation_obj["name"] = title
                     if doi := article.get("doi"):
                         citation_obj["doi"] = doi
-                    if issueNumber := article.get("issueNumber"):
-                        citation_obj["issn"] = issueNumber
-                    if name := article.get("name"):
-                        citation_obj["journalName"] = name
+                    if journal_name := (article.get("journal") or {}).get("name"):
+                        citation_obj["journalName"] = journal_name
                     if url := article.get("url"):
                         citation_obj["url"] = url
                     if citation_obj:
@@ -209,25 +201,56 @@ def parse():
             if publish_date := metadata.get("publish_date"):
                 output["datePublished"] = parser.parse(publish_date).strftime("%Y-%m-%d")
 
+            # Same text as the landing page's citation (JSON-LD citation.text).
+            if credit_names and all(credit_names) and (dataset_version := metadata.get("version")):
+                output["creditText"] = (
+                    f"{'; '.join(credit_names)} ({output['datePublished'][:4]}), '{output['name']}', "
+                    f"Mendeley Data, v{dataset_version}, http://doi.org/{output['doi']}"
+                )
+
+            is_related_to = []
+            article_dois = {citation["doi"].lower() for citation in citation_list if "doi" in citation}
             if related_links := metadata.get("related_links"):
                 for link in related_links:
+                    link_url = link.get("href") or link.get("url")
+                    # A doi.org link to an articles[] paper repeats it.
+                    if link_url and link_url.lower().split("doi.org/")[-1] in article_dois:
+                        continue
                     # A related link is not necessarily an article, and Mendeley's
                     # own link type ("html", "pdf", ...) is not a schema @type, so
                     # keep it in additionalType.
-                    citation_obj = {"@type": "CreativeWork"}
-                    if citation_type := link.get("type"):
-                        citation_obj["additionalType"] = citation_type
-                    if url := link.get("url"):
-                        citation_obj["url"] = url
-                    if href := link.get("href"):
-                        citation_obj["url"] = href
-                    if citation_obj:
-                        citation_list.append(citation_obj)
+                    link_obj = {"@type": "CreativeWork"}
+                    if link_type := link.get("type"):
+                        link_obj["additionalType"] = link_type
+                    if link_url:
+                        link_obj["url"] = link_url
+                    # derived_from and source_of stay in citation: the landing page and
+                    # Mendeley's DataCite export state their direction oppositely.
+                    if link.get("rel") == "related_to":
+                        is_related_to.append(link_obj)
+                    else:
+                        citation_list.append(link_obj)
             if citation_list:
                 output["citation"] = citation_list
+            if is_related_to:
+                output["isRelatedTo"] = is_related_to
+
+            if created_on := metadata.get("created_on"):
+                output["dateCreated"] = parser.parse(created_on).strftime("%Y-%m-%d")
 
             if modified_on := metadata.get("modified_on"):
                 output["dateModified"] = parser.parse(modified_on).strftime("%Y-%m-%d")
+
+            # The API flags only embargoed and confidential datasets. embargo_date stays set after
+            # the embargo ends. Confidential datasets (files by request to the author) are Restricted.
+            embargo_date = metadata.get("embargo_date")
+            if embargo_date and parser.parse(embargo_date).date() >= datetime.now(timezone.utc).date():
+                output["conditionsOfAccess"] = "Embargoed"
+            elif metadata.get("confidential"):
+                output["conditionsOfAccess"] = "Restricted"
+            else:
+                output["conditionsOfAccess"] = "Open"
+                output["isAccessibleForFree"] = True
 
             if links := metadata.get("links"):
                 output["url"] = links["view"]
@@ -247,7 +270,7 @@ def parse():
                     if name := funder.get("name"):
                         funder_info["name"] = name
                     if identity := funder.get("identity"):
-                        funder_info["identifier"] = identity
+                        funder_info["identifier"] = CROSSREF_FUNDER_URL.sub("", identity)
 
                     if funder_info:
                         funding_entry["funder"] = funder_info
@@ -262,3 +285,5 @@ def parse():
                     output["funding"] = funding
 
             yield output
+
+    logger.info("Finished Retrieving Metadata Sources. Total Metadata Sources: %s", url_count)

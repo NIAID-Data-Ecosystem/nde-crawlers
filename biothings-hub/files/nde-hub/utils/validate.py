@@ -76,7 +76,9 @@ PLACEHOLDER_TERMS = frozenset(
 # What a place named by a placeholder can still tell us; such a place loses only its name.
 _PLACE_DETAILS = ("geo", "identifier", "alternateName")
 
-_BREAK_TAGS = re.compile(r"(<br\s*/?>|</p>)", re.IGNORECASE)
+_BREAK_TAGS = re.compile(
+    r"(<br\s*/?>|</(?:p|div|h[1-6]|li|dt|dd|tr|td|th|blockquote|pre|table|ul|ol|section)\s*>)", re.IGNORECASE
+)
 
 _SCORE_FIELDS = {
     "DataCollection": (

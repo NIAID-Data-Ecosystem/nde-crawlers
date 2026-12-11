@@ -1,8 +1,8 @@
 """Article→dataset citations from Make Data Count (MDC).
 
 Runs for Dataset records once the `mdc` source is uploaded. A
-record's `_id`, `identifier` and `doi`, and its URL for SRA accessions, are
-looked up in the source's collection:
+record's `_id`, `identifier` and `doi`, its URL for SRA accessions, and the
+Zenodo versions in its `sameAs` are looked up in the source's collection:
 
   * Primary papers are added to `citation` when the record has none,
   * Secondary (reuse) papers are added to `citedBy`,
@@ -21,17 +21,15 @@ import html
 import re
 import time
 from collections import Counter
-from datetime import date
 from itertools import batched
 from urllib.parse import urlparse
 
 import bson
-import requests
 from config import GEO_API_KEY, GEO_EMAIL, logger
 
 from . import article_ids, lookups
 from .cache import Cache
-from .common import as_list, dict_entries
+from .common import as_list, dict_entries, partial_date, pubmed_date, request_json
 
 # Links uploaded by the `mdc` source, one document per link.
 COLLECTION = "mdc"
@@ -49,12 +47,13 @@ ACCESSION_REPOSITORIES = frozenset(
 # GenBank/ENA/DDBJ rows are kept for SRA studies and runs only.
 SRA_REPOSITORY = "GenBank/ENA/DDBJ"
 SRA_ACCESSION = re.compile(r"[SED]R[PXRS]\d+", re.IGNORECASE)
+# A Zenodo record's versions, listed in `sameAs`; MDC links many datasets by a version DOI.
+ZENODO_RECORD = re.compile(r"https?://zenodo\.org/records?/(\d+)")
 
 EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 CROSSREF_URL = "https://api.crossref.org/works"
 _TOOL = "nde-hub"
 
-_DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 _DOI = re.compile(r"10\.\d{4,9}/\S+")
 # Version suffixes, stripped on both sides so any version of a dataset matches.
 _VERSIONED = (
@@ -69,12 +68,6 @@ _PMCID = re.compile(r"\bPMC\d+\b", re.IGNORECASE)
 # Crossref titles carry JATS/HTML markup and entities.
 _MARKUP = re.compile(r"<[^>]+>")
 _SPACES = re.compile(r"\s+")
-_MONTHS = {
-    name: number
-    for number, name in enumerate(
-        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
-    )
-}
 
 _ESUMMARY_SIZE = 200
 _CROSSREF_SIZE = 100
@@ -82,13 +75,6 @@ _CROSSREF_SIZE = 100
 # pool (with mailto) allows 3, its public pool 1.
 _NCBI_PAUSE = 0.11 if GEO_API_KEY else 0.34
 _CROSSREF_PAUSE = 0.4 if GEO_EMAIL else 1.0
-
-_MISS_SECONDS = 90 * 86400
-_ATTEMPTS = 5
-_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_RETRY_SECONDS = 5
-_MAX_RETRY_AFTER = 120
-_TIMEOUT = (10, 120)
 
 # A record gaining more reuse papers than this is size-checked. Above the limit
 # its MDC citedBy entries are dropped, so finalize does not drop the record.
@@ -134,12 +120,10 @@ def kept_links(rows, counts):
 # Matching
 # ---------------------------------------------------------------------------
 def normalize_id(value):
-    """`value` casefolded, without a `doi:` or doi.org prefix; None if empty."""
+    """`value` as `article_ids.normalize_doi` gives it; an int as its digits."""
     if isinstance(value, int) and not isinstance(value, bool):
         value = str(value)
-    if not isinstance(value, str):
-        return None
-    return _DOI_PREFIX.sub("", value.strip()).casefold() or None
+    return article_ids.normalize_doi(value)
 
 
 def version_base(key):
@@ -157,13 +141,16 @@ def dataset_key(value):
 
 
 def record_keys(doc):
-    """Lookup keys of a record: its `_id`, identifiers, DOIs and SRA accession URL."""
+    """Lookup keys of a record: its `_id`, identifiers, DOIs, SRA accession URL and Zenodo version DOIs."""
     keys = {dataset_key(value) for value in [doc.get("_id"), *as_list(doc.get("identifier")), *as_list(doc.get("doi"))]}
     for url in as_list(doc.get("url")):
         if isinstance(url, str):
             segment = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
             if SRA_ACCESSION.fullmatch(segment):
                 keys.add(segment.casefold())
+    for url in as_list(doc.get("sameAs")):
+        if isinstance(url, str) and (match := ZENODO_RECORD.fullmatch(url.strip())):
+            keys.add(f"10.5281/zenodo.{match.group(1)}")
     keys.discard(None)
     return keys
 
@@ -216,34 +203,6 @@ def _has_citation(doc):
 # ---------------------------------------------------------------------------
 # Describing citing papers
 # ---------------------------------------------------------------------------
-def _request_json(method, url, **kwargs):
-    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After)."""
-    for attempt in range(1, _ATTEMPTS + 1):
-        try:
-            response = requests.request(method, url, timeout=_TIMEOUT, **kwargs)
-        except (requests.ConnectionError, requests.Timeout) as error:
-            if attempt == _ATTEMPTS:
-                raise
-            logger.warning("%s failed (%s); retrying in %ss", url, type(error).__name__, _RETRY_SECONDS * attempt)
-            time.sleep(_RETRY_SECONDS * attempt)
-            continue
-        if response.status_code in _RETRY_STATUSES and attempt < _ATTEMPTS:
-            delay = _retry_after(response, _RETRY_SECONDS * attempt)
-            logger.warning("%s returned HTTP %s; retrying in %ss", url, response.status_code, delay)
-            time.sleep(delay)
-            continue
-        response.raise_for_status()
-        return response.json()
-    raise RuntimeError("Request retry loop ended unexpectedly")
-
-
-def _retry_after(response, default):
-    try:
-        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
-    except (KeyError, ValueError):
-        return default
-
-
 def _ncbi_params():
     params = {"tool": _TOOL}
     if GEO_EMAIL:
@@ -256,36 +215,6 @@ def _ncbi_params():
 def _text(value):
     """`value` without markup or HTML entities, on one line."""
     return _SPACES.sub(" ", html.unescape(_MARKUP.sub("", value))).strip()
-
-
-def _partial_date(year, month=None, day=None):
-    """ISO date of only the parts given, or None if they are not a real date."""
-    try:
-        date(year, month or 1, day or 1)
-    except (TypeError, ValueError):
-        return None
-    if month is None:
-        return f"{year:04d}"
-    if day is None:
-        return f"{year:04d}-{month:02d}"
-    return f"{year:04d}-{month:02d}-{day:02d}"
-
-
-def _pubmed_date(pubdate):
-    """The parts of a PubMed date it states: '2016 Oct 14', '2019 Mar', '2019'.
-
-    Seasons and ranges keep only the year. Nothing is filled in.
-    """
-    parts = pubdate.split()
-    if not parts or not re.fullmatch(r"\d{4}", parts[0]):
-        return None
-    year = int(parts[0])
-    month = _MONTHS.get(parts[1].casefold()) if len(parts) > 1 else None
-    if not month:
-        return _partial_date(year)
-    if len(parts) > 2 and parts[2].isdigit():
-        return _partial_date(year, month, int(parts[2])) or _partial_date(year, month)
-    return _partial_date(year, month)
 
 
 def _pubmed_description(summary):
@@ -302,7 +231,7 @@ def _pubmed_description(summary):
         description["name"] = title
     if journal := _text(summary.get("fulljournalname") or summary.get("source") or ""):
         description["journalName"] = journal
-    if published := _pubmed_date(summary.get("pubdate") or ""):
+    if published := pubmed_date(summary.get("pubdate") or ""):
         description["datePublished"] = published
     authors = [
         {"@type": "Organization" if author.get("authtype") == "CollectiveName" else "Person", "name": author["name"]}
@@ -326,7 +255,7 @@ def _crossref_description(work):
         if not isinstance(part, int):
             break
         parts.append(part)
-    if parts and (published := _partial_date(*parts)):
+    if parts and (published := partial_date(*parts)):
         description["datePublished"] = published
     return description
 
@@ -337,7 +266,7 @@ def _pubmed_descriptions(pmids):
     for chunk in batched(sorted(pmids), _ESUMMARY_SIZE):
         data = {"db": "pubmed", "id": ",".join(chunk), "retmode": "json", **_ncbi_params()}
         try:
-            result = _request_json("POST", EUTILS_URL + "esummary.fcgi", data=data).get("result", {})
+            result = request_json("POST", EUTILS_URL + "esummary.fcgi", data=data).get("result", {})
         except Exception as error:
             logger.warning("PubMed ESummary failed for %s PMIDs: %s", len(chunk), error)
             failed.update(chunk)
@@ -362,7 +291,7 @@ def _crossref_descriptions(dois):
         if GEO_EMAIL:
             params["mailto"] = GEO_EMAIL
         try:
-            message = _request_json("GET", CROSSREF_URL, params=params).get("message", {})
+            message = request_json("GET", CROSSREF_URL, params=params).get("message", {})
         except Exception as error:
             logger.warning("Crossref failed for %s DOIs: %s", len(chunk), error)
             failed.update(chunk)
@@ -405,7 +334,7 @@ def _describe(dois):
 
     crossref_dois = [doi for doi in dois if doi not in described and doi not in failed]
     works = CROSSREF.get_many(crossref_dois)
-    crossref_misses = CROSSREF.misses(crossref_dois, max_age=_MISS_SECONDS)
+    crossref_misses = CROSSREF.misses(crossref_dois)
     ask = [doi for doi in crossref_dois if doi not in works and doi not in crossref_misses]
     if ask:
         fetched, absent, crossref_failed = _crossref_descriptions(ask)
@@ -514,7 +443,7 @@ def _attach(doc, papers, described, failed, stats, created):
         )
 
 
-def add_data_citations(docs):
+def add_data_citations(docs, source=None):
     """Add MDC papers and reuse counters to the Dataset records in `docs`, in place.
 
     `docs` is one pipeline batch; every record in it is looked up at once.

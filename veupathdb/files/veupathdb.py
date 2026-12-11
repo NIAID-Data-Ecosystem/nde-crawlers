@@ -1,11 +1,64 @@
 import datetime
+import html
 import logging
+import re
 import time
+from urllib.parse import parse_qs, urlparse
 
 import requests
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
+
+WEBAPP_URL = "https://veupathdb.org/veupathdb"
+TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
+ACCESSION_PATTERN = re.compile(
+    r"^(PRJ[DEN][A-Z]\d+|GC[AF]_\d+(?:\.\d+)?|G(?:SE|PL|DS)\d+|[DES]R[APRSX]\d+|SAM[DEN][A-Z]?\d+|[AE]-[A-Z]{4}-\d+)$"
+)
+# Version strings that start with a date: 2011-09-02, 2015_05_29, 2009-11, 06-2020 or 2004, optionally followed by a
+# _tag such as _fromEbi or _gus4
+VERSION_DATE_PATTERN = re.compile(
+    r"^(?:(?P<year>(?:19|20)\d{2})(?:[-_](?P<month>\d{1,2})(?:[-_](?P<day>\d{1,2}))?)?"
+    r"|(?P<month_first>\d{1,2})-(?P<year_last>(?:19|20)\d{2}))(?:_|$)"
+)
+RELEASE_DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}")
+# VEuPathDB's release date for datasets loaded before release history was kept (UniDB 1.0), not a real date
+PLACEHOLDER_RELEASE = "2005-01-01"
+
+
+def _strip_tags(text):
+    return html.unescape(TAG_PATTERN.sub("", text)).strip()
+
+
+def _version_date(version):
+    """Date `version` starts with, as YYYY-MM-DD, YYYY-MM or YYYY at the precision given; None if it has none."""
+    if match := VERSION_DATE_PATTERN.match(version or ""):
+        year, month, day = match["year"] or match["year_last"], match["month"] or match["month_first"], match["day"]
+        # an impossible date would fail the hub's add_date for the whole upload
+        try:
+            datetime.date(int(year), int(month or 1), int(day or 1))
+        except ValueError:
+            return None
+        return "-".join(f"{int(part):02d}" for part in (year, month, day) if part)
+    return None
+
+
+def _release_date(value):
+    """The YYYY-MM-DD date `value` starts with; None for the 2005-01-01 placeholder or no valid date."""
+    if not (match := RELEASE_DATE_PATTERN.match(value or "")) or match.group() == PLACEHOLDER_RELEASE:
+        return None
+    try:
+        return datetime.date.fromisoformat(match.group()).isoformat()
+    except ValueError:
+        return None
+
+
+def _accession(url):
+    """Accession in the last path segment or the acc/term query parameter of `url`, if any."""
+    parsed = urlparse(url)
+    query = parse_qs(parsed.query)
+    candidates = parsed.path.rstrip("/").split("/")[-1:] + query.get("acc", []) + query.get("term", [])
+    return next((candidate for candidate in candidates if ACCESSION_PATTERN.match(candidate)), None)
 
 
 # The whole source arrives in one large response, so a dropped connection or an
@@ -47,7 +100,7 @@ def _get_with_retries(url, timeout=REQUEST_TIMEOUT, retries=MAX_RETRIES):
 
 def record_generator():
     # API call that returns a list of all available data records
-    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["primary_key","organism_prefix","eupath_release","newcategory","summary","contact","wdk_weight","version","institution","build_number_introduced","pmids_download","release_policy","short_attribution","type","genecount"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","References","HyperLinks","GeneTypeCounts","TranscriptTypeCounts"],"attributeFormat":"text"}'
+    api_command = 'https://veupathdb.org/veupathdb/service/record-types/dataset/searches/AllDatasets/reports/standard?reportConfig={"attributes":["eupath_release","newcategory","summary","version","release_policy","short_attribution","type","description","short_display_name","caveat","protocol"],"tables":["Publications","Contacts","GenomeHistory","DatasetHistory","Version","HyperLinks","GeneTypeCounts","AssociatedDatasets"],"attributeFormat":"text"}'
     # send and retrieve request call
     request = _get_with_retries(api_command)
     json_records = request.json()
@@ -72,12 +125,12 @@ def record_generator():
         )
 
         # set name to records.displayName
-        _record_dict["name"] = _record_dict["displayName"]
+        _record_dict["name"] = _strip_tags(_record_dict["displayName"])
         # set identifier to records.id.value
         _record_dict["identifier"] = _record_dict["id"][0]["value"]
 
         # get pmid for, set as string for helper function
-        pmids_list = [_dict.pop("pmid") for _dict in _record_dict["tables"]["Publications"]]
+        pmids_list = [pmid for _dict in _record_dict["tables"]["Publications"] if (pmid := _dict.pop("pmid"))]
         if pmids_list:
             if len(pmids_list) == 1:
                 _record_dict["pmids"] = pmids_list[0]
@@ -85,82 +138,122 @@ def record_generator():
                 _record_dict["pmids"] = ",".join(pmids_list)
 
         # attributes
-        _record_dict["description"] = _record_dict["attributes"].pop("summary")
-        _record_dict["measurementTechnique"] = {"@type": "DefinedTerm", "name": _record_dict["attributes"].pop("type")}
-        # `project_id` named the component site (PlasmoDB, ToxoDB, ...). Those
-        # merged into UniDB and the attribute was retired, so this is only set
-        # if VEuPathDB ever brings it back rather than inventing a publisher.
-        if project_id := _record_dict["attributes"].pop("project_id", None):
-            _record_dict["sdPublisher"] = {"@type": "DataCatalog", "name": project_id}
-        _record_dict["creditText"] = _record_dict["attributes"].pop("short_attribution")
+        # summary is kept ahead of description unless description already contains it
+        summary = _record_dict["attributes"].pop("summary") or ""
+        description = _record_dict["attributes"].pop("description") or ""
+        if " ".join(_strip_tags(summary).split()) in " ".join(_strip_tags(description).split()):
+            summary = ""
+        description = "\n\n".join(part for part in (summary, description) if part)
+        # caveat and protocol are appended unless the description already has them; usage is not mapped
+        for extra in (_record_dict["attributes"].pop("caveat"), _record_dict["attributes"].pop("protocol")):
+            if extra and " ".join(_strip_tags(extra).split()) not in " ".join(_strip_tags(description).split()):
+                description = "\n\n".join(part for part in (description, extra) if part)
+        if description:
+            _record_dict["description"] = description
 
-        if _record_dict["attributes"]["release_policy"]:
-            _record_dict["conditionOfAccess"] = _record_dict["attributes"].pop("release_policy")
+        if technique := _record_dict["attributes"].pop("type"):
+            _record_dict["measurementTechnique"] = {"@type": "DefinedTerm", "name": technique}
+        if newcategory := _record_dict["attributes"].pop("newcategory"):
+            _record_dict["keywords"] = [newcategory]
 
-        # tablexs.Contacts
-        _record_dict["author"] = [
-            {
-                "@type": "Person",
-                "name": _dict.pop("contact_name"),
-                "affiliation": {"@type": "Organization", "name": str(_dict.pop("affiliation"))},
-            }
-            for _dict in _record_dict["tables"]["Contacts"]
-        ]
+        if short_name := _strip_tags(_record_dict["attributes"].pop("short_display_name") or ""):
+            if short_name != _record_dict["name"]:
+                _record_dict["alternateName"] = short_name
+        if credit_text := _record_dict["attributes"].pop("short_attribution"):
+            _record_dict["creditText"] = credit_text
 
-        if _record_dict["attributes"]["version"]:
-            try:
-                version_date = _record_dict["attributes"]["version"]
-                date_updated = datetime.datetime.strptime(version_date, "%Y-%m-%d").date().isoformat()
-            except Exception:
-                date_updated = None
-                logging.debug(
-                    "[INFO] BAD DATE FROM _record_dict['attributes']['version']: %s"
-                    % _record_dict["attributes"]["version"]
-                )
+        if release_policy := _record_dict["attributes"].pop("release_policy"):
+            _record_dict["usageInfo"] = {"@type": "CreativeWork", "description": _strip_tags(release_policy)}
 
-        # tables.GenomeHistory
-        release_dates = [hit["release_date"] for hit in _record_dict["tables"]["GenomeHistory"]]
-        # if multiple dates passed, keep the most recent date
+        # tables.Contacts; empty affiliations are omitted
+        authors = []
+        for _dict in _record_dict["tables"]["Contacts"]:
+            author = {"@type": "Person", "name": _dict.pop("contact_name")}
+            if affiliation := (_dict.pop("affiliation") or "").strip():
+                author["affiliation"] = {"@type": "Organization", "name": affiliation}
+            authors.append(author)
+        _record_dict["author"] = authors
+
+        # tables.DatasetHistory and GenomeHistory: the dataset's and its genome's releases in VEuPathDB
+        release_dates = sorted(
+            date
+            for table in ("DatasetHistory", "GenomeHistory")
+            for hit in _record_dict["tables"][table]
+            if (date := _release_date(hit["release_date"]))
+        )
+        # datePublished: the first release, else the provider's version date (tables.Version)
+        version_dates = [_version_date(hit["version"]) for hit in _record_dict["tables"]["Version"]]
         if release_dates:
-            try:
-                if date_updated:
-                    iso_list = [
-                        datetime.datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in release_dates
-                    ].append(date_updated)
-                else:
-                    iso_list = [datetime.datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in release_dates]
-                date_updated = sorted(iso_list)[-1]
-            except Exception:
-                logging.debug("[INFO] BAD DATE FROM _record_dict['tables']['Version']: %s" % release_dates)
+            _record_dict["datePublished"] = release_dates[0]
+        elif version_dates and all(version_dates):
+            _record_dict["datePublished"] = min(version_dates)
+        # dateModified: the latest release, current release (eupath_release) or version date
+        modified_dates = release_dates + [
+            date
+            for date in (
+                _release_date(_record_dict["attributes"]["eupath_release"]),
+                _version_date(_record_dict["attributes"]["version"]),
+            )
+            if date
+        ]
+        if modified_dates:
+            _record_dict["dateModified"] = max(modified_dates)
 
-        if date_updated:
-            _record_dict["dateModified"] = date_updated
+        # organism "ALL" marks reference resources that span all organisms
+        species = [
+            {"@type": "DefinedTerm", "name": hit["organism"]}
+            for hit in _record_dict["tables"]["Version"]
+            if hit["organism"] and hit["organism"] != "ALL"
+        ]
+        if species:
+            _record_dict["species"] = species
 
-        # tables.Version
-        published_dates = [hit["version"] for hit in _record_dict["tables"]["Version"]]
-        if published_dates:
-            try:
-                _iso_list = [datetime.datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in published_dates]
-                date_published = sorted(_iso_list)[0]
-                _record_dict["datePublished"] = date_published
-            except Exception:
-                logging.debug("[INFO] BAD DATE FROM _record_dict['tables']['Version']: %s" % published_dates)
+        # tables.HyperLinks: links go to isBasedOn; empty and malformed URLs and VEuPathDB dataset pages (retired, or
+        # already in AssociatedDatasets) are dropped
+        # tables.GenomeHistory: the current INSDC assembly
+        is_based_on = []
+        for hit in _record_dict["tables"]["HyperLinks"]:
+            url = (hit["url"] or "").strip()
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc or "/record/dataset/" in parsed.path:
+                continue
+            work = {"@type": "CreativeWork", "url": url}
+            if name := _strip_tags(hit["text"] or ""):
+                work["name"] = name
+            if accession := _accession(url):
+                work["identifier"] = accession
+            is_based_on.append(work)
+        assemblies = [
+            hit
+            for hit in _record_dict["tables"]["GenomeHistory"]
+            if re.match(r"^GC[AF]_\d+", hit["genome_version"] or "")
+        ]
+        if assemblies:
+            assembly = max(assemblies, key=lambda hit: hit["release_date"] or "")
+            if assembly["genome_version"] not in {work.get("identifier") for work in is_based_on}:
+                work = {"@type": "CreativeWork", "identifier": assembly["genome_version"]}
+                if (assembly["assembly_url"] or "").startswith("http"):
+                    work["url"] = assembly["assembly_url"]
+                is_based_on.append(work)
+        if is_based_on:
+            _record_dict["isBasedOn"] = is_based_on
 
-        if _record_dict["tables"]["Version"]:
-            _record_dict["species"] = [
-                {"@type": "DefinedTerm", "name": hit["organism"]} for hit in _record_dict["tables"]["Version"]
-            ]
-
-        # tables.HyperLinks
-        if _record_dict["tables"]["HyperLinks"]:
-            _record_dict["distribution"] = [
-                {"@type": "DataDownload", "name": hit["text"], "url": hit["url"]}
-                for hit in _record_dict["tables"]["HyperLinks"]
-            ]
+        # tables.AssociatedDatasets
+        related = {}
+        for hit in _record_dict["tables"]["AssociatedDatasets"]:
+            dataset_id = hit["associated_dataset_id"]
+            if dataset_id and dataset_id != _record_dict["identifier"] and dataset_id not in related:
+                related[dataset_id] = {
+                    "@type": "Dataset",
+                    "identifier": dataset_id,
+                    "url": f"{WEBAPP_URL}/app/record/dataset/{dataset_id}",
+                }
+                if hit["display_name"]:
+                    related[dataset_id]["name"] = _strip_tags(hit["display_name"])
+        if related:
+            _record_dict["isRelatedTo"] = list(related.values())
 
         # table.GeneTypeCounts
-        # TODO DO WE NEED THIS?
-        # gene_counts = [hit["gene_count"] for hit in _record_dict["tables"]["GeneTypeCounts"]]
         gene_refs = [hit["gene_type"] for hit in _record_dict["tables"]["GeneTypeCounts"]]
         if gene_refs:
             _record_dict["variableMeasured"] = {"@type": "DefinedTerm", "name": gene_refs[0]}

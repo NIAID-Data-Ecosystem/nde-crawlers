@@ -11,17 +11,17 @@ UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
 
+import hashlib
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from email.utils import parsedate_to_datetime
 from itertools import batched
 
 import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list, supports_description_enrichment
+from .common import _retry_after, as_list, supports_description_enrichment
 from .taxonomy import classify_from_lineage
 from .term_matching import (
     compact_term_text,
@@ -69,7 +69,6 @@ _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 _EXTRACT_MAX_ATTEMPTS = 4
 _EXTRACT_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
-_EXTRACT_FAILURE_TTL_SECONDS = 60 * 60
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
 _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 60 * 60
 
@@ -104,6 +103,25 @@ BASIC_DROP_LIST = frozenset(
         "california",
         "omicron",
         "sonoma",
+        "binary",
+        "prospero",
+        "de los",
+        "to-go",
+        "obama",
+        "panda",
+        "pandas",
+        "microbiota",
+        "japonica",
+        "alle",
+        "nasa",
+        "amazonia",
+        "corona",
+        "oceania",
+        "scotia",
+        "radix",
+        "eos",
+        "codon",
+        "metagenomes",
     }
 )
 
@@ -219,15 +237,14 @@ ADVANCED_DROP_RULES = {
 
 ONTOLOGY_PRIORITY = {"MONDO": 0, "HPO": 1, "DOID": 2, "NCIT": 3}
 
-# Record _id -> EXTRACT's TSV response; a miss is a failed request, retried after
-# _EXTRACT_FAILURE_TTL_SECONDS.
+# _extract_key -> EXTRACT's TSV response, kept: edited text gets a new key. A miss is a failed
+# request, retried after an hour.
 EXTRACT_RESPONSES = {
-    _SPECIES_TYPE: Cache("extract_species", normalize=False),
-    _DISEASE_TYPE: Cache("extract_disease", normalize=False),
+    _SPECIES_TYPE: Cache("extract_species", normalize=False, max_age=None, miss_age=3600),
+    _DISEASE_TYPE: Cache("extract_disease", normalize=False, max_age=None, miss_age=3600),
 }
-# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure, retried after 90 days.
+# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure.
 TAXON_DETAILS = Cache("taxon_details", normalize=False)
-_TAXON_MISS_SECONDS = 90 * 86400
 # Rejected species mention/candidate keys and disease lookup keys, as misses.
 REJECTED_SPECIES = Cache("description_species_rejects", normalize=False)
 REJECTED_DISEASES = Cache("health_condition_rejects")
@@ -285,21 +302,6 @@ def _entity_types_param(entity_types):
     if isinstance(entity_types, str):
         return entity_types
     return " ".join(entity_types)
-
-
-def _retry_delay(response, attempt):
-    """Honor Retry-After when possible, otherwise use exponential backoff."""
-    retry_after = response.headers.get("Retry-After")
-    if retry_after:
-        try:
-            return max(0.0, float(retry_after))
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(retry_after)
-                return max(0.0, retry_at.timestamp() - time.time())
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return float(2**attempt)
 
 
 def _reset_extract_circuit():
@@ -383,7 +385,7 @@ def query_extract_api(description, entity_types, session=None):
             if attempt + 1 == _EXTRACT_MAX_ATTEMPTS:
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            delay = _retry_delay(response, attempt)
+            delay = _retry_after(response, 2**attempt)
             logger.warning(
                 "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs",
                 response.status_code,
@@ -452,8 +454,21 @@ def _tagged_entities(response_text, entity_type):
     ]
 
 
+def _extract_text(doc):
+    """The text EXTRACT reads: the description, then any `text` a source keeps unindexed for
+    mining only (BioProject's free-text Phenotype/Disease)."""
+    parts = [doc.get("description"), *as_list(doc.get("text"))]
+    return ". ".join(str(part).strip().rstrip(".") for part in parts if part and str(part).strip())
+
+
+def _extract_key(doc):
+    """A record's EXTRACT cache key: its _id and a digest of the text read, whitespace collapsed."""
+    text = " ".join(_extract_text(doc).split())
+    return f"{doc['_id'].lower()}#{hashlib.sha1(text.encode('utf-8')).hexdigest()[:16]}"
+
+
 def _extract_entities(doc_list):
-    """Add `fromEXTRACT` species / healthCondition stubs from each description."""
+    """Add `fromEXTRACT` species / healthCondition stubs from each description (and `text`)."""
     started = time.monotonic()
     count = 0
     requested = {_SPECIES_TYPE: 0, _DISEASE_TYPE: 0}
@@ -469,17 +484,17 @@ def _extract_entities(doc_list):
         species_ids = []
         disease_ids = []
         for doc in chunk_docs:
-            if not doc.get("description"):
+            if not _extract_text(doc):
                 continue
             if "species" not in doc and "infectiousAgent" not in doc:
-                species_ids.append(doc["_id"].lower())
+                species_ids.append(_extract_key(doc))
             if "healthCondition" not in doc:
-                disease_ids.append(doc["_id"].lower())
+                disease_ids.append(_extract_key(doc))
 
         ids_by_type = {_SPECIES_TYPE: species_ids, _DISEASE_TYPE: disease_ids}
         cached_by_type = {kind: EXTRACT_RESPONSES[kind].get_many(ids) for kind, ids in ids_by_type.items()}
         failed_by_type = {
-            kind: EXTRACT_RESPONSES[kind].misses(ids, max_age=_EXTRACT_FAILURE_TTL_SECONDS)
+            kind: EXTRACT_RESPONSES[kind].misses(ids)
             for kind, ids in ids_by_type.items()
         }
         pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
@@ -490,10 +505,10 @@ def _extract_entities(doc_list):
             if count % 1000 == 0:
                 logger.info("EXTRACT: processed %s documents", count)
 
-            description = doc.get("description")
+            description = _extract_text(doc)
             if not description:
                 continue
-            ndeid = doc["_id"].lower()
+            ndeid = _extract_key(doc)
             needed_types = []
             if "species" not in doc and "infectiousAgent" not in doc:
                 needed_types.append(_SPECIES_TYPE)
@@ -610,10 +625,6 @@ def _extract_entities(doc_list):
         time.monotonic() - started,
     )
     return doc_list
-
-
-def _already_named(entries, name):
-    return any(entry.get("name") == name or name in entry.get("alternateName", []) for entry in entries)
 
 
 # ---------------------------------------------------------------------------
@@ -927,7 +938,7 @@ def _load_candidate_taxa(identifiers):
         return {}, set()
 
     started = time.monotonic()
-    failed_ids = TAXON_DETAILS.misses(identifiers, max_age=_TAXON_MISS_SECONDS)
+    failed_ids = TAXON_DETAILS.misses(identifiers)
     details_by_id = TAXON_DETAILS.get_many(set(identifiers) - failed_ids)
     missing = [
         identifier for identifier in identifiers if identifier not in failed_ids and identifier not in details_by_id
@@ -1150,7 +1161,10 @@ def _insert_disease(doc_list, disease_mapping):
         for disease in doc["healthCondition"]:
             original_name = (disease.get("name") or "").lower()
             identifier = disease.get("identifier")
-            if original_name in preserved_names or (identifier and identifier in preserved_identifiers):
+            if disease.get("fromPMID") or (
+                disease.get("fromEXTRACT")
+                and (original_name in preserved_names or (identifier and identifier in preserved_identifiers))
+            ):
                 continue
             standardized = disease_mapping.get(_disease_mapping_key(disease))
             if not standardized:
@@ -1171,7 +1185,11 @@ def _insert_disease(doc_list, disease_mapping):
                     doc.get("_id"),
                 )
                 continue
-            updated.append(dict(standardized, originalName=disease["name"]))
+            term = dict(standardized, originalName=disease["name"])
+            if not disease.get("fromEXTRACT"):
+                # The source's own condition, standardized here.
+                term.pop("fromEXTRACT", None)
+            updated.append(term)
 
         if conditions := preserved + updated:
             doc["healthCondition"] = conditions
@@ -1181,7 +1199,10 @@ def _insert_disease(doc_list, disease_mapping):
 
 
 def _standardize_extracted_diseases(doc_list):
-    """Standardize the health conditions of every record that has uncurated ones."""
+    """Standardize EXTRACT's health conditions and the source's uncurated ones.
+
+    The source's stay the source's: no `fromEXTRACT`, and kept when no ontology term matches.
+    """
 
     disease_lookups = set()
     for doc in doc_list:
@@ -1264,7 +1285,9 @@ def _standardize_extracted_diseases(doc_list):
             kept = [
                 disease
                 for disease in doc["healthCondition"]
-                if disease.get("isCurated") is not None or _disease_mapping_key(disease) not in incompatible_lookups
+                if not disease.get("fromEXTRACT")
+                or disease.get("isCurated") is not None
+                or _disease_mapping_key(disease) not in incompatible_lookups
             ]
             if kept:
                 doc["healthCondition"] = kept
@@ -1276,8 +1299,12 @@ def _standardize_extracted_diseases(doc_list):
     return _insert_disease(doc_list, disease_mapping)
 
 
+def _origin_rank(disease):
+    return 2 if disease.get("fromEXTRACT") else 1 if disease.get("fromPMID") else 0
+
+
 def _dedupe_diseases(doc_list):
-    """Unify duplicate health conditions, preferring PMID-derived terms then ontology rank."""
+    """Unify duplicate health conditions: the source's term, then PubTator's, then EXTRACT's, then by ontology rank."""
     for doc in doc_list:
         if "healthCondition" not in doc:
             continue
@@ -1290,10 +1317,10 @@ def _dedupe_diseases(doc_list):
                 unique_map[key] = disease
                 continue
 
-            if existing.get("fromPMID") is True:
-                continue
-            if disease.get("fromPMID") is True:
-                unique_map[key] = disease
+            new_rank, existing_rank = _origin_rank(disease), _origin_rank(existing)
+            if new_rank != existing_rank:
+                if new_rank < existing_rank:
+                    unique_map[key] = disease
                 continue
 
             new_priority = ONTOLOGY_PRIORITY.get(disease.get("inDefinedTermSet"), 999)
@@ -1308,7 +1335,7 @@ def _dedupe_diseases(doc_list):
 # ---------------------------------------------------------------------------
 # The pipeline stage
 # ---------------------------------------------------------------------------
-def augment_from_descriptions(docs):
+def augment_from_descriptions(docs, source=None):
     """Mine species and health conditions out of each record's description."""
     # Keep this guard at the augmentation boundary as well as in the pipeline.
     doc_list = [doc for doc in docs if supports_description_enrichment(doc)]

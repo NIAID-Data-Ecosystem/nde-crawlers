@@ -16,10 +16,10 @@ import datetime
 import itertools
 import logging
 import os
+import re
 import tarfile
 import xml.etree.ElementTree as ET
 
-import dateutil.parser
 import requests
 
 logging.basicConfig(level=logging.INFO)
@@ -33,6 +33,38 @@ MAX_FAILED_RECORDS = 1000
 
 # DataCite kernel-4 namespace, used as an ElementTree tag prefix.
 NS = "{http://datacite.org/schema/kernel-4}"
+
+# DataCite relationType -> NDE field
+RELATIONS = {
+    "IsCitedBy": "citedBy",
+    "IsSupplementTo": "citation",
+    "IsDescribedBy": "citation",
+    "IsDocumentedBy": "citation",
+    "IsDerivedFrom": "isBasedOn",
+    "IsCompiledBy": "isBasedOn",
+    "IsSourceOf": "isBasisFor",
+    "HasPart": "hasPart",
+    "IsPartOf": "isPartOf",
+    "IsSupplementedBy": "isRelatedTo",
+}
+# resourceTypeGeneral values of Zenodo's publication resource types
+PUBLICATION_TYPES = {
+    "Book",
+    "BookChapter",
+    "ConferencePaper",
+    "ConferenceProceeding",
+    "Dissertation",
+    "JournalArticle",
+    "Preprint",
+    "Report",
+    "Standard",
+    "Text",
+}
+# Fields whose index mapping has `doi`; the others take a DOI as `identifier`.
+DOI_FIELDS = {"citation", "citedBy", "isBasedOn"}
+# Zenodo's dates are EDTF level 0: YYYY, YYYY-MM, YYYY-MM-DD or a range "a/b"
+ISO_DATE = re.compile(r"(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T\S*)?)?)?")
+
 
 # schema.org types for (resourceTypeGeneral, resourceType) pairs. Built at runtime from Zenodo's resource type vocabulary.
 def _build_type_mapping():
@@ -61,30 +93,100 @@ def _find_date(root, *date_types):
 
 
 def _date_modified(root):
-    """Return an ISO date string from DataCite <dates>, preferring Updated."""
+    """Return the date from DataCite <dates>, preferring Updated."""
     el = _find_date(root, "Updated", "Issued")
     if el is None or not el.text:
         return None
-    try:
-        return dateutil.parser.parse(el.text, ignoretz=True).date().isoformat()
-    except (dateutil.parser.ParserError, ValueError):
-        return None
+    # a range gives its start
+    return _iso_date(el.text.split("/")[0])
 
 
 def _date_published(root):
-    """Return an ISO datetime string from the Issued date (else the first date)."""
+    """Return the Issued date (else the first date)."""
     el = _find_date(root, "Issued")
     if el is None or not el.text:
         return None
+    if date_published := _iso_date(el.text.split("/")[0]):
+        return date_published
+    logger.info("Could not parse date: %s", el.text)
+    return None
+
+
+def _iso_date(value):
+    """Return an ISO date at its own precision (YYYY, YYYY-MM or YYYY-MM-DD), else None."""
+    match = ISO_DATE.fullmatch(value.strip())
+    if not match:
+        return None
+    year, month, day = match.groups()
     try:
-        return dateutil.parser.parse(el.text, ignoretz=True).date().isoformat()
-    except (dateutil.parser.ParserError, ValueError):
-        try:
-            cleaned = el.text.split("/")[0].replace(" ", "").replace("_", "-")
-            return dateutil.parser.parse(cleaned, ignoretz=True).date().isoformat()
-        except Exception:
-            logger.info("Could not parse date: %s", el.text)
-            return None
+        # add_date's fromisoformat fails the whole upload on an impossible date
+        datetime.date(int(year), int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+    return "-".join(part for part in (year, month, day) if part)
+
+
+def _temporal_coverage(root):
+    """Return TemporalIntervals from Collected dates and ranges."""
+    intervals = []
+    for el in root.findall(f".//{NS}dates/{NS}date[@dateType='Collected']"):
+        start, sep, end = (el.text or "").partition("/")
+        interval = {"@type": "TemporalInterval", "temporalType": "collection"}
+        if start_date := _iso_date(start):
+            interval["startDate"] = start_date
+        if end_date := _iso_date(end if sep else start):
+            interval["endDate"] = end_date
+        if len(interval) > 2:
+            intervals.append(interval)
+    return intervals
+
+
+def _spatial_coverage(root):
+    """Return AdministrativeAreas from geoLocationPlace and geoLocationPoint."""
+    places = []
+    for location in root.findall(f".//{NS}geoLocation"):
+        place = {"@type": "AdministrativeArea"}
+        name = location.findtext(f"./{NS}geoLocationPlace")
+        if name and name.strip():
+            place["name"] = name.strip()
+        # DataCite's schema requires numeric, in-range coordinates
+        point = location.find(f"./{NS}geoLocationPoint")
+        if point is not None:
+            place["geo"] = {
+                "@type": "GeoCoordinates",
+                "latitude": float(point.findtext(f"./{NS}pointLatitude")),
+                "longitude": float(point.findtext(f"./{NS}pointLongitude")),
+            }
+        if len(place) > 1:
+            place["locationType"] = "unknown"
+            places.append(place)
+    return places
+
+
+def _is_publication(general, id_type, value):
+    """True for a work typed as a publication, or an untyped non-Zenodo DOI or arXiv id."""
+    if general:
+        return general in PUBLICATION_TYPES
+    if id_type == "DOI":
+        return not value.lower().startswith("10.5281/zenodo.")
+    return id_type == "arXiv"
+
+
+def _related_work(id_type, value, field, work_type):
+    """Return the object for one relatedIdentifier, or None for an identifier type not handled."""
+    work = {"@type": work_type}
+    if id_type == "URL":
+        work["url"] = value
+    elif id_type == "DOI":
+        work["doi" if field in DOI_FIELDS else "identifier"] = value
+        work["url"] = "https://doi.org/" + value
+    elif id_type == "arXiv":
+        arxiv_id = value.removeprefix("arXiv:")
+        work["identifier"] = "arXiv:" + arxiv_id
+        work["url"] = "https://arxiv.org/abs/" + arxiv_id
+    else:
+        return None
+    return work
 
 
 def _apply_version(output, root, url):
@@ -185,6 +287,19 @@ def build_doc(content, record_id, types, missing_types):
     if date_published := _date_published(root):
         output["datePublished"] = date_published
 
+    # dateCreated
+    created = root.findtext(f".//{NS}date[@dateType='Created']")
+    if created and (date_created := _iso_date(created)):
+        output["dateCreated"] = date_created
+
+    # temporalCoverage
+    if temporal_coverage := _temporal_coverage(root):
+        output["temporalCoverage"] = temporal_coverage
+
+    # spatialCoverage
+    if spatial_coverage := _spatial_coverage(root):
+        output["spatialCoverage"] = spatial_coverage
+
     # inLanguage
     language = root.find(f".//{NS}language")
     if language is not None and language.text:
@@ -199,7 +314,7 @@ def build_doc(content, record_id, types, missing_types):
     sdps = []
     for rel in root.findall(f".//{NS}relatedIdentifier"):
         if rel.text and "https://zenodo.org/communities/" in rel.text:
-            sdps.append({"@type": "DataCatalog", "name": rel.text.rsplit("/", 1)[-1], "url": rel.text})
+            sdps.append({"@type": "DataCatalog", "name": rel.text.rstrip("/").rsplit("/", 1)[-1], "url": rel.text})
     if sdps:
         output["sdPublisher"] = sdps
 
@@ -218,23 +333,39 @@ def build_doc(content, record_id, types, missing_types):
         else:
             missing_types[(general, specific)] = (general, specific)
 
-    # authors
-    for creator in root.findall(f".//{NS}creator"):
+    # authors; Dataset has no contributor property: non-creator contributors get role ["contributor", <type>]
+    creators = {name.text.casefold() for name in root.findall(f".//{NS}creatorName")}
+    for creator in root.findall(f".//{NS}creator") + root.findall(f".//{NS}contributor"):
+        role = creator.get("contributorType")
+        name = creator.find(f"./{NS}contributorName" if role else f"./{NS}creatorName")
+        if role and name.text.casefold() in creators:
+            continue
         author = {"@type": "Person"}
-        name = creator.find(f"./{NS}creatorName")
-        affiliation = creator.find(f"./{NS}affiliation")
         orcid = creator.find(f"./{NS}nameIdentifier[@nameIdentifierScheme='ORCID']")
         if name is not None:
             author["name"] = name.text
-        # elasticsearch cannot index strings longer than 32766 chars
-        if affiliation is not None and affiliation.text and len(affiliation.text) < 30000:
-            author["affiliation"] = {"@type": "Organization", "name": affiliation.text}
+            if name.get("nameType") == "Organizational":
+                author["@type"] = "Organization"
+        affiliations = []
+        for affiliation in creator.findall(f"./{NS}affiliation"):
+            # elasticsearch cannot index strings longer than 32766 chars
+            if not affiliation.text or len(affiliation.text) >= 30000:
+                continue
+            organization = {"@type": "Organization", "name": affiliation.text}
+            ror = (affiliation.get("affiliationIdentifier") or "").strip().rstrip("/")
+            if ror and (affiliation.get("affiliationIdentifierScheme") or "").upper() == "ROR":
+                organization["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
+            affiliations.append(organization)
+        if affiliations:
+            author["affiliation"] = affiliations[0] if len(affiliations) == 1 else affiliations
         if orcid is not None:
             author["identifier"] = orcid.text
-        if author:
-            output["author"].append(author)
+        if role:
+            author["role"] = ["contributor", role]
+        output["author"].append(author)
 
     # license / conditionsOfAccess
+    licenses = []
     for right in root.findall(f".//{NS}rights"):
         right_uri = (right.get("rightsURI") or "").strip()
         if "openaccess" in right_uri.lower():
@@ -243,17 +374,43 @@ def build_doc(content, record_id, types, missing_types):
             output["conditionsOfAccess"] = "Restricted"
         elif "embargoedaccess" in right_uri.lower():
             output["conditionsOfAccess"] = "Embargoed"
+        # Zenodo's copyright field
+        elif "rightsstatements.org/vocab/InC/" in right_uri:
+            if right.text and right.text.strip():
+                licenses.append(right.text.strip())
         elif right_uri:
-            output["license"] = right_uri
+            licenses.append(right_uri)
+    if licenses:
+        output["license"] = licenses[0] if len(licenses) == 1 else licenses
 
-    # citedBy
-    cited_by = [
-        {"@type": "ScholarlyArticle", "url": rel.text}
-        for rel in root.findall(f".//{NS}relatedIdentifier")
-        if rel.get("relationType") == "IsCitedBy" and rel.get("relatedIdentifierType") == "URL"
-    ]
-    if cited_by:
-        output["citedBy"] = cited_by
+    # creativeWorkStatus: the depositor marked the record as replaced by another
+    if root.find(f".//{NS}relatedIdentifier[@relationType='IsObsoletedBy']") is not None:
+        output["creativeWorkStatus"] = "Retired"
+
+    # citation, citedBy, isBasedOn, isBasisFor, hasPart, isPartOf, isRelatedTo
+    related = {}
+    for rel in root.findall(f".//{NS}relatedIdentifier"):
+        value = (rel.text or "").strip()
+        if rel.get("relationType") not in RELATIONS or not value:
+            continue
+        field = RELATIONS[rel.get("relationType")]
+        id_type = rel.get("relatedIdentifierType")
+        general = rel.get("resourceTypeGeneral")
+        # communities are sdPublisher
+        if field == "isPartOf" and "https://zenodo.org/communities/" in value:
+            continue
+        if field == "citation" and not _is_publication(general, id_type, value):
+            field = "isRelatedTo"
+        if field in ("isPartOf", "isRelatedTo"):
+            work_type = "CreativeWork"
+        elif general:
+            work_type = "ScholarlyArticle" if general in PUBLICATION_TYPES else "CreativeWork"
+        else:
+            work_type = "ScholarlyArticle" if field in ("citation", "citedBy") else "CreativeWork"
+        work = _related_work(id_type, value, field, work_type)
+        if work and work not in related.setdefault(field, []):
+            related[field].append(work)
+    output.update(related)
 
     # versioning (may rewrite _id / url / identifier / doi)
     _apply_version(output, root, url)
@@ -273,8 +430,11 @@ def build_doc(content, record_id, types, missing_types):
         award_number = funder.find(f".//{NS}awardNumber")
         if funder_identifier is not None or funder_name is not None:
             funding = {"@type": "MonetaryGrant", "funder": {"@type": "Organization"}}
-            if funder_identifier is not None:
-                funding["funder"]["identifier"] = funder_identifier.text
+            if funder_identifier is not None and (identifier := funder_identifier.text):
+                # a ROR id as its URL; a Crossref Funder ID as the bare number, Crossref's own form
+                if funder_identifier.get("funderIdentifierType") == "ROR":
+                    identifier = "https://ror.org/" + identifier
+                funding["funder"]["identifier"] = identifier.removeprefix("10.13039/")
             if funder_name is not None:
                 funding["funder"]["name"] = funder_name.text
         if award_title is not None:

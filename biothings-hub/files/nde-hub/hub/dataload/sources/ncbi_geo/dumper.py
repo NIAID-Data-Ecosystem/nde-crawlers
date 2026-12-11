@@ -24,6 +24,7 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
     GSE_UID_OFFSET = 200000000
     SCHEDULE = "0 17 1 1,4,7,10 *"  # 1st day of Jan, Apr, Jul, Oct at 17:00 UTC
     MAX_PARALLEL_DUMP = 5
+    PLATFORM_ID_LISTS = ("!Platform_sample_id", "!Platform_series_id")
 
     def prepare_client(self):
         # one session per dump process, so acc.cgi connections get reused
@@ -129,7 +130,11 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
 
     def download(self, remoteurl, localfile):
         retstart, retmax = remoteurl
-        dirs = {"GSE": os.path.join(localfile, "gse"), "GSM": os.path.join(localfile, "gsm")}
+        dirs = {
+            "GSE": os.path.join(localfile, "gse"),
+            "GSM": os.path.join(localfile, "gsm"),
+            "GPL": os.path.join(localfile, "gpl"),
+        }
 
         for acc in self.query_acc(retstart, retmax):
             self.logger.info(f"Downloading SOFT family for: {acc}")
@@ -139,10 +144,14 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
                 self.logger.error(f"Error downloading family for {acc}: {e}")
                 continue
             for rec_acc, rec_text in self.split_family(family):
-                # skip the PLATFORM and DATABASE records in the family
+                # skip the DATABASE record in the family
                 base = dirs.get(rec_acc[:3])
                 if not base:
                     continue
+                if rec_acc.startswith("GPL"):
+                    # A PLATFORM record lists every sample and series on the platform; drop those lists.
+                    lines = rec_text.splitlines(keepends=True)
+                    rec_text = "".join(line for line in lines if not line.startswith(self.PLATFORM_ID_LISTS))
                 subdir = self.create_subdir(base, rec_acc)
                 try:
                     self.write_record(os.path.join(subdir, f"{rec_acc}.txt"), rec_text)

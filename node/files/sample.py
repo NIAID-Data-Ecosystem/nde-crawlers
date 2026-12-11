@@ -57,6 +57,18 @@ def _split_taxonomy_id_bracket(value):
         return value[: m.start()].strip(), m.group(1)
     return value.strip(), None
 
+
+# NODE's missing-value terms (INSDC's, plus NA).
+NULL_VALUES = {"not applicable", "not collected", "not provided", "restricted access", "missing", "na", "n/a"}
+
+# NODE sample templates (subjectType) whose organism is the infectious agent, not a host.
+INFECTIOUS_AGENT_TEMPLATES = {"Pathogen affecting public health", "Microbe"}
+
+
+def is_null(value):
+    return not value or (isinstance(value, str) and value.strip().casefold() in NULL_VALUES)
+
+
 def parse_lat_lon(s):
     """Assumes format '54 N 20 W' -> (54.0, -20.0)."""
     parts = s.strip().split()
@@ -108,8 +120,8 @@ def parse_longitude(text):
 def parse_temperature(text):
     """
     Parse a temperature string like "-80℃", "10C", or "10F" into:
-      {"value": -80, "unitText": "Celsius"}
-      {"value": 10, "unitText": "Fahrenheit"}
+      {"@type": "QuantitativeValue", "value": -80, "unitText": "Celsius"}
+      {"@type": "QuantitativeValue", "value": 10, "unitText": "Fahrenheit"}
     Returns None if not parseable.
     """
     if text is None:
@@ -124,7 +136,7 @@ def parse_temperature(text):
             unit = "Celsius"
         else:
             unit = "Fahrenheit"
-        return {"value": float(m.group(1)), "unitText": unit}
+        return {"@type": "QuantitativeValue", "value": float(m.group(1)), "unitText": unit}
     return None
 
 
@@ -259,7 +271,6 @@ def parse_sample(sample):
         "_id": "node_" + _id.casefold(),
         "identifier": _id,
         "url": url,
-        "distribution": [{"@type": "DataDownload", "contentUrl": url}],
         "includedInDataCatalog": {
             "@type": "DataCatalog",
             "name": "National Omics Data Encyclopedia (NODE)",
@@ -273,17 +284,16 @@ def parse_sample(sample):
     if name := sample.get("name"):
         insert_value(output, "name", name)
 
+    # The organism is the sample's infectiousAgent in the pathogen and microbe templates, else its species.
+    organism_field = "infectiousAgent" if sample.get("subjectType") in INFECTIOUS_AGENT_TEMPLATES else "species"
     if identifier := sample.get("taxId"):
-        insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "identifier", identifier)
-        insert_value(output.setdefault("infectiousAgent", {"@type": "DefinedTerm"}), "identifier", identifier)
+        insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "identifier", identifier)
 
     if name := sample.get("organism"):
         clean_name, bracket_taxid = _split_taxonomy_id_bracket(name)
-        insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "name", clean_name)
-        insert_value(output.setdefault("infectiousAgent", {"@type": "DefinedTerm"}), "name", clean_name)
+        insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "name", clean_name)
         if bracket_taxid and not sample.get("taxId"):
-            insert_value(output.setdefault("species", {"@type": "DefinedTerm"}), "identifier", bracket_taxid)
-            insert_value(output.setdefault("infectiousAgent", {"@type": "DefinedTerm"}), "identifier", bracket_taxid)
+            insert_value(output.setdefault(organism_field, {"@type": "DefinedTerm"}), "identifier", bracket_taxid)
 
     if date_created := sample.get("createDate"):
         try:
@@ -344,25 +354,22 @@ def parse_sample(sample):
     transect = []  # the latitude_/longitude_start and _end points
     if attributes := sample.get("attributes"):
         for key, value in attributes.items():
-            if not value:
+            if is_null(value):
                 continue
 
-            if key == "biomaterial_provider":
-                # Shares the author object the submitter block above builds, so
-                # it has to carry the same type rather than a second one.
-                insert_value(output.setdefault("author", {"@type": "Person"}), "name", value)
-            elif key == "host":
+            if key in ("host", "host species", "natural_host"):
                 clean_value, host_taxid = _split_taxonomy_id_bracket(value)
                 host_entry = {"@type": "DefinedTerm", "name": clean_value}
                 if host_taxid:
                     host_entry["identifier"] = host_taxid
                 insert_value(output, "species", host_entry)
-            elif key == "environmental_package":
+            # biome, biome_curated: GOLD ecosystem path, e.g. root:Environmental:Aquatic:Freshwater
+            elif key in ("environmental_package", "biome", "biome_curated"):
                 insert_value(output, "environmentalSystem", {"@type": "DefinedTerm", "name": value})
-            elif key == "host_sex":
+            elif key in ("sex", "host_sex"):
                 insert_value(output, "sex", value)
-            elif key == "host_age":
-                if age := find_age(attributes.get("host_age")):
+            elif key in ("age", "host_age", "age_at_surgery"):
+                if age := find_age(value):
                     insert_value(
                         output,
                         "developmentalStage",
@@ -370,11 +377,7 @@ def parse_sample(sample):
                     )
                 else:
                     insert_value(output, "developmentalStage", {"@type": "DefinedTerm", "name": value})
-            elif key == "env_biome":
-                insert_value(output, "environmentalSystem", parse_ontology_term(value))
-            elif key == "env_feature":
-                insert_value(output, "environmentalSystem", parse_ontology_term(value))
-            elif key == "env_material":
+            elif key in ("env_biome", "env_feature", "env_material"):
                 insert_value(output, "environmentalSystem", parse_ontology_term(value))
             elif key == "geographic_location":
                 place["name"] = value
@@ -392,31 +395,26 @@ def parse_sample(sample):
                     logger.info(f"Failed to parse dateCollected: {value} for sample {_id}")
             elif key == "oxygenation_status_of_sample":
                 insert_value(output, "sampleState", value)
+            elif key == "sample_processing_method":
+                insert_value(output, "sampleProcess", value)
             elif key == "developmental_stage":
                 insert_value(output, "developmentalStage", {"@type": "DefinedTerm", "name": value})
-            elif key == "sex":
-                insert_value(output, "sex", value)
-            elif key == "age":
-                if age := find_age(value):
-                    insert_value(
-                        output,
-                        "developmentalStage",
-                        {"@type": "QuantitativeValue", "value": age, "unitText": "year"},
-                    )
-                else:
-                    insert_value(output, "developmentalStage", {"@type": "DefinedTerm", "name": value})
-            elif key == "disease_name":
+            elif key in ("disease_name", "disease_pathological_type"):
                 insert_value(output, "healthCondition", {"@type": "DefinedTerm", "name": value})
-            elif key == "cell_line_name":
+            elif key in ("cell_line_name", "cell_type"):
                 insert_value(output, "cellType", {"@type": "DefinedTerm", "name": value})
-            elif key == "cell_type":
-                insert_value(output, "cellType", {"@type": "DefinedTerm", "name": value})
-            elif key == "breed":
+            elif key in (
+                "breed",
+                "cultivar",
+                "disease_molecular_type",
+                "genotype",
+                "karyotype",
+                "mutation_type",
+                "strain_name",
+            ):
                 insert_value(output, "associatedGenotype", value)
             elif key == "molecular_types_extracted_from_samples":
                 insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": value})
-            elif key == "strain_name":
-                insert_value(output, "associatedGenotype", value)
             elif key == "sample_storage_temperature":
                 if temp := parse_temperature(value):
                     insert_value(output, "sampleStorageTemperature", temp)
@@ -424,26 +422,16 @@ def parse_sample(sample):
                     insert_value(output, "sampleStorageTemperature", {"@type": "QuantitativeValue", "name": value})
             elif key == "elevation":
                 geo["elevation"] = value
-            elif key == "weight":
+            elif key in ("weight", "host_weight"):
                 insert_value(output, "associatedPhenotype", parse_weight(value))
-            elif key == "host_weight":
-                insert_value(output, "associatedPhenotype", parse_weight(value))
-            elif key == "host_height":
+            elif key in ("height", "host_height"):
                 insert_value(output, "associatedPhenotype", parse_height(value))
-            elif key == "genotype":
-                insert_value(output, "associatedGenotype", value)
             elif key == "bioproject_accession":
                 insert_value(output, "isBasisFor", {"@type": "CreativeWork", "identifier": value})
             elif key == "sample_collection_device":
                 insert_value(output, "instrument", {"@type": "DefinedTerm", "name": value})
             elif key == "isolation_source":
                 insert_value(output, "keywords", value)
-            elif key == "disease_pathological_type":
-                insert_value(output, "healthCondition", {"@type": "DefinedTerm", "name": value})
-            elif key == "mutation_type":
-                insert_value(output, "associatedGenotype", value)
-            elif key == "cultivar":
-                insert_value(output, "associatedGenotype", value)
             elif key == "lat_lon":
                 try:
                     lat, lon = parse_lat_lon(value)
@@ -454,32 +442,18 @@ def parse_sample(sample):
                 except Exception as e:
                     logger.warning(f"Failed to parse latitude and longitude from value '{value}': {e}")
                     continue
-            elif key == "latitude_start" or key == "longitude_start":
-                if key == "latitude_start":
-                    try:
-                        point = {"@type": "GeoCoordinates"}
-                        latitude = float(value)
-                        point["latitude"] = latitude
-                        if attributes.get("longitude_start"):
-                            longitude = float(attributes.get("longitude_start"))
-                            point["longitude"] = longitude
-                        transect.append(point)
-                    except Exception as e:
-                        logger.warning(f"Failed to parse latitude_start or longitude_start from value '{value}': {e}")
-                        continue
-            elif key == "latitude_end" or key == "longitude_end":
-                if key == "latitude_end":
-                    try:
-                        point = {"@type": "GeoCoordinates"}
-                        latitude = float(value)
-                        point["latitude"] = latitude
-                        if attributes.get("longitude_end"):
-                            longitude = float(attributes.get("longitude_end"))
-                            point["longitude"] = longitude
-                        transect.append(point)
-                    except Exception as e:
-                        logger.warning(f"Failed to parse latitude_end or longitude_end from value '{value}': {e}")
-                        continue
+            elif key in ("latitude_start", "latitude_end"):
+                end = key.removeprefix("latitude_")
+                try:
+                    point = {"@type": "GeoCoordinates", "latitude": float(value)}
+                    # longtitude: NODE's spelling
+                    if longitude := attributes.get(f"longitude_{end}") or attributes.get(f"longtitude_{end}"):
+                        point["longitude"] = float(longitude)
+                    transect.append(point)
+                except Exception as e:
+                    logger.warning(f"Failed to parse latitude_{end} or longitude_{end} from value '{value}': {e}")
+            elif key in ("longitude_start", "longitude_end", "longtitude_start", "longtitude_end"):
+                pass  # read with latitude_start and latitude_end
             elif key == "altitude":
                 # GeoCoordinates has elevation, not altitude; an explicit elevation attribute wins.
                 geo.setdefault("elevation", value)
@@ -491,26 +465,11 @@ def parse_sample(sample):
                 )
             elif key == "sample_volume_or_weight_for_dna_extraction":
                 insert_value(output, "sampleQuantity", parse_value_unit(value))
-            elif key == "natural_host":
-                insert_value(output, "species", parse_ontology_term(value))
             elif key == "sample_collection_method":
                 insert_value(output, "collectionMethod", value)
-            elif key == "height":
-                insert_value(output, "associatedPhenotype", parse_height(value))
             elif key == "phenotype":
                 insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": value})
-            elif key == "age_at_surgery":
-                if age := find_age(value):
-                    insert_value(
-                        output,
-                        "developmentalStage",
-                        {"@type": "QuantitativeValue", "value": age, "unitText": "year"},
-                    )
-                else:
-                    insert_value(output, "developmentalStage", {"@type": "DefinedTerm", "name": value})
-            elif key == "pathogen_type":
-                insert_value(output, "infectiousAgent", {"@type": "DefinedTerm", "name": value})
-            elif key == "pathogen_subtype":
+            elif key in ("pathogen_type", "pathogen_subtype"):
                 insert_value(output, "infectiousAgent", {"@type": "DefinedTerm", "name": value})
             else:
                 insert_value(output, "additionalProperty", {"@type": "PropertyValue", "propertyID": key, "value": value})
@@ -538,16 +497,16 @@ def parse_sample(sample):
 
     if cattributes := sample.get("customAttr"):
         for key, value in cattributes.items():
-            if not value:
+            if is_null(value):
                 continue
             if key == "phenotype":
                 insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": value})
-            elif key == "host_species":
+            elif key in ("host_species", "host species", "natural_host"):
                 insert_value(output, "species", {"@type": "DefinedTerm", "name": value})
+            elif key == "attributes_cell_line":
+                insert_value(output, "cellType", {"@type": "DefinedTerm", "name": value})
             elif key == "breed":
                 insert_value(output, "associatedGenotype", value)
-            elif key == "natural_host":
-                insert_value(output, "species", {"@type": "DefinedTerm", "name": value})
             elif key == "sourceProject":
                 insert_value(output, "keywords", value)
             else:
@@ -579,6 +538,22 @@ def add_aggregate_element(aggregate_element, sample):
     for key in keys:
         if key in sample:
             insert_value(aggregate_element, key, sample[key])
+
+
+def add_project_terms(project, sample):
+    """Add a sample's species, infectiousAgent, healthCondition and collection place names to its project's record."""
+    for key in ("species", "infectiousAgent", "healthCondition"):
+        terms = sample.get(key, [])
+        for term in terms if isinstance(terms, list) else [terms]:
+            insert_value(project, key, dict(term))
+    places = sample.get("spatialCoverage", [])
+    for place in places if isinstance(places, list) else [places]:
+        if place.get("locationType") == "collection" and place.get("name"):
+            insert_value(
+                project,
+                "spatialCoverage",
+                {"@type": "AdministrativeArea", "name": place["name"], "locationType": "collection"},
+            )
 
 
 

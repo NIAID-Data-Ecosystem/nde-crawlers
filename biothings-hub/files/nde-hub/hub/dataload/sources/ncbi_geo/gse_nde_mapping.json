@@ -5,6 +5,9 @@
     "associatedPhenotype": ["object", "name"],
     "cellType": ["object", "name"],
     "developmentalStage": ["object", "name"],
+    "healthCondition": ["object", "name"],
+    "infectiousAgent": ["object", "name"],
     "sampleQuantity": ["object", "value"],
-    "sampleType": ["object", "name"]
+    "sampleType": ["object", "name"],
+    "variableMeasured": ["object", "name"]
 }

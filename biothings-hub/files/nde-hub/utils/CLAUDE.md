@@ -32,15 +32,17 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | EXTRACT | a request fails: connection errors, timeouts, 429 and 5xx after 4 attempts; other HTTP errors at once | record skipped; asked again after 1 hour |
 | EXTRACT | 3 consecutive service failures, or HTTP 403 | circuit open for 1 hour: records skipped, nothing stored |
 | Crossref funders | error | funder kept by name, not stored |
+| ROR | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | funder kept with its Crossref Funder ID, as is a Crossref Funder ID the source gave; not stored |
+| NIH RePORTER (funding) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | the batch's grants not yet answered: cached grants used whatever their age, otherwise left as they are; nothing stored for them |
 | PubMed ESummary, Crossref works (mdc) | a chunk fails | its papers added as DOI-only entries, not stored |
-| ClinicalTrials.gov (nctid) | fails 3 times, 10 s apart | cached designs used whatever their age; otherwise nothing added |
+| ClinicalTrials.gov (nctid) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | cached designs used whatever their age; otherwise nothing added |
 | OLS (nctid) | error | name `NCIT Term <id>`, not stored |
 | OLS or term URL (measurement_technique) | error | name from the CSV |
 | MyTaxon | lookup of the record's new taxa, or taxa cached over 365 days ago, fails | upload fails |
 | MyTaxon | lookup of ancestors' parents fails | logged |
 | text2term (terms) | error | logged; names stay unresolved |
 | text2term (topic_category) | error | upload fails |
-| GitHub (corrections) | error | logged; the corrections that did load are used and saved to the index file. Only when none loaded is the stale index file used, if there is one |
+| GitHub (corrections) | error | logged; the corrections that did load are used and stored in cache.db. Only when none loaded is the stored index used whatever its age, if there is one |
 | Google Sheets | any error | local file kept; warning |
 | curated lookup file | missing | stage skipped (debug log) |
 | curated lookup file | missing a column the stage reads | upload fails (`additional_type` without `Term Name` or `URL`: no mappings) |
@@ -48,5 +50,5 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | `check_schema` | invalid record | upload fails: `AssertionError: Schema validation failed [record _id=…]` |
 | record size | BSON of 16 MiB or more | record dropped; warning |
 | record size (mdc) | more than 300 new `citedBy` entries and BSON over 15 MiB | those entries removed, the counter kept; warning |
-| ClinicalTrials.gov (vivli, `clinical_trials`) | a batch request fails or returns a different number of trials, 3 times 5 s apart | upload fails |
+| ClinicalTrials.gov (vivli, `clinical_trials`) | a batch request fails (as for nctid), or returns a different number of trials | upload fails |
 | DDE property sheet (dde) | the request fails, or the response lacks the sheet's columns | upload fails |

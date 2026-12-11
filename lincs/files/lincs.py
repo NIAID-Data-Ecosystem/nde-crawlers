@@ -11,6 +11,15 @@ logging.basicConfig(
 logger = logging.getLogger("nde-logger")
 
 
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            break
+        size /= 1000
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
 class LINCS:
     def parse_authors(self, authors_string):
         # If there is only one author
@@ -59,6 +68,9 @@ class LINCS:
             url = f'https://lincsportal.ccs.miami.edu/datasets/view/{document["datasetid"]}'
             document["url"] = url
             document["includedInDataCatalog"]["archivedAt"] = url
+            # LDP data packages download without login.
+            document["conditionsOfAccess"] = "Open"
+            document["isAccessibleForFree"] = True
 
             if "assayoverview" in document:
                 document["description"] = document.pop("assayoverview")
@@ -68,20 +80,27 @@ class LINCS:
                 if "principalinvestigator" in document:
                     authors = self.parse_authors(document["principalinvestigator"])
                     for author in authors:
+                        affiliation = {"@type": "Organization", "name": document["centerfullname"]}
+                        if document["centerurl"]:
+                            affiliation["url"] = document["centerurl"]
                         author_list.append(
                             {
                                 "@type": "Person",
                                 "name": author,
-                                "affiliation": {"@type": "Organization", "name": document["centerfullname"]},
-                                "url": document["centerurl"],
+                                "affiliation": affiliation,
                             }
                         )
                 document.pop("principalinvestigator")
                 document.pop("centerurl")
                 document.pop("centerfullname")
 
-            if "funding" in document:
-                document["funding"] = {"@type": "MonetaryGrant", "identifier": document.pop("funding")}
+            # One string may hold several grants: "NIH 1U54HG006097-01; NIH 1U54HL127365-01".
+            if funding := document.pop("funding", None):
+                grants = [{"@type": "MonetaryGrant", "identifier": grant.strip()} for grant in funding.split(";")]
+                document["funding"] = grants if len(grants) > 1 else grants[0]
+
+            if publication := document.pop("publication", None):
+                document["pmids"] = publication
 
             if "datemodified" in document:
                 try:
@@ -130,15 +149,18 @@ class LINCS:
                 unique_assays = list(dict.fromkeys(assay_data))
                 document["measurementTechnique"] = [{"@type": "DefinedTerm", "name": assay} for assay in unique_assays]
 
+            # Assay format: "Biochemical" or "Cell based".
+            if assay_format := document.pop("assayformat", None):
+                document.setdefault("measurementTechnique", []).append({"@type": "DefinedTerm", "name": assay_format})
+
             if "size" in document:
-                if len(set(document["size"])) > 1:
-                    size_list = []
-                    for size in document["size"]:
-                        size_list.append({"@type": "DataDownload", "contentSize": size})
-                    document["distribution"] = size_list
-                    document.pop("size")
-                else:
-                    document["distribution"] = {"@type": "DataDownload", "contentSize": "".join(document.pop("size"))}
+                # One byte count per data-level package, as a string; some are "0" or "00".
+                sizes = [int(size or 0) for size in document.pop("size")]
+                distribution = [
+                    {"@type": "DataDownload", "contentSize": format_size(size)} for size in sizes if size > 0
+                ]
+                if distribution:
+                    document["distribution"] = distribution if len(distribution) > 1 else distribution[0]
 
             if "physicaldetection" in document:
                 document["variableMeasured"] = {"@type": "DefinedTerm", "name": document.pop("physicaldetection")}
@@ -187,8 +209,8 @@ class LINCS:
                 )
 
             # Only change isRelatedTo: initially set it based on datasetgroup, then update later.
-            if "datasetgroup" in document:
-                rt_id = document.pop("datasetgroup")
+            # Some EDS datasets list themselves as their group.
+            if (rt_id := document.pop("datasetgroup", None)) and rt_id != document.get("identifier"):
                 document["isRelatedTo"] = {
                     "@type": "CreativeWork",
                     "_id": rt_id.lower(),

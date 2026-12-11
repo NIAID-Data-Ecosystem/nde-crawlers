@@ -5,7 +5,7 @@ import os
 
 import regex as re
 import requests
-from download_files import download
+from download_files import download, strip_inline_images
 from lxml import html
 
 logging.basicConfig(level=logging.INFO)
@@ -74,11 +74,6 @@ def _normalize_unit(unit_text: str | None) -> str | None:
     return UNIT_MAP.get(unit_text.lower())
 
 
-def _extract_unit(text: str) -> str | None:
-    m = re.search(rf"\b({UNIT_RE})\b", text.lower())
-    return _normalize_unit(m.group(1)) if m else None
-
-
 def parse_age_string(age_text: str) -> dict:
     """
     Parse age text into {"minValue": int?, "maxValue": int?, "unitText": "year|month|day"?}
@@ -87,14 +82,17 @@ def parse_age_string(age_text: str) -> dict:
     result: dict = {}
 
     # 1) Range: "0-20 years", "2 - 36 months", "45 to 80 year"
-    m = re.search(
+    # Skips calendar years ("1986 - 2005") and page ranges ("41:279-86").
+    for m in re.finditer(
         rf"\b(?:age(?:d|s)?(?:\s+of)?)?\s*(\d+)\s*(?:[-–—]|to)\s*(\d+)\s*({UNIT_RE})?\b",
         s,
-    )
-    if m:
-        result["minValue"] = int(m.group(1))
-        result["maxValue"] = int(m.group(2))
-        unit = _normalize_unit(m.group(3)) or _extract_unit(s)
+    ):
+        min_value, max_value = int(m.group(1)), int(m.group(2))
+        if min_value > max_value or max_value >= 1000:
+            continue
+        result["minValue"] = min_value
+        result["maxValue"] = max_value
+        unit = _normalize_unit(m.group(3))
         if unit:
             result["unitText"] = unit
         return result
@@ -113,7 +111,7 @@ def parse_age_string(age_text: str) -> dict:
         num = m.group(1) or m.group(3)
         unit = m.group(2) or m.group(4)
         result["maxValue"] = int(num)
-        unit = _normalize_unit(unit) or _extract_unit(s)
+        unit = _normalize_unit(unit)
         if unit:
             result["unitText"] = unit
         return result
@@ -133,7 +131,7 @@ def parse_age_string(age_text: str) -> dict:
         num = m.group(1) or m.group(3)
         unit = m.group(2) or m.group(4) or m.group(5)
         result["minValue"] = int(num)
-        unit = _normalize_unit(unit) or _extract_unit(s)
+        unit = _normalize_unit(unit)
         if unit:
             result["unitText"] = unit
         return result
@@ -183,6 +181,16 @@ def add_sample_quantity(sample: dict, subject_num_url: str):
         }
 
 
+def get_acknowledgement(url: str) -> str:
+    """Study's acknowledgement text without dbGaP's generic instructions; empty for a link to an uploaded PDF."""
+    response = requests.get(url)
+    statement = response.json().get("data", {}).get("acknowledgement_statement") if response else None
+    if not statement or statement.startswith("dbgapssws.cgi"):
+        return ""
+    paragraphs = [remove_html_tags(p).strip() for p in re.split(r"<br\s*/?>", statement) if p.strip()]
+    return "\n".join(p for p in paragraphs if p and "Approved Users are expected to acknowledge" not in p)
+
+
 def parse():
     download()
     # Define the path to the json directory
@@ -192,43 +200,6 @@ def parse():
 
     # List all files in the json directory
     json_files = [f for f in os.listdir(json_dir) if os.path.isfile(os.path.join(json_dir, f))]
-
-    # phs002203 has a issue where all the keys are in the description field and
-    # not in the configuration field we need to move them back to the configuration field
-    # phs002978 has the same issue but the keys are in the studyinex field
-    bad_keys = [
-        "attributions",
-        "consentgroups",
-        "description",
-        "diseases",
-        "displaypublicsummary",
-        "publication",
-        "studyhistory",
-        "studyinex",
-        "studynameentrez",
-        "studynamereportpage",
-        "studytypes",
-        "studyurls",
-    ]
-
-    def move_keys(description, description_keys, configuration):
-        keys_to_move = []
-
-        if isinstance(description, dict):
-            # Collect keys to move
-            for key, value in description.items():
-                if key in description_keys:
-                    keys_to_move.append(key)
-                elif isinstance(value, dict):
-                    move_keys(value, description_keys, configuration)
-                elif isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, dict):
-                            move_keys(item, description_keys, configuration)
-
-            # Move keys
-            for key in keys_to_move:
-                configuration[key] = description.pop(key)
 
     # Iterate over each file and process it
     for json_file in json_files:
@@ -256,6 +227,7 @@ def parse():
                 output["_id"] = accession.split(".")[0]
                 subject_num_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/subject-count/?format=json"
                 info_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/info/?format=json"
+                ack_url = f"https://dbgap.ncbi.nlm.nih.gov/beta/api/study/{accession}/acknowledgement/?format=json"
                 sample = {}
                 add_sample_quantity(sample, subject_num_url)
                 add_info(sample, info_url)
@@ -311,15 +283,7 @@ def parse():
             authors = []
             fundings = []
 
-            # fix the bad keys
-            configuration = data.get("configuration", {})
-            description = configuration.get("description", {})
-            move_keys(description, bad_keys, configuration)
-            description = configuration.get("studyinex", {})
-            move_keys(description, bad_keys, configuration)
-            description = configuration.get("studyhistory", {})
-            move_keys(description, bad_keys, configuration)
-            configuration = {k: v for k, v in configuration.items() if v}
+            configuration = {k: v for k, v in data.get("configuration", {}).items() if v}
 
             authorized_access = data.get("authorizedaccess", {})
             authorized_access = {k: v for k, v in authorized_access.items() if v}
@@ -329,49 +293,18 @@ def parse():
                     if not isinstance(headers, list):
                         headers = [headers]
                     for header in headers:
-                        title = header.get("@title")
+                        title = header.get("@title").casefold()
                         name = header.get("attname")
-                        institution = header.get("institution")
-                        if "investigator" in title.casefold() or "fundus" in title.casefold():
-                            author = {
-                                "@type": "Person",
-                                "name": name,
-                                "affiliation": {"@type": "Organization", "name": institution},
-                            }
-                            authors.append(author)
-                        elif title.casefold() in funding_list:
-                            funding = {
-                                "@type": "MonetaryGrant",
-                                "identifier": name,
-                                "funder": {"@type": "Organization", "name": institution},
-                            }
-                            fundings.append(funding)
-                        elif any(
-                            term in title.casefold()
-                            for term in [
-                                "funding",
-                                "funder",
-                                "funders",
-                                "fund",
-                                "funds",
-                                "financial",
-                                "grant",
-                                "founding",
-                            ]
-                        ):
-                            funding = {
-                                "@type": "MonetaryGrant",
-                                "identifier": name,
-                                "funder": {"@type": "Organization", "name": institution},
-                            }
-                            fundings.append(funding)
+                        institution = {"@type": "Organization", "name": header.get("institution")}
+                        # "fund" also matches funding, funder(s) and funds
+                        is_funding = title in funding_list or any(
+                            term in title for term in ("fund", "financial", "grant", "founding")
+                        )
+                        if is_funding and "investigator" not in title and "fundus" not in title:
+                            fundings.append({"@type": "MonetaryGrant", "identifier": name, "funder": institution})
                         else:
-                            author = {
-                                "@type": ("Organization" if title.casefold() in organization_list else "Person"),
-                                "name": name,
-                                "affiliation": {"@type": "Organization", "name": institution},
-                            }
-                            authors.append(author)
+                            author_type = "Organization" if title in organization_list else "Person"
+                            authors.append({"@type": author_type, "name": name, "affiliation": institution})
 
             if authors:
                 output["author"] = authors
@@ -407,17 +340,19 @@ def parse():
             xml_file_path = os.path.join(xml_dir, output["_id"] + ".xml")
             # Parse the XML file
             with open(xml_file_path, "rb") as xml_file:
-                root = html.fromstring(xml_file.read())
+                root = html.fromstring(strip_inline_images(xml_file.read()))
 
-            # Find the description elements
-            for description in root.xpath("//description"):
-                output["description"] = output.get("description", "") + description.text_content()
-
-            for description in root.xpath("//studyinex"):
-                output["description"] = output.get("description", "") + description.text_content()
-
-            for description in root.xpath("//studyhistory"):
-                output["description"] = output.get("description", "") + description.text_content()
+            # Study-level text only: documents and analyses carry their own <Description>.
+            # The HTML parser keeps each CDATA end marker as text.
+            descriptions = []
+            for tag in ("description", "studyinex", "studyhistory"):
+                for element in root.xpath(f"studies/study/configuration/{tag}"):
+                    if text := element.text_content().replace("]]>", "").strip():
+                        descriptions.append(text)
+            if acknowledgement := get_acknowledgement(ack_url):
+                descriptions.append(acknowledgement)
+            if descriptions:
+                output["description"] = "\n".join(descriptions)
 
             health_conditions = []
             if diseases := configuration.get("diseases", {}).get("disease"):
@@ -434,15 +369,24 @@ def parse():
                 output["healthCondition"] = health_conditions
 
             pmids = ""
+            cited_by = []
             if publications := configuration.get("publications", {}).get("publication"):
                 if not isinstance(publications, list):
                     publications = [publications]
                 for publication in publications:
                     if pmid := publication.get("pubmed", {}).get("@pmid"):
                         pmids += pmid if not pmids else ", " + pmid
+                    elif title := publication.get("journal", {}).get("@title"):
+                        # No PMID or DOI: citedBy, so the MDC stage can still add primary papers to citation.
+                        article = {"@type": "ScholarlyArticle", "name": title}
+                        if venue := publication["journal"].get("@journal"):
+                            article["description"] = venue
+                        cited_by.append(article)
 
             if pmids:
                 output["pmids"] = pmids
+            if cited_by:
+                output["citedBy"] = cited_by
 
             if name := configuration.get("studynameentrez"):
                 output["name"] = name
@@ -464,7 +408,7 @@ def parse():
                 output["measurementTechnique"] = measurement_techniques
 
             is_related_to = []
-            if study_urls := configuration.get("studyurls", {}).get("studyurl"):
+            if study_urls := configuration.get("studyurls", {}).get("url"):
                 if not isinstance(study_urls, list):
                     study_urls = [study_urls]
                 for study_url in study_urls:
@@ -475,34 +419,8 @@ def parse():
             if is_related_to:
                 output["isRelatedTo"] = is_related_to
 
-            # all conditions of access are restricted by default
-            # if consent_groups := authorized_access.get("consentgroups", {}).get("participantset"):
-            #     if not isinstance(consent_groups, list):
-            #         consent_groups = [consent_groups]
-            #     for consent_group in consent_groups:
-            #         if irbrequired := consent_group.get("irbrequired"):
-            #             if irbrequired.casefold() == "yes":
-            #                 output["conditionsOfAccess"] = "Restricted"
-            #             else:
-            #                 embargo_length = int(authorized_access.get("policy", {}).get("embargolength"))
-            #                 display_public_summary = configuration.get("displaypublicsummary").casefold()
-            #                 au_display_public_summary = (
-            #                     authorized_access.get("policy", {}).get("displaypublicsummary").casefold()
-            #                 )
-
-            #                 if embargo_length > 0:
-            #                     output["conditionsOfAccess"] = "Embargoed"
-            #                 elif embargo_length == 0 and display_public_summary == "no":
-            #                     output["conditionsOfAccess"] = "Closed"
-            #                 elif (
-            #                     embargo_length == 0
-            #                     and display_public_summary == "yes"
-            #                     and au_display_public_summary == "yes"
-            #                 ):
-            #                     output["conditionsOfAccess"] = "Open"
-            #                 elif display_public_summary != au_display_public_summary:
-            #                     output["conditionsOfAccess"] = "Closed"
-            #             break
+            if url := data.get("datadictionaryurl"):
+                output["hasPart"] = {"@type": "CreativeWork", "name": "Data Dictionary", "url": url}
 
             policy = authorized_access.get("policy", {})
             acknowledgementtext = policy.get("acknowledgementtext", {})

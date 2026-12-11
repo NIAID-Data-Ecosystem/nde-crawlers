@@ -28,6 +28,84 @@ SAMPLE_ALLOWED_FIELDS = {
     "numberOfItems",
 }
 
+# What every AIRR-seq study measures.
+AIRR_VARIABLES = [
+    {
+        "@type": "DefinedTerm",
+        "identifier": "C20971",
+        "name": "V(D)J Recombination",
+        "inDefinedTermSet": "NCIT",
+        "url": "https://evsexplore.semantics.cancer.gov/evsexplore/concept/ncit/C20971",
+    },
+    {
+        "@type": "DefinedTerm",
+        "identifier": "data_2977",
+        "name": "Nucleic acid sequence",
+        "inDefinedTermSet": "EDAM",
+        "url": "https://edamontology.org/data_2977",
+    },
+]
+
+# The AIRR study keywords (keywords_study) and VDJServer's own, in words.
+STUDY_KEYWORDS = {
+    "contains_ig": "immunoglobulin",
+    "contains_tr": "T cell receptor",
+    "contains_paired_chain": "paired chain",
+    "contains_single_cell": "single cell",
+    "contains_schema_rearrangement": "rearrangement",
+    "contains_schema_clone": "clone",
+    "contains_schema_cell": "cell",
+    "contains_schema_receptor": "receptor",
+    "is_10x_genomics": "10x Genomics",
+}
+
+# An e-mail address, with the brackets some contacts put around it ("Name (address)")
+EMAIL = re.compile(r"[(<\[]?[\w.+-]+@[\w-]+(?:\.[\w-]+)+[)>\]]?")
+BIOPROJECT = re.compile(r"PRJ[DEN][A-Z]\d+")
+DOI = re.compile(r"10\.\d{4,9}/\S+")
+PMID = re.compile(r"(?:PMID:\s*)?(\d+)", re.IGNORECASE)
+# A lab_name that names an organization, not its PI ("Adaptive Biotechnologies", "AG Schilbach").
+ORGANIZATION_NAME = re.compile(
+    r"\b(?:AG|Inc|Corp|Ltd|Biotechnologies|University|Institute|Hospital|Center|Centre|Laboratory|Lab)\b"
+)
+
+
+def parse_contact(contact, affiliation=None):
+    """An AIRR contact string ("Name, e-mail, institution") as an author, without the e-mail address.
+
+    Personal e-mail addresses are dropped rather than published. Returns None
+    when nothing but an e-mail is left.
+    """
+    if not isinstance(contact, str):
+        return None
+    parts = [EMAIL.sub("", part).strip(" ;") for part in contact.split(",")]
+    parts = [part for part in parts if part]
+    if not parts:
+        return None
+    name, rest = parts[0], ", ".join(parts[1:])
+    author = {"@type": "Organization" if ORGANIZATION_NAME.search(name) else "Person", "name": name}
+    if affiliation := (rest or affiliation):
+        author["affiliation"] = {"@type": "Organization", "name": affiliation}
+    return author
+
+
+def parse_pub_ids(pub_ids):
+    """Split AIRR pub_ids ("PMID: 1, PMID: 2", "https://doi.org/10...", preprint URLs) into PMIDs and citations."""
+    pmids, citations = [], []
+    for pub_id in _ensure_list(pub_ids):
+        if not isinstance(pub_id, str):
+            continue
+        for part in (p.strip() for p in pub_id.split(",")):
+            if not part:
+                continue
+            if doi := DOI.search(part):
+                citations.append({"@type": "ScholarlyArticle", "doi": doi.group(0).rstrip(".")})
+            elif (pmid := PMID.fullmatch(part)) is not None:
+                pmids.append(pmid.group(1))
+            elif part.startswith(("http://", "https://")):
+                citations.append({"@type": "ScholarlyArticle", "url": part})
+    return list(dict.fromkeys(pmids)), citations
+
 
 def _remove_sample_only_dataset_fields(dataset_record):
     """Strip sample-only properties from dataset root to enforce schema policy."""
@@ -84,31 +162,24 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
     inc_exc = flatten_text(raw_inc_exc)
 
     out["description"] = " ".join(filter(None, [desc, inc_exc])).strip()
-    authors = []
-    lab = {"@type": "Person"}
-    if core.get("study", {}).get("lab_name"):
-        lab["name"] = core["study"]["lab_name"]
-    addr = core.get("study", {}).get("lab_address")
-    if addr:
-        lab.setdefault("affiliation", {"@type": "Organization"})["name"] = addr
-    if lab:
-        authors.append(lab)
-    sub = core.get("study", {}).get("submitted_by")
-    if sub:
-        split = [s.strip() for s in re.split(r"[;,]", sub) if s.strip()]
-        if split:
-            sb = {"@type": "Person", "name": split[0]}
-            if len(split) > 1:
-                sb.setdefault("affiliation", {"@type": "Organization"})["name"] = split[1]
-            authors.append(sb)
-    coll = core.get("study", {}).get("collected_by", [])
-    if isinstance(coll, str):
-        coll = [coll]
-    if coll:
-        for name in coll:
-            authors.append({"@type": "Person", "name": name})
+
+    # The lab (its PI, with the lab address), the submitter and the collector, each once.
+    study = core.get("study", {})
+    authors = {}
+    contacts = [(study.get("lab_name"), study.get("lab_address"))]
+    contacts += [(contact, None) for contact in _ensure_list(study.get("submitted_by"))]
+    contacts += [(contact, None) for contact in _ensure_list(study.get("collected_by"))]
+    for contact, address in contacts:
+        if author := parse_contact(contact, address if isinstance(address, str) and address.strip() else None):
+            known = authors.setdefault(author["name"].casefold(), author)
+            if known is not author and "affiliation" not in known and "affiliation" in author:
+                known["affiliation"] = author["affiliation"]
     if authors:
-        out["author"] = authors
+        out["author"] = list(authors.values())
+
+    # A study registered as an INSDC BioProject ("PRJNA645245", "TCR:PRJNA511481").
+    if bioproject := BIOPROJECT.search(str(sid)):
+        out["sameAs"] = f"https://www.ncbi.nlm.nih.gov/bioproject/{bioproject.group(0)}"
     grants = core.get("study", {}).get("grants") or []
     if isinstance(grants, str):
         grants = [grants]
@@ -117,21 +188,11 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
         out["description"] += " " + extra if out.get("description") else extra
     if out.get("description") == "":
         del out["description"]
-    pids = core.get("study", {}).get("pub_ids", [])
-    if isinstance(pids, str):
-        pids = [pids]
-    pmids, dois = [], []
-    if pids:
-        for pid in pids:
-            if pid.lower().startswith("pmid:") or re.match(r"^\d+$", pid):
-                pmids.append(pid.replace("PMID:", ""))
-            elif "doi" in pid.lower():
-                doi = pid.lower().replace("DOI:", "").strip()
-                dois.append(doi)
+    pmids, citations = parse_pub_ids(core.get("study", {}).get("pub_ids"))
     if pmids:
-        out["pmids"] = ", ".join(pmids)
-    if dois:
-        out.setdefault("citation", {"@type": "ScholarlyArticle"})["doi"] = dois if len(dois) > 1 else dois[0]
+        out["pmids"] = ",".join(pmids)
+    if citations:
+        out["citation"] = citations
     if core.get("study", {}).get("adc_publish_date"):
         out["datePublished"] = core["study"]["adc_publish_date"].split("T")[0]
     if core.get("study", {}).get("adc_update_date"):
@@ -155,32 +216,33 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
     if isinstance(data_processings, dict):
         data_processings = [data_processings]
 
+    # Processed-data files are named, not linked: VDJServer serves them only through its portal.
     for dp in data_processings:
         for fn in dp.get("data_processing_files", []):
-            out.setdefault("distribution", []).append({"@type": "DataDownload", "contentUrl": fn})
-    grants = core.get("study", {}).get("grants") or []
+            out.setdefault("distribution", []).append({"@type": "DataDownload", "name": fn})
 
-    if isinstance(grants, str):
-        grants = [grants]
+    keywords = [
+        STUDY_KEYWORDS.get(keyword, keyword)
+        for field in ("keywords_study", "vdjserver_keywords")
+        for keyword in _ensure_list(study.get(field))
+        if isinstance(keyword, str) and keyword.strip()
+    ]
+    if keywords := list(dict.fromkeys(keywords)):
+        out["keywords"] = keywords
 
-    # for grant in grants:
-    # out.setdefault("funding", []).append({"description": grant})
-    kw_n = []
-
-    diagnosis_entries = []
-    for subject in subjects:
-        for diag in _ensure_list(subject.get("diagnosis")):
-            if isinstance(diag, dict):
-                diagnosis_entries.append(diag)
-    for diag in diagnosis_entries:
-        stage = diag.get("disease_stage") or diag.get("diseaseStage")
-        if stage:
-            kw_n.append(stage)
-            break
-
-    unique_keywords = list(dict.fromkeys(kw_n))
-    if unique_keywords:
-        out["keywords"] = unique_keywords
+    # Where ImmuneCODE subjects were sampled ("USA", "Brescia").
+    regions = [
+        region
+        for subject in subjects
+        for diagnosis in _ensure_list(subject.get("diagnosis"))
+        if isinstance(diagnosis, dict) and isinstance(diagnosis.get("ImmuneCODE"), dict)
+        for region in _iter_string_values(diagnosis["ImmuneCODE"].get("collection_region"))
+        if isinstance(region, str) and region.strip()
+    ]
+    if regions := list(dict.fromkeys(region.strip() for region in regions)):
+        out["spatialCoverage"] = [
+            {"@type": "AdministrativeArea", "name": region, "locationType": "collection"} for region in regions
+        ]
 
     species_seen = set()
     health_conditions_seen = set()
@@ -221,22 +283,7 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
 
     out["conditionsOfAccess"] = "Open"
     out["isAccessibleForFree"] = True
-    out["variableMeasured"] = [
-        {
-            "@type": "DefinedTerm",
-            "identifier": "C20971",
-            "name": "V(D)J Recombination",
-            "inDefinedTermSet": "NCIT",
-            "url": "https://evsexplore.semantics.cancer.gov/evsexplore/concept/ncit/C20971",
-        },
-        {
-            "@type": "DefinedTerm",
-            "identifier": "data_2977",
-            "name": "Nucleic acid sequence",
-            "inDefinedTermSet": "EDAM",
-            "url": "https://edamontology.org/data_2977",
-        },
-    ]
+    out["variableMeasured"] = copy.deepcopy(AIRR_VARIABLES)
 
     variable_measured = out["variableMeasured"]
     variable_seen = set()
@@ -252,7 +299,7 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
         for value in _iter_string_values(raw_value):
             if value in (None, ""):
                 continue
-            entry = {"name": name, "description": str(value)}
+            entry = {"@type": "DefinedTerm", "name": name, "description": str(value)}
             _add_unique_dict(variable_measured, variable_seen, entry)
 
     for subject in subjects:
@@ -303,6 +350,26 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
     return out
 
 
+def add_library_methods(dataset_record, samples):
+    """Add the study's library generation methods (the AIRR-seq assay) to its measurementTechnique.
+
+    The study design (study_type) stays: the curated vdj technique mapping
+    resolves it. Called after the Sample records are built, which copy only the
+    study design, not every method of the study.
+    """
+    methods = [
+        method.strip()
+        for sample in samples
+        for method in _ensure_list(sample.get("library_generation_method"))
+        if isinstance(method, str) and method.strip() and method.strip().casefold() != "other"
+    ]
+    if not (methods := list(dict.fromkeys(methods))):
+        return
+    techniques = _ensure_list(dataset_record.get("measurementTechnique"))
+    techniques += [{"@type": "DefinedTerm", "name": m} for m in methods]
+    dataset_record["measurementTechnique"] = techniques
+
+
 def build_dataset_sample_objects(sample_collections):
     if not sample_collections:
         return {}
@@ -311,6 +378,8 @@ def build_dataset_sample_objects(sample_collections):
     if not valid_collections:
         return {}
 
+    # The aggregate summarizes what the samples are. Each Sample's own name, files
+    # and identifiers, and the study-level fields copied onto every Sample, stay out.
     excluded_keys = {
         "_id",
         "@type",
@@ -323,6 +392,19 @@ def build_dataset_sample_objects(sample_collections):
         "identifier",
         "url",
         "includedInDataCatalog",
+        "name",
+        "description",
+        "distribution",
+        "alternateIdentifier",
+        "sameAs",
+        "author",
+        "datePublished",
+        "dateModified",
+        "keywords",
+        "license",
+        "usageInfo",
+        "conditionsOfAccess",
+        "isAccessibleForFree",
     }
     multi_value_fields = {
         "associatedPhenotype",

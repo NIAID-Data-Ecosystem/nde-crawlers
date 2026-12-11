@@ -10,6 +10,7 @@
 import datetime
 import json
 import logging
+from urllib.parse import parse_qs, urlparse
 
 import dateutil
 from biothings.utils.dataload import tab2dict
@@ -45,12 +46,7 @@ class TychoItemProcessorPipeline:
         metadata = item.get("metadata")
         identifier = metadata["identifier"]["identifier"].split("/")[-1]
         _id = "tycho_" + identifier.casefold()
-        if metadata.get("access"):
-            if not isinstance(metadata["access"], list):
-                metadata["access"] = [metadata["access"]]
-            url = metadata["access"][0]["landingPage"]
-        else:
-            url = "https://www.tycho.pitt.edu/dataset/" + identifier
+        url = "https://www.tycho.pitt.edu/dataset/" + identifier
         output = {
             "@context": "http://schema.org/",
             "@type": "Dataset",
@@ -133,38 +129,17 @@ class TychoItemProcessorPipeline:
             output["description"] = description
 
         if dates := metadata.get("dates"):
-            if not isinstance(metadata["dates"], list):
-                dates = [metadata["dates"]]
             for date in dates:
                 if date.get("date") and date.get("type") and date["type"].get("value"):
                     if date["type"]["value"].casefold() == "available":
                         output["datePublished"] = date["date"]
-                    # TODO check if this is correct in dengue
-                    elif date["type"]["value"].casefold() == "intervalequals":
-                        output["temporalCoverage"] = [
-                            {
-                                "@type": "TemporalInterval",
-                                "startDate": date["date"].split("-")[0],
-                                "endDate": date["date"].split("-")[1],
-                            }
-                        ]
-                    elif date["type"]["value"].casefold() == "created":
-                        output["dateCreated"] = date["date"]
+
+        # storedIn.dates "Created" is the repository's date (2013-11-28); DataCite has the dataset's
+        if date_created := item.get("date_created"):
+            output["dateCreated"] = date_created
 
         if stored := metadata.get("storedIn"):
-            if dates := stored.get("dates"):
-                for date in dates:
-                    if date.get("date") and date.get("type") and date["type"].get("value"):
-                        if date["type"]["value"].casefold() == "available":
-                            output["datePublished"] = date["date"]
-                        elif date["type"]["value"].casefold() == "intervalequals":
-                            output["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": date["date"]}
-                        elif date["type"]["value"].casefold() == "created":
-                            output["dateCreated"] = date["date"]
-
             if licenses := stored.get("licenses"):
-                if not isinstance(metadata["storedIn"]["licenses"], list):
-                    licenses = [metadata["storedIn"]["licenses"]]
                 output["license"] = [
                     license["identifier"]["identifier"]
                     for license in licenses
@@ -175,10 +150,8 @@ class TychoItemProcessorPipeline:
 
         s_cov = []
         if s_coverage := metadata.get("spatialCoverage"):
-            if not isinstance(metadata["spatialCoverage"], list):
-                s_coverage = [metadata["spatialCoverage"]]
             for coverage in s_coverage:
-                c = {"@type": "AdministrativeArea"}
+                c = {"@type": "AdministrativeArea", "locationType": "other"}
                 if coverage.get("identifier") and coverage["identifier"].get("identifier"):
                     c["identifier"] = coverage["identifier"]["identifier"]
                 if coverage.get("name"):
@@ -198,8 +171,6 @@ class TychoItemProcessorPipeline:
         vm_set.add(json.dumps(vm, sort_keys=True))
         mt_list = []
         if types := metadata.get("types"):
-            if not isinstance(metadata["types"], list):
-                types = [metadata["types"]]
             for t in types:
                 vm = {"@type": "DefinedTerm"}
                 mt = {"@type": "DefinedTerm"}
@@ -231,13 +202,12 @@ class TychoItemProcessorPipeline:
         if mt_list:
             output["measurementTechnique"] = mt_list
 
-        if keywords := metadata.get("refinement"):
-            output["keywords"] = keywords
+        keywords = []
+        if refinement := metadata.get("refinement"):
+            keywords.append(refinement)
 
         if distributions := metadata.get("distributions"):
             d_list = []
-            if not isinstance(metadata["distributions"], list):
-                distributions = [metadata["distributions"]]
 
             for distribution in distributions:
                 d = {"@type": "DataDownload"}
@@ -248,8 +218,18 @@ class TychoItemProcessorPipeline:
                         d["encodingFormat"] = formats[0]
                     else:
                         d["encodingFormat"] = formats
+                # size is in whole megabytes; small files report 0
+                if (size := distribution.get("size")) and (distribution.get("unit") or {}).get("value") == "Megabyte":
+                    d["contentSize"] = f"{size} MB"
                 if d:
                     d_list.append(d)
+                # conformsTo: the Project Tycho data standard; DATS requires its name
+                for standard in distribution.get("conformsTo") or []:
+                    for alt_id in standard.get("alternateIdentifiers") or []:
+                        if alt_id.get("identifierSource") == "URL" and alt_id.get("identifier"):
+                            output.setdefault("isRelatedTo", []).append(
+                                {"@type": "CreativeWork", "name": standard["name"], "url": alt_id["identifier"]}
+                            )
 
             if d_list:
                 output["distribution"] = d_list
@@ -257,8 +237,6 @@ class TychoItemProcessorPipeline:
         a_list = []
 
         if authors := metadata.get("creators"):
-            if not isinstance(metadata["creators"], list):
-                authors = [metadata["creators"]]
             for author in authors:
                 a = {"@type": "Person"}
                 if author_id := author.get("identifier"):
@@ -280,9 +258,7 @@ class TychoItemProcessorPipeline:
                     a["familyName"] = last_name
 
                 aff_list = []
-                if affiliations := author.get("affiliation"):
-                    if not isinstance(author["affiliation"], list):
-                        affiliations = [author["affiliation"]]
+                if affiliations := author.get("affiliations"):
                     for affiliation in affiliations:
                         aff = {"@type": "Organization"}
                         if affiliation.get("name"):
@@ -296,60 +272,56 @@ class TychoItemProcessorPipeline:
                 if a:
                     a_list.append(a)
 
-        f_list = []
+        grants = []
         if acknowledges := metadata.get("acknowledges"):
-            if not isinstance(metadata["acknowledges"], list):
-                acknowledges = [metadata["acknowledges"]]
+            award_numbers = item.get("award_numbers") or {}
+            # One MonetaryGrant per DATS Grant; awardees are not mapped to author
             for acknowledge in acknowledges:
+                grant = {"@type": "MonetaryGrant"}
+                if acknowledge.get("name"):
+                    grant["name"] = acknowledge["name"]
+                if acknowledge.get("identifier") and acknowledge["identifier"].get("identifier"):
+                    if acknowledge["identifier"].get("identifierSource") == "URL":
+                        grant_url = acknowledge["identifier"]["identifier"]
+                        # projectreporter.nih.gov no longer resolves; its aid is the RePORTER appl_id
+                        if urlparse(grant_url).hostname == "projectreporter.nih.gov":
+                            if aid := parse_qs(urlparse(grant_url).query).get("aid"):
+                                grant_url = f"https://reporter.nih.gov/project-details/{aid[0]}"
+                        grant["url"] = grant_url
+                    else:
+                        grant["identifier"] = acknowledge["identifier"]["identifier"]
+                # Award number of the DataCite fundingReference whose awardTitle is the grant name
+                if "identifier" not in grant and (award_number := award_numbers.get(acknowledge.get("name"))):
+                    grant["identifier"] = award_number
+                f_list = []
                 if funders := acknowledge.get("funders"):
-                    if not isinstance(acknowledge["funders"], list):
-                        funders = [acknowledge["funders"]]
                     for funder in funders:
                         f = {"@type": "Organization"}
                         if funder.get("identifier") and funder["identifier"].get("identifier"):
-                            f["identifier"] = funder["identifier"]["identifier"]
+                            # a Crossref Funder ID as the bare number, Crossref's own form
+                            f["identifier"] = funder["identifier"]["identifier"].removeprefix("10.13039/")
                         if funder.get("name"):
                             f["name"] = funder["name"]
                         if funder.get("abbreviation"):
                             f["alternateName"] = funder["abbreviation"]
                         if f:
                             f_list.append(f)
+                if f_list:
+                    grant["funder"] = f_list
+                # DATS repeats some grants (e.g. KH.20927009)
+                if len(grant) > 1 and grant not in grants:
+                    grants.append(grant)
 
-            if f_list:
-                output["funding"] = {"@type": "MonetaryGrant", "funder": f_list}
+            if grants:
+                output["funding"] = grants
 
-                if authors := acknowledge.get("awardees"):
-                    if not isinstance(acknowledge["awardees"], list):
-                        authors = [acknowledge["awardees"]]
-                    for author in authors:
-                        a = {"@type": "Person"}
-                        if name := author.get("fullName"):
-                            a["name"] = name
-                        if first_name := author.get("firstName"):
-                            a["givenName"] = first_name
-                        if last_name := author.get("lastName"):
-                            a["familyName"] = last_name
-                        if affiliations := author.get("affiliations"):
-                            if not isinstance(author["affiliations"], list):
-                                affiliations = [author["affiliations"]]
-                            aff_list = []
-                            for affiliation in affiliations:
-                                aff = {"@type": "Organization"}
-                                if affiliation.get("identifier") and affiliation["identifier"].get("identifier"):
-                                    aff["url"] = affiliation["identifier"]["identifier"]
-                                if aff:
-                                    aff_list.append(aff)
-                            if aff_list:
-                                a["affiliation"] = aff_list
-                        if a:
-                            a_list.append(a)
+        # No DataCite contributor is also a creator (0 of 1,465 on 600 DOIs)
+        a_list += item["contributors"]
         if a_list:
             output["author"] = a_list
 
         is_based_on_list = []
         if relatedIdentifiers := metadata.get("relatedIdentifiers"):
-            if not isinstance(metadata["relatedIdentifiers"], list):
-                relatedIdentifiers = [metadata["relatedIdentifiers"]]
             for relatedIdentifier in relatedIdentifiers:
                 is_based_on = {"@type": "CreativeWork"}
                 if relatedIdentifier.get("relationType") and relatedIdentifier["relationType"].get("value"):
@@ -360,28 +332,18 @@ class TychoItemProcessorPipeline:
         if is_based_on_list:
             output["isBasedOn"] = is_based_on_list
 
-        credit_text = ""
-        if acknowledgements := metadata.get("acknowledgements"):
-            if not isinstance(metadata["acknowledgements"], list):
-                acknowledgements = [metadata["acknowledgements"]]
-            for acknowledgement in acknowledgements:
-                if acknowledgement.get("name"):
-                    credit_text += acknowledgement["name"] + ", "
-
-        if title := metadata.get("title"):
-            credit_text += title + "(version 2.0, April 1, 2018): Project Tycho data release, "
-
-        credit_text += "DOI: " + metadata["identifier"]["identifier"]
-        output["creditText"] = credit_text
+        if credit_text := item.get("credit_text"):
+            output["creditText"] = credit_text
 
         ia_list = []
         hc_list = []
         if about := metadata.get("isAbout"):
-            if not isinstance(metadata["isAbout"], list):
-                about = [metadata["isAbout"]]
             for a in about:
                 if a.get("name") and a.get("identifier"):
                     url = a["identifier"]["identifier"]
+                    # "NA" is the pathogen name for conditions without one
+                    if a["name"] != "NA" and a["name"] not in keywords:
+                        keywords.append(a["name"])
                     if "http://purl.bioontology.org/ontology/NCBITAXON" in url:
                         ia = {
                             "@type": "DefinedTerm",
@@ -427,12 +389,13 @@ class TychoItemProcessorPipeline:
                             output["variableMeasured"] = [vm]
 
                     # spatial coverage
-                    if "https://www.iso.org/obp/ui" in a["valueIRI"]:
+                    if "https://www.iso.org/obp/ui" in a["valueIRI"] and not any(
+                        place.get("identifier") == a["valueIRI"] for place in output.get("spatialCoverage", [])
+                    ):
                         sp = {
                             "@type": "AdministrativeArea",
                             "identifier": a["valueIRI"],
                             "name": a["value"],
-                            "country": item.get("country"),
                             "locationType": "other",
                         }
                         if output.get("spatialCoverage"):
@@ -452,15 +415,17 @@ class TychoItemProcessorPipeline:
                             "@type": "TemporalInterval",
                             "startDate": start_date.isoformat(),
                             "endDate": end_date.isoformat(),
-                            "duration": str(end_date - start_date),
+                            "duration": f"P{(end_date - start_date).days}D",
                             "name": "count period",
-                            "temporalType": "other",
+                            "temporalType": "collection",
                         }
                         if output.get("temporalCoverage"):
                             output["temporalCoverage"].append(tc)
                         else:
                             output["temporalCoverage"] = [tc]
 
+        if keywords:
+            output["keywords"] = keywords
         if ia_list:
             output["infectiousAgent"] = ia_list
         if hc_list:

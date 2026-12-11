@@ -10,10 +10,9 @@ import time
 from itertools import islice
 from typing import Dict, Generator, List
 
-import requests
 from config import logger
 
-from .common import retry
+from .common import request_json
 
 STUDIES_URL = "https://clinicaltrials.gov/api/v2/studies"
 _BATCH_SIZE = 300
@@ -51,16 +50,14 @@ def get_creators(row: Dict) -> List:
     return creators
 
 
-@retry(3, 5)
 def batch_ct(ct_ids: List[str]) -> Dict[str, List[Dict]]:
     """Fetch the creators for a batch of clinicaltrials.gov ids."""
     query = {"query.id": ",".join(ct_ids), "countTotal": "true", "pageSize": 1000}
-    request = requests.get(STUDIES_URL, params=query)
-    clinical_trials = request.json()
+    clinical_trials = request_json("GET", STUDIES_URL, params=query)
 
     assert clinical_trials.get("totalCount") == len(ct_ids), (
         "Clinical Trials response does not match ids given to request. "
-        f"Response length: {clinical_trials.get('totalCount')}. URL: {request.url}, {query}"
+        f"Response length: {clinical_trials.get('totalCount')}. Query: {query}"
     )
 
     creators = {}

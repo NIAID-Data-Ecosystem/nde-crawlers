@@ -20,10 +20,14 @@ _PUBMED_PMID = re.compile(r"pubmed\.ncbi\.nlm\.nih\.gov/(\d+)")
 # A full DOI, registrant prefix included. The citations stage looks the DOI up
 # verbatim, so the "10.xxxx/" prefix has to survive.
 _DOI = re.compile(r"10\.\d{4,9}/[^\s\"'<>]+")
+# The version suffix of a bioRxiv / medRxiv URL ("10.1101/2023.12.13.571479v1").
+_PREPRINT_VERSION = re.compile(r"^(10\.1101/.+?)v\d+$")
 
-# Month-precision dates ("December 2025") carry no day. Default to the 1st rather
-# than to today, which is what dateutil would otherwise fill in.
-_DATE_DEFAULT = datetime(2000, 1, 1)
+# Two parse defaults that differ in year, month and day: a part dateutil took from the default
+# comes out different between the two parses.
+_DATE_DEFAULTS = (datetime(2000, 1, 1), datetime(2001, 2, 2))
+
+_CATALOG_URL = "https://accessclinicaldata.niaid.nih.gov/"
 
 _ACTT_STUDY = {
     "name": "Adaptive COVID-19 Treatment Trial",
@@ -52,7 +56,7 @@ def _clean_health_condition_name(value):
 
 
 def _to_iso_date(value):
-    """Normalize an API date to an ISO `YYYY-MM-DD` string, or None.
+    """An API date as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the API gave, or None.
 
     The API mixes full ISO timestamps with month-precision names ("December
     2025") and the placeholder "Coming Soon". An unparseable value is logged and
@@ -61,10 +65,30 @@ def _to_iso_date(value):
     if not value or value == "Coming Soon":
         return None
     try:
-        return dateutil.parser.parse(str(value), ignoretz=True, default=_DATE_DEFAULT).date().isoformat()
+        first, second = (dateutil.parser.parse(str(value), ignoretz=True, default=d) for d in _DATE_DEFAULTS)
     except (dateutil.parser.ParserError, OverflowError, TypeError, ValueError):
         logger.warning("Could not parse date: %r", value)
         return None
+    if first.year != second.year:
+        logger.warning("Date without a year: %r", value)
+        return None
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
+    return first.date().isoformat()
+
+
+def _temporal_coverage(study):
+    """The study's start and completion dates as a TemporalInterval, or None."""
+    interval = {}
+    if start := _to_iso_date(study.get("study_start_date")):
+        interval["startDate"] = start
+    if end := _to_iso_date(study.get("study_completion_date")):
+        interval["endDate"] = end
+    if not interval:
+        return None
+    return {"@type": "TemporalInterval", "temporalType": "study date", **interval}
 
 
 def _actt_links(nct_number):
@@ -101,6 +125,9 @@ def parse():
         result.update(_actt_links(nct_number))
 
         result["name"] = study.get("title")
+        brief_title = (study.get("brief_title") or "").strip()
+        if brief_title and brief_title != (result["name"] or "").strip():
+            result["alternateName"] = brief_title
         unique_id = study.get("cmc_unique_id")
         result["description"] = study.get("description")
         result["abstract"] = study.get("brief_study_description")
@@ -129,7 +156,11 @@ def parse():
             result["hasPart"] = has_part_list
 
         result["datePublished"] = _to_iso_date(study.get("data_availability_date"))
-        result["dateModified"] = _to_iso_date(study.get("most_recent_update"))
+        # most_recent_update first: ACTT and ACTT-2 carry both, and they differ.
+        result["dateModified"] = _to_iso_date(
+            study.get("most_recent_update") or study.get("most_recent_update_datetime")
+        )
+        result["temporalCoverage"] = _temporal_coverage(study)
 
         result["additionalType"] = study.get("data_available")
         if creator := study.get("creator"):
@@ -138,18 +169,33 @@ def parse():
             result["nctid"] = nct_number
         if condition := study.get("condition"):
             result["healthCondition"] = {"@type": "DefinedTerm", "name": _clean_health_condition_name(condition)}
+        # ACD's study type ("Interventional", "Observational", ...) as given. The measurement_technique
+        # stage maps it once "mt mappings" has an acd_niaid_new tab.
+        if category := (study.get("category") or "").strip():
+            result["measurementTechnique"] = [{"@type": "DefinedTerm", "name": category}]
         result["mainEntityOfPage"] = study.get("clinical_trial_website")
+        # external_url is ImmPort's login-gated file browser ("https://www.immport.org/browser/?path=SDY1760").
+        if accession := re.search(r"SDY\d+", study.get("external_url") or ""):
+            result["sameAs"] = f"https://immport.org/shared/study/{accession.group()}/summary"
 
         citation_url = study.get("publications")
         if citation_url and validators.url(citation_url):
             if pmid_match := _PUBMED_PMID.search(citation_url):
                 result["pmids"] = pmid_match.group(1)
-            elif "doi" in citation_url and (doi_match := _DOI.search(citation_url)):
-                result["citation"] = [{"@type": "ScholarlyArticle", "doi": doi_match.group()}]
+            elif doi_match := _DOI.search(citation_url):
+                doi = _PREPRINT_VERSION.sub(r"\1", doi_match.group())
+                result["citation"] = [{"@type": "ScholarlyArticle", "doi": doi, "url": citation_url}]
             else:
                 result["citation"] = [{"@type": "ScholarlyArticle", "url": citation_url}]
 
         result["conditionsOfAccess"] = "Restricted" if study.get("data_available_for_request") else "Closed"
+        # data_availability_status is "Available", "Pending — <reason>", blank or null.
+        status = study.get("data_availability_status") or ""
+        if status == "Available":
+            result["creativeWorkStatus"] = "Active"
+        elif status.startswith("Pending"):
+            result["creativeWorkStatus"] = "Draft"
+            result["conditionsOfAccess"] = "Embargoed"
 
         # nct_number arrives as "", None or "N/A" when the study has no trial
         # registration; none of those belong in identifier.
@@ -169,6 +215,7 @@ def parse():
         result["includedInDataCatalog"] = {
             "@type": "DataCatalog",
             "name": "accessclinicaldata@NIAID (ACD@NIAID)",
+            "url": _CATALOG_URL,
             "archivedAt": dataset_url,
         }
         result["@type"] = "Dataset"

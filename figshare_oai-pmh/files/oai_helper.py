@@ -33,21 +33,26 @@ def date_range(start_date, end_date, delta):
         current_date += delta
 
 
-def oai_helper(last_updated=None):
-    start_date = datetime(1975, 1, 1)
-    end_date = datetime.now()
+def harvest_urls(last_updated=None):
+    """The ListRecords requests for every dataset, in yearly windows, or for those since `last_updated`.
+
+    Figshare applies `until` as an exclusive bound at the start of the day it
+    falls on: a window ending 2025-12-18T23:59:59Z leaves out all of 2025-12-18.
+    So each window ends exactly where the next one starts.
+    """
+    base_url = "https://api.figshare.com/v2/oai?verb=ListRecords&metadataPrefix=uketd_dc&set=item_type_3"
+    if last_updated:
+        return [f"{base_url}&from={last_updated}"]
     delta = timedelta(days=365)  # One year interval
+    return [
+        f"{base_url}&from={start:%Y-%m-%dT%H:%M:%SZ}&until={start + delta:%Y-%m-%dT%H:%M:%SZ}"
+        for start in date_range(datetime(1975, 1, 1), datetime.now(), delta)
+    ]
 
-    for single_date in date_range(start_date, end_date, delta):
-        from_date = single_date.strftime("%Y-%m-%dT%H:%M:%SZ")
-        until_date = (single_date + delta - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        logger.info("Fetching records from %s to %s", from_date, until_date)
 
-        if last_updated:
-            url = f"https://api.figshare.com/v2/oai?verb=ListRecords&metadataPrefix=uketd_dc&from={last_updated}&set=item_type_3"
-            logger.info("Retrieving records from %s", last_updated)
-        else:
-            url = f"https://api.figshare.com/v2/oai?verb=ListRecords&metadataPrefix=uketd_dc&set=item_type_3&from={from_date}&until={until_date}"
+def oai_helper(last_updated=None):
+    for url in harvest_urls(last_updated):
+        logger.info("Fetching %s", url)
 
         count = 0
 

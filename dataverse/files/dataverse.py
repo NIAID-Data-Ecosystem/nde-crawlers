@@ -1,7 +1,9 @@
 import datetime
+import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 from html.parser import HTMLParser
@@ -25,6 +27,39 @@ MAX_DELAY = 60  # 1 minute
 REQUEST_DELAY = float(os.getenv("DATAVERSE_REQUEST_DELAY", "1.0"))  # seconds between API calls
 COOLDOWN_THRESHOLD = 10  # consecutive export failures before triggering cooldown
 COOLDOWN_SECONDS = float(os.getenv("DATAVERSE_COOLDOWN_SECONDS", "60"))  # cooldown sleep duration
+
+# an HTML character reference ending with ";": &amp; &#39; &#x27;
+CHARREF = re.compile(r"&(?:[a-zA-Z][a-zA-Z0-9]*|#[0-9]+|#[xX][0-9a-fA-F]+);")
+# placeholder publication citation texts (casefolded), as is a text without a letter or digit
+PLACEHOLDER_CITATIONS = {"no", "to complete", "to be completed", "to be added"}
+
+
+def unescape(value):
+    """`value` with its HTML character references decoded (only those ending with ";")"""
+    return CHARREF.sub(lambda match: html.unescape(match.group()), value)
+
+
+def format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            break
+        size /= 1000
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def period_date(value):
+    """A time period's start or end as YYYY, YYYY-MM or YYYY-MM-DD, or None. The index maps both as dates,
+    and Dataverse also takes text such as "[1688?]" and "0100 BC"."""
+    match = re.fullmatch(r"(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", (value or "").strip())
+    if not match:
+        return None
+    year, month, day = match.groups()
+    try:
+        datetime.date(int(year), int(month or 1), int(day or 1))
+    except ValueError:
+        return None
+    return "-".join(part.zfill(2) for part in (year, month, day) if part)
 
 
 class Dataverse(NDEDatabase):
@@ -183,115 +218,6 @@ class Dataverse(NDEDatabase):
         return candidates[0]
 
     @staticmethod
-    def _funder_has_identifier(funder) -> bool:
-        if not isinstance(funder, dict):
-            return False
-        for key in ("identifier", "@id", "sameAs"):
-            value = funder.get(key)
-            if isinstance(value, str) and value.strip():
-                return True
-            if isinstance(value, list) and any(isinstance(v, str) and v.strip() for v in value):
-                return True
-            if isinstance(value, dict) and any(
-                isinstance(v, str) and v.strip() for v in value.values() if v is not None
-            ):
-                return True
-        return False
-
-    @classmethod
-    def _has_funder_identifiers(cls, document: dict) -> bool:
-        if not isinstance(document, dict):
-            return False
-        funders = []
-        funding = document.get("funding")
-        if isinstance(funding, dict) and isinstance(funding.get("funder"), list):
-            funders.extend(funding.get("funder"))
-        if isinstance(document.get("funder"), list):
-            funders.extend(document.get("funder"))
-        if isinstance(document.get("funder"), dict):
-            funders.append(document.get("funder"))
-        return any(cls._funder_has_identifier(f) for f in funders)
-
-    @classmethod
-    def _extract_funders(cls, document: dict) -> list[dict]:
-        """Extract funder objects from a JSON-LD document.
-
-        Returns a list of dict funders (normalizing strings to {'name': str}).
-        """
-        if not isinstance(document, dict):
-            return []
-
-        funders = []
-        funding = document.get("funding")
-        if isinstance(funding, dict) and isinstance(funding.get("funder"), list):
-            funders.extend(funding.get("funder"))
-
-        direct = document.get("funder")
-        if isinstance(direct, list):
-            funders.extend(direct)
-        elif isinstance(direct, dict) or isinstance(direct, str):
-            funders.append(direct)
-
-        normalized: list[dict] = []
-        for funder in funders:
-            if isinstance(funder, dict):
-                normalized.append(funder)
-            elif isinstance(funder, str) and funder.strip():
-                normalized.append({"name": funder.strip()})
-        return normalized
-
-    @staticmethod
-    def _norm_name(value) -> str:
-        if not value:
-            return ""
-        if isinstance(value, str):
-            return " ".join(value.split()).casefold()
-        return ""
-
-    @classmethod
-    def _merge_funder_identifiers(cls, schema_doc: dict, jsonld_doc: dict) -> bool:
-        """Merge funder identifiers from landing-page JSON-LD into schema.org export.
-
-        Returns True if schema_doc was modified.
-        """
-        if not isinstance(schema_doc, dict) or not isinstance(jsonld_doc, dict):
-            return False
-
-        jsonld_funders = [f for f in cls._extract_funders(jsonld_doc) if cls._funder_has_identifier(f)]
-        if not jsonld_funders:
-            return False
-
-        schema_funders_raw = schema_doc.get("funder")
-        if not isinstance(schema_funders_raw, list):
-            schema_funders: list = []
-        else:
-            schema_funders = schema_funders_raw
-
-        changed = False
-        schema_by_name = {}
-        for funder in schema_funders:
-            if isinstance(funder, dict):
-                name = cls._norm_name(funder.get("name"))
-                if name:
-                    schema_by_name[name] = funder
-
-        for jsonld_funder in jsonld_funders:
-            jsonld_name = cls._norm_name(jsonld_funder.get("name"))
-            if jsonld_name and jsonld_name in schema_by_name:
-                target = schema_by_name[jsonld_name]
-                for key in ("identifier", "@id", "sameAs"):
-                    if key in jsonld_funder and not target.get(key):
-                        target[key] = jsonld_funder.get(key)
-                        changed = True
-            else:
-                schema_funders.append(jsonld_funder)
-                changed = True
-
-        if changed:
-            schema_doc["funder"] = schema_funders
-        return changed
-
-    @staticmethod
     def _extract_dates_from_dataverse_json(dv_json):
         """Extract dateCreated and dateModified from a dataverse_json export.
 
@@ -322,34 +248,14 @@ class Dataverse(NDEDatabase):
 
         return dates
 
-    @staticmethod
-    def _extract_funding_from_dataverse_json(dv_json):
+    @classmethod
+    def _extract_funding_from_dataverse_json(cls, dv_json):
         """Extract funding info from the grantNumber fields of a dataverse_json export.
 
         Returns a list of funding dicts (Schema.org Grant-style), or an empty list.
         """
-        if not isinstance(dv_json, dict):
-            return []
-
-        version = dv_json.get("datasetVersion", {})
-        if not isinstance(version, dict):
-            return []
-
-        metadata_blocks = version.get("metadataBlocks", {})
-        citation = metadata_blocks.get("citation", {}) if isinstance(metadata_blocks, dict) else {}
-        fields = citation.get("fields", []) if isinstance(citation, dict) else []
-
-        grant_field = None
-        for field in fields:
-            if isinstance(field, dict) and field.get("typeName") == "grantNumber":
-                grant_field = field
-                break
-
-        if not grant_field or not isinstance(grant_field.get("value"), list):
-            return []
-
         funding = []
-        for grant in grant_field["value"]:
+        for grant in cls._dataverse_json_fields(dv_json).get("grantNumber") or []:
             if not isinstance(grant, dict):
                 continue
 
@@ -366,7 +272,7 @@ class Dataverse(NDEDatabase):
                 agency_value = agency.get("value", "")
                 if isinstance(agency_value, str) and agency_value.strip():
                     if agency_value.startswith("http"):
-                        funder["@id"] = agency_value.strip()
+                        funder["identifier"] = agency_value.strip()
                     elif not funder.get("name"):
                         # Fall back to raw value as funder name
                         funder["name"] = agency_value.strip()
@@ -375,13 +281,173 @@ class Dataverse(NDEDatabase):
             if isinstance(grant_number, dict) and grant_number.get("value"):
                 entry["identifier"] = grant_number["value"]
 
-            if funder:
-                entry["funder"] = funder
-
-            if entry:
-                funding.append(entry)
+            entry["funder"] = funder
+            funding.append(entry)
 
         return funding
+
+    @staticmethod
+    def _ror_url(value):
+        """https://ror.org/<id> for a ROR URL, None for any other value"""
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(r"https?://(?:www\.)?ror\.org/(0[a-z0-9]{8})/?", value.strip(), re.IGNORECASE)
+        return f"https://ror.org/{match.group(1).lower()}" if match else None
+
+    @classmethod
+    def _add_affiliation_rors_from_dataverse_json(cls, schema_record, dv_json):
+        """
+        For each author whose export affiliation is a ROR URL: the ROR as identifier and its name, from the same
+        author's dataverse_json authorAffiliation (same position and name, same ROR)
+        """
+        authors = schema_record.get("author") or schema_record.get("creator")
+        dv_authors = cls._dataverse_json_fields(dv_json).get("author")
+        if not isinstance(authors, list) or not isinstance(dv_authors, list) or len(authors) != len(dv_authors):
+            return
+        for author, dv_author in zip(authors, dv_authors):
+            affiliation = author.get("affiliation") if isinstance(author, dict) else None
+            if not isinstance(affiliation, dict) or author.get("name") != cls._subfield(dv_author, "authorName"):
+                continue
+            ror = cls._ror_url(cls._subfield(dv_author, "authorAffiliation"))
+            if not ror or cls._ror_url(affiliation.get("name")) != ror:
+                continue
+            affiliation["identifier"] = ror
+            expanded = dv_author["authorAffiliation"].get("expandedvalue")
+            term_name = expanded.get("termName") if isinstance(expanded, dict) else None
+            if isinstance(term_name, str) and term_name.strip():
+                affiliation["name"] = term_name.strip()
+
+    @staticmethod
+    def _doi_from_url(url):
+        """The DOI of a doi.org URL, None for any other value"""
+        match = re.match(r"https?://(?:dx\.)?doi\.org/(10\..+)", url or "", re.IGNORECASE)
+        return match.group(1) if match else None
+
+    @classmethod
+    def _citation(cls, text, url):
+        """
+        A citation object from a publication's citation text and link. Search items and dataverse_json give the
+        text as HTML; without a link, the first one in the text is the link.
+        """
+        citation = {"@type": "CreativeWork"}
+        if text and not url and (link := re.search(r"<a\s[^>]*href=\"(https?://[^\"]+)\"", text, re.IGNORECASE)):
+            url = link.group(1)
+        if text:
+            text = " ".join(unescape(re.sub(r"</?[a-zA-Z][^<>]*>", "", text)).split())
+            if re.search(r"[^\W_]", text) and text.casefold() not in PLACEHOLDER_CITATIONS:
+                citation["citation"] = text
+        if url:
+            url = unescape(url)
+            citation["url"] = url
+            if doi := cls._doi_from_url(url):
+                citation["doi"] = doi
+        return citation
+
+    @staticmethod
+    def _temporal_interval(period):
+        """A TemporalInterval from a schema.org export period, "start/end" (either part may be empty)"""
+        start, _, end = period.partition("/")
+        interval = {"@type": "TemporalInterval"}
+        if start_date := period_date(start):
+            interval["startDate"] = start_date
+        if end_date := period_date(end):
+            interval["endDate"] = end_date
+        return interval
+
+    @staticmethod
+    def _dataverse_json_fields(dv_json):
+        """{typeName: value} of the fields of every metadata block of a dataverse_json export"""
+        version = dv_json.get("datasetVersion", {}) if isinstance(dv_json, dict) else {}
+        blocks = version.get("metadataBlocks", {}) if isinstance(version, dict) else {}
+        fields = {}
+        for block in blocks.values() if isinstance(blocks, dict) else []:
+            for field in block.get("fields", []) if isinstance(block, dict) else []:
+                if isinstance(field, dict) and field.get("typeName"):
+                    fields[field["typeName"]] = field.get("value")
+        return fields
+
+    @staticmethod
+    def _subfield(entry, name):
+        """The stripped value of a subfield of a compound field entry, None if empty"""
+        subfield = entry.get(name) if isinstance(entry, dict) else None
+        value = subfield.get("value") if isinstance(subfield, dict) else None
+        return (value.strip() or None) if isinstance(value, str) else None
+
+    @staticmethod
+    def _values(*values):
+        """The distinct non-empty strings of field values (a string or a list each), in order"""
+        strings = []
+        for value in values:
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, str) and item.strip():
+                    strings.append(item.strip())
+        return list(dict.fromkeys(strings))
+
+    @classmethod
+    def _extract_fields_from_dataverse_json(cls, dv_json):
+        """NDE fields built from a dataverse_json export: only those it has values for"""
+        fields = cls._dataverse_json_fields(dv_json)
+        output = {}
+
+        citations = []
+        for publication in fields.get("publication") or []:
+            citation = cls._citation(
+                cls._subfield(publication, "publicationCitation"), cls._subfield(publication, "publicationURL")
+            )
+            id_type = (cls._subfield(publication, "publicationIDType") or "").lower()
+            if id_number := cls._subfield(publication, "publicationIDNumber"):
+                if id_type == "doi":
+                    citation["doi"] = cls._doi_from_url(id_number) or id_number.removeprefix("doi:")
+                elif id_type == "pmid" and id_number.isdigit():
+                    citation["@type"] = "ScholarlyArticle"
+                    citation["pmid"] = id_number
+                elif id_type == "url":
+                    citation.setdefault("url", id_number)
+                else:
+                    citation["identifier"] = id_number
+            if len(citation) > 1:
+                citations.append(citation)
+        if citations:
+            output["citation"] = citations
+
+        temporal_coverage = []
+        for field, start, end, temporal_type in (
+            ("timePeriodCovered", "timePeriodCoveredStart", "timePeriodCoveredEnd", None),
+            ("dateOfCollection", "dateOfCollectionStart", "dateOfCollectionEnd", "collection"),
+        ):
+            for period in fields.get(field) or []:
+                interval = {"@type": "TemporalInterval"}
+                if start_date := period_date(cls._subfield(period, start)):
+                    interval["startDate"] = start_date
+                if end_date := period_date(cls._subfield(period, end)):
+                    interval["endDate"] = end_date
+                if len(interval) > 1:
+                    if temporal_type:
+                        interval["temporalType"] = temporal_type
+                    temporal_coverage.append(interval)
+        if temporal_coverage:
+            output["temporalCoverage"] = temporal_coverage
+
+        if languages := cls._values(fields.get("language")):
+            output["inLanguage"] = [{"@type": "Language", "name": language} for language in languages]
+        if alternate_names := cls._values(fields.get("alternativeTitle")):
+            output["alternateName"] = alternate_names
+        # added to identifier after the DOI
+        other_ids = cls._values([cls._subfield(other_id, "otherIdValue") for other_id in fields.get("otherId") or []])
+        if other_ids:
+            output["otherId"] = other_ids
+            if nctids := [value.upper() for value in other_ids if re.fullmatch(r"NCT\d{8}", value, re.IGNORECASE)]:
+                output["nctid"] = nctids
+
+        # a restricted file needs an approved request; a dataset with any is Restricted
+        if files := dv_json.get("datasetVersion", {}).get("files"):
+            if any(file.get("restricted") for file in files):
+                output["conditionsOfAccess"] = "Restricted"
+            else:
+                output["conditionsOfAccess"] = "Open"
+                output["isAccessibleForFree"] = True
+
+        return output
 
     def extract_schema_json(self, url):
         """Fallback: scrape schema.org JSON-LD from a dataset landing page.
@@ -534,17 +600,7 @@ class Dataverse(NDEDatabase):
                         f"schema.org export failed on {dv_schema_export}, {url}, {req.status_code}, {res.get('status')}, {res.get('message')}"
                     )
                     return False
-                else:
-                    if isinstance(res, dict):
-                        # Dataverse schema.org exporter may omit funder identifiers.
-                        # Always require/augment funder IDs by scraping landing-page JSON-LD and merging.
-                        if not self._has_funder_identifiers(res):
-                            document = self.extract_schema_json(url)
-                            if document and isinstance(document, dict):
-                                if self._merge_funder_identifiers(res, document):
-                                    logger.info(f"Augmented schema.org export with funder IDs from landing JSON-LD, {url}")
-                        return res
-                    return False
+                return res if isinstance(res, dict) else False
             except (requests.RequestException, json.decoder.JSONDecodeError) as e:
                 retries += 1
                 if retries > MAX_RETRIES:
@@ -747,7 +803,19 @@ class Dataverse(NDEDatabase):
                 schema_record = self.run_dataverse_schema_export(global_id, data_url)
                 if schema_record and isinstance(schema_record, dict):
                     consecutive_failures = 0  # reset on success
-                    # Enrich with dataverse_json export (dates + funding)
+                    # the search item's citation is the dataset's own
+                    if data_page.get("citation"):
+                        schema_record["creditText"] = data_page["citation"]
+                    # the collection the dataset is in, unless it is the root collection
+                    collection = data_page.get("identifier_of_dataverse")
+                    collection_name = (data_page.get("name_of_dataverse") or "").strip()
+                    if collection and collection_name and collection != "harvard":
+                        schema_record["isPartOf"] = {
+                            "@type": "CreativeWork",
+                            "name": collection_name,
+                            "url": f"https://dataverse.harvard.edu/dataverse/{collection}",
+                        }
+                    # Enrich with dataverse_json export (dates, funding, metadata blocks)
                     dv_json = self.fetch_dataverse_json(global_id)
                     if dv_json:
                         counters["harvard_dv_json_ok"] += 1
@@ -764,6 +832,10 @@ class Dataverse(NDEDatabase):
                             schema_record["funding"] = dv_funding
                             counters["harvard_dv_json_funding_replaced"] += 1
                             logger.info(f"Replaced funding with dataverse_json data for {global_id}")
+                        # replaces the export's citation and temporalCoverage: dataverse_json adds publication
+                        # ids and collection dates
+                        schema_record.update(self._extract_fields_from_dataverse_json(dv_json))
+                        self._add_affiliation_rors_from_dataverse_json(schema_record, dv_json)
                     else:
                         counters["harvard_dv_json_failed"] += 1
                     if schema_record.get("@id"):
@@ -858,9 +930,6 @@ class Dataverse(NDEDatabase):
             "skipped_search": 0,
         }
         logger.info("Starting metadata parser...")
-        # rec = ('doi:10.18738/T8/YJMLKO', '{"name": "ChIP-seq peak calls for epigenetic marks in GBM tumors", "type": "dataset", "url": "https://doi.org/10.18738/T8/YJMLKO", "global_id": "doi:10.18738/T8/YJMLKO", "description": "MACS2 narrowPeak files from ChIP-seq experiments for 11 primary GBM tumors, each targeting CTCF transcription factor marks and H3K27Ac, H3K27Me3, H3K4Me1, H3K4Me3, H3K9Ac, and H3K9Me3 histone modifications. See Methods section of doi:10.1158/0008-5472.CAN-17-1724 for more information.", "published_at": "2018-11-05T05:17:42Z", "publisher": "Texas Data Repository Harvested Dataverse", "citationHtml": "Battenhouse, Anna; Hall, Amelia Weber, 2018, \\"ChIP-seq peak calls for epigenetic marks in GBM tumors\\", <a href=\\"https://doi.org/10.18738/T8/YJMLKO\\" target=\\"_blank\\">https://doi.org/10.18738/T8/YJMLKO</a>, Texas Data Repository Dataverse", "identifier_of_dataverse": "tdr_harvested", "name_of_dataverse": "Texas Data Repository Harvested Dataverse", "citation": "Battenhouse, Anna; Hall, Amelia Weber, 2018, \\"ChIP-seq peak calls for epigenetic marks in GBM tumors\\", https://doi.org/10.18738/T8/YJMLKO, Texas Data Repository Dataverse", "storageIdentifier": "s3://10.18738/T8/YJMLKO", "keywords": ["Medicine, Health and Life Sciences", "glioblastoma", "bivalent", "enhancer", "epigenetic", "histone modification"], "subjects": [], "fileCount": 84, "versionId": 146549, "versionState": "RELEASED", "createdAt": "2018-11-05T05:17:42Z", "updatedAt": "2018-11-05T05:17:42Z", "contacts": [{"name": "", "affiliation": ""}], "authors": ["Battenhouse, Anna", "Hall, Amelia Weber"]}')
-        # records = [rec]
-        # logger.info(f"Starting parsing of {len(records)} records...")
         for record in records:
             dataset = None
             is_schema = False
@@ -895,6 +964,8 @@ class Dataverse(NDEDatabase):
                         .replace("http://doi.org/", "")
                         .replace("doi:", "")
                     )
+                    if other_ids := dataset.pop("otherId", None):
+                        dataset["identifier"] = [dataset["identifier"], *other_ids]
                     # Handle-based datasets (hdl:11272.1/AB2/OCZYSQ) get the same Dataverse_ prefix as DOIs.
                     dataset["_id"] = (
                         dataset.get("doi", "")
@@ -962,7 +1033,10 @@ class Dataverse(NDEDatabase):
                     if "funder" in dataset and "funding" not in dataset:
                         dataset["funding"] = {"@type": "MonetaryGrant", "funder": dataset.pop("funder")}
                         for data_dict in dataset["funding"]["funder"]:
-                            data_dict.pop("@type", None)
+                            data_dict.setdefault("@type", "Organization")
+                            # the export names a funder by its ROR URL
+                            if str(data_dict.get("name", "")).startswith("http"):
+                                data_dict["identifier"] = data_dict.pop("name")
                     elif "funder" in dataset and "funding" in dataset:
                         # funding already set (e.g. from dataverse_json); drop raw funder
                         dataset.pop("funder", None)
@@ -974,8 +1048,9 @@ class Dataverse(NDEDatabase):
                         else:
                             dataset["description"] = description
 
+                    # the subject(s), then the keywords and topic classifications
                     if "keywords" in dataset and dataset.get("keywords"):
-                        dataset["keywords"] = dataset.pop("keywords")[0]
+                        dataset["keywords"] = self._values(dataset.pop("keywords"))
 
                     if dataset.get("license"):
                         if type(dataset["license"]) is str:
@@ -988,15 +1063,20 @@ class Dataverse(NDEDatabase):
                             else:
                                 dataset.pop("license", None)
 
+                    # "start/end" strings from the export; TemporalIntervals from dataverse_json
                     if "temporalCoverage" in dataset and dataset["temporalCoverage"]:
-                        dataset["temporalCoverage"] = [
-                            {"@type": "TemporalInterval", "duration": dataset["temporalCoverage"][0]}
+                        intervals = [
+                            self._temporal_interval(period) if isinstance(period, str) else period
+                            for period in dataset.pop("temporalCoverage")
                         ]
+                        if intervals := [interval for interval in intervals if len(interval) > 1]:
+                            dataset["temporalCoverage"] = intervals
 
                     if "spatialCoverage" in dataset:
-                        dataset["spatialCoverage"] = [
-                            {"@type": "AdministrativeArea", "name": dataset.pop("spatialCoverage")[0]}
-                        ]
+                        if places := self._values(dataset.pop("spatialCoverage")):
+                            dataset["spatialCoverage"] = [
+                                {"@type": "AdministrativeArea", "name": place} for place in places
+                            ]
 
                     if "distribution" in dataset:
                         for data_dict in dataset["distribution"]:
@@ -1006,20 +1086,34 @@ class Dataverse(NDEDatabase):
                                 data_dict["encodingFormat"] = data_dict.pop("fileFormat")
                             if "identifier" in data_dict:
                                 data_dict["contentUrl"] = data_dict.pop("identifier")
+                            # the export's contentSize is the file size in bytes; a few files have 0 or -1
                             if "contentSize" in data_dict:
-                                data_dict.pop("contentSize")
+                                if (size := data_dict.pop("contentSize")) and size > 0:
+                                    data_dict["contentSize"] = format_size(size)
                             if "description" in data_dict and "https://" in data_dict["description"]:
                                 data_dict.pop("description")
 
                     if "citation" in dataset:
                         cit_list = []
                         for data_dict in dataset["citation"]:
-                            if "text" in data_dict:
-                                cit_list.append({"@type": "CreativeWork", "citation": data_dict["text"]})
+                            if not isinstance(data_dict, dict):
+                                continue
+                            # the export's entries: the citation text in "name" ("text" in older exports), the link
+                            # in "url" and "@id"; entries from dataverse_json are built already
+                            if "name" in data_dict or "text" in data_dict:
+                                data_dict = self._citation(
+                                    data_dict.get("text") or data_dict.get("name"),
+                                    data_dict.get("url") or self._first_str(data_dict.get("@id")),
+                                )
+                            if len(data_dict) > 1:
+                                cit_list.append(data_dict)
                         if cit_list:
                             dataset["citation"] = cit_list
                         else:
                             dataset.pop("citation", None)
+                        # the hub's citations stage reads PMIDs from "pmids" only
+                        if pmids := [entry["pmid"] for entry in cit_list if entry.get("pmid")]:
+                            dataset["pmids"] = ",".join(dict.fromkeys(pmids))
 
                     dataset["includedInDataCatalog"] = {
                         "@type": "DataCatalog",
@@ -1086,19 +1180,9 @@ class Dataverse(NDEDatabase):
                             "name": dataset.pop("name_of_dataverse"),
                         }
 
-                    if "subjects" in dataset:
-                        if not dataset["subjects"]:
-                            pass
-                        elif len(dataset["subjects"]) > 1:
-                            dataset["topicCategory"] = []
-                            for subject in dataset["subjects"]:
-                                dataset["topicCategory"].append({"@type": "DefinedTerm", "description": subject})
-                        else:
-                            dataset["topicCategory"] = {"@type": "DefinedTerm", "description": dataset["subjects"][0]}
-                        dataset.pop("subjects")
-
                     if "keywords" in dataset:
-                        dataset["keywords"] = ",".join(dataset["keywords"])
+                        if keywords := self._values(dataset.pop("keywords")):
+                            dataset["keywords"] = keywords
 
                     if "createdAt" in dataset:
                         dataset["dateCreated"] = dataset["createdAt"].strip("Z")
@@ -1118,17 +1202,25 @@ class Dataverse(NDEDatabase):
                             dataset.pop("authors")
                         else:
                             dataset["author"] = {"@type": "Person", "name": dataset.pop("authors")[0]}
+                    # the search item's citation is the dataset's own
                     if "citation" in dataset:
-                        dataset["citation"] = {"@type": "CreativeWork", "citation": dataset.pop("citation")}
+                        dataset["creditText"] = dataset.pop("citation")
+                    citations = []
+                    for publication in dataset.pop("publications", None) or []:
+                        if isinstance(publication, dict):
+                            citation = self._citation(publication.get("citation"), publication.get("url"))
+                            if len(citation) > 1:
+                                citations.append(citation)
+                    if citations:
+                        dataset["citation"] = citations
 
                     keys_to_remove = [
                         "dataSources",
                         "geographicCoverage",
                         "majorVersion",
                         "producers",
-                        "publications",
                         "relatedMaterial",
-                        "topicCategory",
+                        "subjects",
                         "publisher",
                         "citationHtml",
                         "storageIdentifier",

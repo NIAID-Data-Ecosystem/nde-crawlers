@@ -65,9 +65,11 @@ class FlowRepositorySpider(scrapy.Spider):
         )
 
     def get_urls(self, response):
-        id_urls = response.xpath('//td[@class="repid"]/a/@href').extract()
-        for id_url in id_urls:
-            yield scrapy.Request(id_url, callback=self.parse_urls)
+        for row in response.xpath('//tr[td[@class="repid"]/a]'):
+            id_url = row.xpath('td[@class="repid"]/a/@href').get()
+            # Unix timestamp of the last update; the record page shows only "Mon YYYY", "Mon DD" or a time
+            updated_at = row.xpath('td[@class="updated_at"]/span/@title').get()
+            yield scrapy.Request(id_url, callback=self.parse_urls, cb_kwargs={"updated_at": updated_at})
         # Check for the next page button
         next_page = response.xpath('//a[@href="#"]/text()').extract()
         if "Next >>" in next_page:
@@ -82,8 +84,13 @@ class FlowRepositorySpider(scrapy.Spider):
                 callback=self.get_urls,
             )
 
-    def parse_urls(self, response):
-        data = {"url": response.url}
+    def parse_urls(self, response, updated_at=None):
+        data = {"url": response.url, "updated_at": updated_at}
+        # Link only; robots.txt disallows fetching it
+        if download_url := response.xpath('//a[contains(@href, "/download_ziped_files")]/@href').get():
+            data["download_url"] = response.urljoin(download_url)
+        # Journal logos next to the manuscripts
+        data["journals"] = response.xpath("//td[*='Manuscripts:']/following-sibling::td[2]//img/@title").getall()
         keys = response.xpath('//table[@class="information-table"]//b/text()').extract()
         for key in keys:
             values = response.xpath(f"//td[*='{key}']/following-sibling::td[1]/descendant-or-self::text()").extract()

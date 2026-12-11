@@ -23,6 +23,7 @@ DB_PATH = "/data/nde-hub/standardizers/cache.db"
 # SQLite allows 999 bound variables by default; keep headroom.
 _SQL_CHUNK_SIZE = 900
 _BUSY_TIMEOUT_SECONDS = 60
+_DAY = 86400
 
 _local = threading.local()
 # Connections inherited from a parent process. Closing one could disturb the
@@ -53,12 +54,15 @@ class Cache:
     """One table of key -> JSON answer, with misses and write times.
 
     `normalize` lower-cases and strips keys, on write and on read.
-    `max_age` (seconds) limits a read to rows written that recently.
+    `max_age` and `miss_age` (seconds): how long an answer and a miss are read.
+    An older row reads as absent, so the question is asked again. None: never expires.
     """
 
-    def __init__(self, table, normalize=True):
+    def __init__(self, table, normalize=True, max_age=365 * _DAY, miss_age=90 * _DAY):
         self.table = table
         self.normalize = normalize
+        self.max_age = max_age
+        self.miss_age = miss_age
 
     def key(self, key):
         """`key` as stored."""
@@ -110,17 +114,18 @@ class Cache:
         except (sqlite3.Error, OSError) as e:
             logger.error("Error writing to %s: %s", self.table, e)
 
-    def get(self, key, max_age=None):
+    def get(self, key):
         """The answer for `key`, or None."""
-        return self.get_many([key], max_age).get(self.key(key))
+        return self.get_many([key]).get(self.key(key))
 
-    def get_many(self, keys, max_age=None):
-        """{key: answer} for the `keys` answered, keys as stored."""
+    def get_many(self, keys, any_age=False):
+        """{key: answer} for the `keys` answered within `max_age`, or at any age; keys as stored."""
+        max_age = None if any_age else self.max_age
         return {key: json.loads(value) for key, value in self._select(keys, "value IS NOT NULL", max_age)}
 
-    def misses(self, keys, max_age=None):
-        """The `keys` recorded as misses, keys as stored."""
-        return {key for key, _ in self._select(keys, "value IS NULL", max_age)}
+    def misses(self, keys):
+        """The `keys` recorded as misses within `miss_age`, keys as stored."""
+        return {key for key, _ in self._select(keys, "value IS NULL", self.miss_age)}
 
     def put(self, key, value):
         self.put_many({key: value})
@@ -132,17 +137,20 @@ class Cache:
         self._write(f"INSERT OR REPLACE INTO {self.table} (key, value, updated) VALUES (?, ?, ?)", rows)
 
     def miss_many(self, keys):
-        """Record misses. A miss never replaces an answer; a repeated miss gets a new time."""
+        """Record misses. A miss replaces only an answer older than `max_age`; a repeated miss gets a new time."""
         now = time.time()
-        rows = [(key, now) for key in {self.key(key) for key in keys if key is not None} if key]
+        # -1: an answer of a table without max_age is never replaced
+        cutoff = -1 if self.max_age is None else now - self.max_age
+        rows = [(key, now, cutoff) for key in {self.key(key) for key in keys if key is not None} if key]
         self._write(
             f"INSERT INTO {self.table} (key, value, updated) VALUES (?, NULL, ?) "
-            "ON CONFLICT(key) DO UPDATE SET updated = excluded.updated WHERE value IS NULL",
+            "ON CONFLICT(key) DO UPDATE SET value = NULL, updated = excluded.updated "
+            "WHERE value IS NULL OR updated <= ?",
             rows,
         )
 
     def items(self):
-        """[(key, answer)] for every answer, oldest row first."""
+        """[(key, answer)] for every answer at any age, oldest row first."""
         try:
             rows = self._conn().execute(f"SELECT key, value FROM {self.table} WHERE value IS NOT NULL ORDER BY rowid")
             return [(key, json.loads(value)) for key, value in rows.fetchall()]

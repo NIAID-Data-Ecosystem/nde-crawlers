@@ -16,7 +16,6 @@ Each PDF follows a structured template with sections for study name,
 measurement details, participant demographics, temporal coverage, and authors.
 """
 
-import calendar
 import copy
 import io
 import logging
@@ -68,7 +67,7 @@ SSL_CONTEXT = _build_ssl_context()
 
 MONTHS = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 
 # ---------------------------------------------------------------------------
@@ -379,6 +378,12 @@ def _extract_date_phrase(text: str) -> str:
     return _normalize_ws(match.group(1)) if match else ""
 
 
+def _year_month(month_name: str, year: str) -> str:
+    """("Sept", "2026") as "2026-09"; the year alone when `month_name` is not a month."""
+    month = MONTHS.get(month_name[:3].lower())
+    return f"{year}-{month:02d}" if month else year
+
+
 def _split_bullet_items(text: str) -> list[str]:
     if not text:
         return []
@@ -528,14 +533,9 @@ def _parse_pdf_data(pdf_text: str, pdf_url: str, filename: str) -> dict[str, Any
         flags=re.IGNORECASE,
     )
     if tc_match:
-        start_month = MONTHS.get(tc_match.group(1)[:4].lower(), 1)
-        start_year = int(tc_match.group(2))
-        end_month = MONTHS.get(tc_match.group(3)[:4].lower(), 12)
-        end_year = int(tc_match.group(4))
-        end_day = calendar.monthrange(end_year, end_month)[1]
         temporal_coverage = {
-            "startDate": f"{start_year:04d}-{start_month:02d}-01",
-            "endDate": f"{end_year:04d}-{end_month:02d}-{end_day:02d}",
+            "startDate": _year_month(tc_match.group(1), tc_match.group(2)),
+            "endDate": _year_month(tc_match.group(3), tc_match.group(4)),
         }
 
     return {

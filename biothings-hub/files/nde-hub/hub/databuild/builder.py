@@ -1,3 +1,4 @@
+import copy
 import re
 from collections import defaultdict
 
@@ -5,6 +6,23 @@ import biothings.hub.databuild.builder as builder
 import biothings.utils.mongo as mongo
 from biothings.utils.dataload import merge_struct
 from pymongo import UpdateOne
+from utils import combine
+
+BIOPROJECT_CATALOG = "NCBI BioProject"
+ACD_CATALOG = "accessclinicaldata@NIAID (ACD@NIAID)"
+
+
+def merge_matched_docs(base_doc, provenance_doc, combine_fields=()):
+    """Merge two records of one dataset: catalogs are combined, a field only one record has is kept,
+    the base record wins the other fields, except `combine_fields`, whose entries are combined."""
+    merged_doc = merge_struct(
+        base_doc,
+        provenance_doc,
+        aslistofdict="includedInDataCatalog",
+        include=["includedInDataCatalog"],
+    )
+    combine.combine_fields(merged_doc, provenance_doc, combine_fields)
+    return merged_doc
 
 
 class NDEDataBuilder(builder.DataBuilder):
@@ -18,6 +36,8 @@ class NDEDataBuilder(builder.DataBuilder):
             "gse_ncbi_geo",
             "lincs",
             "empiar",
+            # ProteomeXchange's own record (repository url, files, publisher) wins over OmicsDI's copy.
+            "proteomexchange",
             "omicsdi",
             "immport",
             "immunespace",
@@ -163,6 +183,7 @@ class NDEDataBuilder(builder.DataBuilder):
         source_catalogs,
         prefer_matching_catalog_doc=False,
         keep_identifier_source_id=False,
+        combine_fields=(),
     ):
         """Given a source catalog (e.g., Data Discovery Engine (DDE)) and a list of primary source catalogs
         (e.g., NCBI Gene Expression Omnibus (NCBI GEO)), find and match the identifers from the source catalog
@@ -178,19 +199,22 @@ class NDEDataBuilder(builder.DataBuilder):
             keep_identifier_source_id (bool): When True, the merged record keeps the identifier-source catalog _id
                 and the matching records are deleted. Otherwise it keeps the matching source catalog _id and the
                 identifier-source record is deleted.
+            combine_fields (tuple): Fields (keys of utils.combine.KEYS: "author", "funding") whose entries from both
+                records are combined and deduplicated instead of one record's winning.
 
         Flag combinations (I = identifier-source record, M = matching source catalog record):
 
         prefer_matching_catalog_doc | keep_identifier_source_id | _id kept | fields that win | deleted | used by
         ----------------------------+---------------------------+----------+-----------------+---------+----------------
-        False                       | False                     | M        | I               | I       | DDE
+        False                       | False                     | M        | I               | I       | DDE, Qiita
         True                        | False                     | M        | M               | I       | ProteomeXchange
         False                       | True                      | I        | I               | M       | Vivli
         True                        | True                      | I        | M               | M       |
 
         In every case includedInDataCatalog entries are combined, fields present on only one record are kept, and
-        "fields that win" settles fields both records have. When one I matches several M: False/False carries earlier
-        M catalogs and fields into later M records (merge_struct mutates I); True/True keeps only the last M catalog.
+        "fields that win" settles fields both records have. When one I matches several M, each M record that keeps
+        its _id is merged with its own copy of I; under False/True the record keeping I's _id gathers every M's
+        catalog and fields, while True/True keeps only the last M catalog.
 
         """
         db = mongo.get_target_db()
@@ -320,6 +344,8 @@ class NDEDataBuilder(builder.DataBuilder):
                     merged_id = result["_id"]
                 else:
                     merged_id = matching_doc["_id"]
+                    # merge_struct changes its first record, so each M gets its own copy of I.
+                    identifier_doc = copy.deepcopy(result["original_doc"])
 
                 if prefer_matching_catalog_doc:
                     base_doc = matching_doc
@@ -327,12 +353,7 @@ class NDEDataBuilder(builder.DataBuilder):
                 else:
                     base_doc = identifier_doc
                     provenance_doc = matching_doc
-                merged_doc = merge_struct(
-                    base_doc,
-                    provenance_doc,
-                    aslistofdict="includedInDataCatalog",
-                    include=["includedInDataCatalog"],
-                )
+                merged_doc = merge_matched_docs(base_doc, provenance_doc, combine_fields)
                 merged_doc["_id"] = merged_id
                 bulk_operations.append(
                     UpdateOne(
@@ -374,10 +395,32 @@ class NDEDataBuilder(builder.DataBuilder):
             delete_result.deleted_count,
         )
 
+    def nctid_deduplication(self, catalog, winning_catalog):
+        """Merge each record only `catalog` holds into the `winning_catalog` record with its nctid. The
+        `winning_catalog` record keeps its _id and wins the fields both have; the other record is deleted."""
+        collection = mongo.get_target_db()[self.target_backend.target_name]
+        query = {"includedInDataCatalog.name": catalog, "includedInDataCatalog.1": {"$exists": False}}
+        docs_by_nctid = {doc["nctid"]: doc for doc in collection.find({**query, "nctid": {"$exists": True}})}
+        query = {"includedInDataCatalog.name": winning_catalog, "nctid": {"$in": list(docs_by_nctid)}}
+        updates, merged_ids = [], []
+        for winning_doc in collection.find(query):
+            doc = docs_by_nctid[winning_doc["nctid"]]
+            updates.append(UpdateOne({"_id": winning_doc["_id"]}, {"$set": merge_matched_docs(winning_doc, doc)}))
+            merged_ids.append(doc["_id"])
+        if updates:
+            collection.bulk_write(updates)
+            collection.delete_many({"_id": {"$in": merged_ids}})
+        self.logger.info(f"Merged {len(merged_ids)} {catalog} records into {winning_catalog} records by nctid")
+
     def post_merge(self, source_names, batch_size, job_manager):
         duplicate = "zenodo"
         sources = ["dryad", "tycho"]
         self.deduplication(sources, duplicate)
+
+        # A Qiita study submitted to EBI is also a BioProject record, whose accession the Qiita uploader adds.
+        # Qiita, the originating source, wins the fields both have. The BioProject record keeps its _id, so the
+        # SRA record's isBasedOn link to it still holds and DDE's curation below still merges into it.
+        self.identifier_deduplication("Qiita", [BIOPROJECT_CATALOG])
 
         identifier_source_catalog = "Data Discovery Engine (DDE)"
         source_catalogs = [
@@ -394,11 +437,20 @@ class NDEDataBuilder(builder.DataBuilder):
             prefer_matching_catalog_doc=True,
         )
 
+        # Vivli's record wins, but RADx's grants and investigators are kept beside Vivli's
+        # sponsor and organization author rather than dropped.
         self.identifier_deduplication(
             "Vivli",
             ["COVID Rapid Acceleration of Diagnostics (RADx) Data Hub"],
             keep_identifier_source_id=True,
+            combine_fields=("author", "funding"),
         )
+
+        # ACD@NIAID's copy of a study that ImmPort or Vivli also holds is merged into their record, which wins.
+        self.identifier_deduplication(
+            ACD_CATALOG, ["Immunology Database and Analysis Portal (ImmPort)"], prefer_matching_catalog_doc=True
+        )
+        self.nctid_deduplication(ACD_CATALOG, "Vivli")
 
         if "empiar" in source_names:
             self.delete_unmerged_empiar_records()

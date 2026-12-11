@@ -1,37 +1,35 @@
 """measurementTechnique derived from a clinical trial's study design.
 
-Runs for records that carry an `nctid`. The trial's design (study type,
-intervention model, allocation, masking) is looked up on clinicaltrials.gov and
-matched against the curated NCIT mapping CSV, which yields up to three NCIT
-terms per design. The CSV is curated in the "NCT combo mappings" Google Sheet and
-refreshed from it before each upload when the hub is configured for it
-(`drive_lookups.py`).
+Runs for records that carry an `nctid`. The trial's design is looked up on
+clinicaltrials.gov and matched against the curated NCIT mapping CSV, which
+yields up to three NCIT terms per design: study type, then intervention model,
+allocation and masking, or for an observational trial its observational model,
+patient registry and time perspective. The CSV is curated in the "NCT combo
+mappings" Google Sheet and refreshed from it before each upload when the hub is
+configured for it (`drive_lookups.py`).
 
 Designs are fetched a few hundred trials per request and cached
-(`cache.Cache`). A cached design is refetched once it is `_CACHE_DAYS` old,
+(`cache.Cache`). A cached design is refetched once it is 30 days old,
 since a trial's design can be amended while it is still recruiting; if
 clinicaltrials.gov cannot answer, the stale design is used instead.
 """
 
+import csv
 import re
 from functools import cache
 from itertools import batched
 
-import pandas as pd
-import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list, retry
+from .common import as_list, ols_label, request_json
 
 CSV_FILE = "/nvme/nde-hub/standardizers/nctid_lookup/nctid.csv"
 
 STUDIES_URL = "https://clinicaltrials.gov/api/v2/studies"
-NCIT_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/ontologies/ncit/terms"
 
 # The IDs travel in the query string: 500 is ~7 KB, and 1,000 is rejected as too long.
 _REQUEST_SIZE = 400
-_CACHE_DAYS = 30
 # One malformed ID fails the whole request, so only well-formed ones are sent.
 _NCT_ID = re.compile(r"NCT\d{8}")
 
@@ -39,12 +37,13 @@ _DESIGN_COLUMNS = ["studytype", "studymodel", "designmodel", "designmethod"]
 _IRI_COLUMNS = ["IRI", "IRI.1", "IRI.2"]
 
 # nctid -> the trial's designModule
-DESIGNS = Cache("trial_designs", normalize=False)
-# NCIT IRI -> label, only for labels OLS actually returned
-NCIT_NAMES = Cache("ncit_names", normalize=False)
+DESIGNS = Cache("trial_designs", normalize=False, max_age=30 * 86400)
+
+# designModule.patientRegistry -> the CSV's designmodel for an observational trial
+_REGISTRY = {True: "PATIENT_REGISTRY", False: "NOT_REGISTRY"}
 
 
-def lookup_file():
+def lookup_file(source=None):
     return CSV_FILE
 
 
@@ -55,12 +54,15 @@ def reset_caches():
 
 @cache
 def load_mapping():
-    """Load the design -> NCIT mapping, upper-cased for matching."""
-    df = pd.read_csv(CSV_FILE)
-    for column in _DESIGN_COLUMNS:
-        df[column] = df[column].str.upper()
-    logger.info("Loaded NCT mapping CSV from %s with %s rows", CSV_FILE, len(df))
-    return df
+    """{design: its NCIT IRIs}, design values upper-cased. The first row of a design is used."""
+    mapping = {}
+    with open(CSV_FILE, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            design = tuple(row[column].upper() for column in _DESIGN_COLUMNS)
+            iris = [row[column] for column in _IRI_COLUMNS if row.get(column) and row[column].upper() != "NONE"]
+            mapping.setdefault(design, iris)
+    logger.info("Loaded NCT mapping CSV from %s with %s designs", CSV_FILE, len(mapping))
+    return mapping
 
 
 def nct_ids(value):
@@ -75,20 +77,14 @@ def nct_ids(value):
     return ids
 
 
-@retry(3, 10)
 def _fetch_designs(nctids):
     """{nctid: designModule} for up to `_REQUEST_SIZE` trials, in one request.
 
     Trials clinicaltrials.gov does not know are simply absent from the answer.
     """
-    response = requests.get(
-        STUDIES_URL,
-        params={"filter.ids": ",".join(nctids), "fields": "NCTId,DesignModule", "pageSize": len(nctids)},
-        timeout=120,
-    )
-    response.raise_for_status()
+    params = {"filter.ids": ",".join(nctids), "fields": "NCTId,DesignModule", "pageSize": len(nctids)}
     designs = {}
-    for study in response.json().get("studies", []):
+    for study in request_json("GET", STUDIES_URL, params=params).get("studies", []):
         protocol = study.get("protocolSection", {})
         if nctid := protocol.get("identificationModule", {}).get("nctId"):
             designs[nctid.upper()] = protocol.get("designModule", {})
@@ -98,7 +94,7 @@ def _fetch_designs(nctids):
 def trial_designs(nctids):
     """{nctid: designModule} for `nctids`, from the cache or clinicaltrials.gov."""
     nctids = set(nctids)
-    designs = DESIGNS.get_many(nctids, max_age=_CACHE_DAYS * 86400)
+    designs = DESIGNS.get_many(nctids)
 
     to_fetch = sorted(nctids - designs.keys())
     fetched = {}
@@ -113,7 +109,7 @@ def trial_designs(nctids):
     designs.update(fetched)
 
     unanswered = set(to_fetch) - fetched.keys()
-    stale = DESIGNS.get_many(unanswered)
+    stale = DESIGNS.get_many(unanswered, any_age=True)
     designs.update(stale)
 
     logger.info(
@@ -130,63 +126,44 @@ def trial_designs(nctids):
 
 
 def design_key(design_module):
-    """(study_type, intervention_model, allocation, design_method) of a trial's designModule."""
+    """The CSV's (studytype, studymodel, designmodel, designmethod) of a trial's designModule.
+
+    An observational field the trial leaves out is NONE, as in the CSV.
+    """
     design_info = design_module.get("designInfo", {})
+    study_type = design_module.get("studyType", "").upper()
+    if study_type == "OBSERVATIONAL":
+        return (
+            study_type,
+            design_info.get("observationalModel") or "NONE",
+            _REGISTRY.get(design_module.get("patientRegistry"), "NONE"),
+            design_info.get("timePerspective") or "NONE",
+        )
     return (
-        design_module.get("studyType", "").upper(),
+        study_type,
         design_info.get("interventionModel", "").upper(),
         design_info.get("allocation", "").upper(),
         design_info.get("maskingInfo", {}).get("masking", "NONE").upper() or "NONE",
     )
 
 
-def get_ncit_name(iri):
-    """Resolve an NCIT IRI to its official term label."""
-    if name := NCIT_NAMES.get(iri):
-        return name
-    identifier = iri.split("_")[-1]
-    try:
-        response = requests.get(NCIT_TERMS_URL, params={"obo_id": f"NCIT:{identifier}"}, timeout=60)
-        if response.status_code == 200:
-            terms = response.json().get("_embedded", {}).get("terms", [])
-            if terms and (name := terms[0].get("label")):
-                NCIT_NAMES.put(iri, name)
-                return name
-    except Exception as e:
-        logger.error("Error retrieving NCIT name for %s: %s", iri, e)
-    return f"NCIT Term {identifier}"
-
-
-def get_measurement_technique(design, mapping_df):
+def get_measurement_technique(design, mapping):
     """Return the NCIT measurementTechnique terms curated for a trial design."""
-    study_type, intervention_model, allocation, design_method = design
-    filtered = mapping_df[
-        (mapping_df["studytype"] == study_type)
-        & (mapping_df["studymodel"] == intervention_model)
-        & (mapping_df["designmodel"] == allocation)
-        & (mapping_df["designmethod"] == design_method)
-    ]
-    if filtered.empty:
+    if (iris := mapping.get(design)) is None:
         logger.debug("No mapping found for design: %s", design)
         return []
-
-    row = filtered.iloc[0]
-    measurement_techniques = []
-    for column in _IRI_COLUMNS:
-        iri = row.get(column, "NONE")
-        if pd.isna(iri) or str(iri).upper() == "NONE":
-            continue
-        measurement_techniques.append(
-            {
-                "@type": "DefinedTerm",
-                "identifier": iri.split("_")[-1],
-                "inDefinedTermSet": "NCIT",
-                "isCurated": False,
-                "fromNCT": True,
-                "name": get_ncit_name(iri),
-                "url": iri,
-            }
-        )
+    measurement_techniques = [
+        {
+            "@type": "DefinedTerm",
+            "identifier": iri.split("_")[-1],
+            "inDefinedTermSet": "NCIT",
+            "isCurated": False,
+            "fromNCT": True,
+            "name": ols_label(iri) or f"NCIT Term {iri.split('_')[-1]}",
+            "url": iri,
+        }
+        for iri in iris
+    ]
     logger.debug("Found %s measurementTechnique entries for design: %s", len(measurement_techniques), design)
     return measurement_techniques
 
@@ -201,7 +178,7 @@ def _is_present(technique, entries):
     )
 
 
-def add_nct_measurement_techniques(docs):
+def add_nct_measurement_techniques(docs, source=None):
     """Add design-derived measurementTechnique to every record with an nctid.
 
     Design terms are appended to the record's own measurementTechnique, skipping
@@ -209,7 +186,7 @@ def add_nct_measurement_techniques(docs):
     looked up at once.
     """
     docs = list(docs)
-    mapping_df = load_mapping()
+    mapping = load_mapping()
     ids_per_doc = [nct_ids(doc.get("nctid")) for doc in docs]
     designs = trial_designs(nctid for ids in ids_per_doc for nctid in ids)
 
@@ -223,7 +200,7 @@ def add_nct_measurement_techniques(docs):
                 continue
             key = design_key(design)
             if key not in techniques_by_design:
-                techniques_by_design[key] = get_measurement_technique(key, mapping_df)
+                techniques_by_design[key] = get_measurement_technique(key, mapping)
             techniques += [t for t in techniques_by_design[key] if t not in techniques]
         current = as_list(doc.get("measurementTechnique"))
         new = [technique for technique in techniques if not _is_present(technique, current)]

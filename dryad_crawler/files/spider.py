@@ -25,24 +25,22 @@ class DryadSpider(SitemapSpider):
     sitemap_urls = ["https://datadryad.org/sitemap.xml"]
     sitemap_rules = [("/dataset/", "extract_from_jsonld")]
 
-    # for testing purposes limit requests to urls
-    # limit = 70  # Limit entries
-    # count = 0  # Entries counter
-    #
-    # def sitemap_filter(self, entries):
-    #     for entry in entries:
-    #         if self.count >= self.limit:
-    #             continue
-    #         self.count += 1
-    #         yield entry
-
     def extract_from_jsonld(self, response, **kwargs):
         jslds = JsonLdExtractor().extract(response.body)
 
         callback_url = "https://datadryad.org/api/v2/datasets/doi%3A" + response.url.split(":")[3].replace("/", "%2F")
 
+        # the current version's files as the page lists them; a retracted dataset lists none
+        files = [
+            {"name": box.attrib["name"], "size": int(box.attrib.get("data-size") or 0)}
+            for box in response.css("#download_resource input.select-file-download")
+            if box.attrib.get("name") and (box.attrib.get("data-size") or "0").isdigit()
+        ]
+
         for jsld in jslds:
             out = jsld
+            if files:
+                out["files"] = files
             request = scrapy.Request(callback_url, callback=self.parse_api)
             request.meta["item"] = out
             # paced by the "dryad-api" entry of DOWNLOAD_SLOTS in settings.py, without blocking the crawl

@@ -533,24 +533,6 @@ def _append_unique_text(parts, seen, value):
     parts.append(value)
 
 
-def _humanize_key(key):
-    if not key:
-        return None
-    words = []
-    current = []
-    previous = ""
-    for char in str(key).replace("_", " "):
-        if char.isupper() and previous and previous not in " -" and not previous.isupper():
-            words.append("".join(current))
-            current = [char.lower()]
-        else:
-            current.append(char.lower())
-        previous = char
-    if current:
-        words.append("".join(current))
-    return " ".join(" ".join(words).split()) or None
-
-
 def _format_quantitative_value(payload):
     if not isinstance(payload, dict):
         return None

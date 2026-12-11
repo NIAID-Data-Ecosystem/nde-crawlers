@@ -23,16 +23,6 @@ VARIANT_PATH_DEFAULT_URL = (
     "?format=tabbed"
 )
 
-SOURCE_METADATA = {
-    "name": "ClinGen (as DataCollection records)",
-    "url": "https://clinicalgenome.org/",
-    "description": (
-        "The Clinical Genomics Resource (ClinGen) is an NIH-sponsored "
-        "resource focused on Genes with clinical relevance. The resource is "
-        "highly curated and is made available with a public domain license."
-    ),
-    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
-}
 
 _DDE_CURATED_BY = {
     "@type": "SoftwareApplication",

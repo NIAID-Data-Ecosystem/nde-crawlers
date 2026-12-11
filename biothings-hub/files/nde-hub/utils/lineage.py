@@ -5,95 +5,38 @@ taxonomy identifiers on `species` / `infectiousAgent`. Taxon lookups are cached
 (`cache.Cache`) so they persist across runs.
 """
 
+from functools import cache
 from itertools import batched
-from typing import Set
 
 from biothings_client import get_client
 from config import logger
 
 from .cache import Cache
-from .common import as_list, dict_entries
+from .common import _record_types, dict_entries, in_catalog, supports_description_enrichment
 
 _TAXA_CHUNK_SIZE = 1000
-_BATCH_SIZE = 1000
-_LINEAGE_TYPES = {"Dataset", "DataCollection", "ResourceCatalog"}
-_BIOTOOLS_CATALOG_NAME = "bio.tools"
-
-_mt = None
-
-
-def _get_client():
-    global _mt
-    if _mt is None:
-        _mt = get_client("taxon")
-    return _mt
-
 
 # taxid -> its ancestors' taxids
 LINEAGES = Cache("taxon_lineage", normalize=False)
 # taxid -> its parent's taxid, or None
 PARENTS = Cache("taxon_parent", normalize=False)
-# Rows older than this are fetched again, so taxonomy changes reach the records.
-_MAX_AGE = 365 * 86400
 
 
-def _load_cached(taxon_ids: Set[int], cache: dict, table: Cache):
-    """Load `table` rows for the taxon ids not already in `cache`."""
-    missing_ids = set(taxon_ids) - set(cache)
-    if missing_ids:
-        cache.update({int(taxid): value for taxid, value in table.get_many(missing_ids, max_age=_MAX_AGE).items()})
+@cache
+def _client():
+    return get_client("taxon")
 
 
-def _load_cached_lineages(taxon_ids: Set[int], lineage_cache: dict):
-    _load_cached(taxon_ids, lineage_cache, LINEAGES)
-
-
-def _load_cached_parents(taxon_ids: Set[int], parent_cache: dict):
-    _load_cached(taxon_ids, parent_cache, PARENTS)
-
-
-def _iter_string_values(value):
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from _iter_string_values(item)
-    elif isinstance(value, (list, tuple, set)):
-        for item in value:
-            yield from _iter_string_values(item)
-
-
-def _has_biosample_additional_type(record: dict) -> bool:
-    return any(value.strip() == "BioSample" for value in _iter_string_values(record.get("additionalType")))
-
-
-def _iter_catalog_names(value):
-    for catalog in as_list(value):
-        if isinstance(catalog, dict):
-            yield from _iter_string_values(catalog.get("name"))
-
-
-def _is_biotools_record(record: dict) -> bool:
-    return any(
-        value.strip().lower() == _BIOTOOLS_CATALOG_NAME
-        for value in _iter_catalog_names(record.get("includedInDataCatalog"))
+def _should_annotate_lineage(record):
+    """True for resource records, BioSample samples and bio.tools ComputationalTools."""
+    return supports_description_enrichment(record) or (
+        "ComputationalTool" in _record_types(record) and in_catalog(record, "bio.tools")
     )
 
 
-def _should_annotate_lineage(record: dict) -> bool:
-    record_types = set(_iter_string_values(record.get("@type")))
-    if record_types & _LINEAGE_TYPES:
-        return True
-    if "Sample" in record_types:
-        return _has_biosample_additional_type(record)
-    if "ComputationalTool" in record_types:
-        return _is_biotools_record(record)
-    return False
-
-
-def _extract_taxids(record: dict) -> Set[int]:
-    taxids: Set[int] = set()
-    for field in ["species", "infectiousAgent"]:
+def _extract_taxids(record):
+    taxids = set()
+    for field in ("species", "infectiousAgent"):
         for item in dict_entries(record, field):
             taxid = str(item.get("identifier"))
             if taxid.isdigit():
@@ -101,131 +44,58 @@ def _extract_taxids(record: dict) -> Set[int]:
     return taxids
 
 
-def _remove_lineage(record: dict):
-    meta = record.get("_meta")
-    if isinstance(meta, dict):
-        meta.pop("lineage", None)
+def _cached(table, taxon_ids):
+    return {int(taxid): value for taxid, value in table.get_many(taxon_ids).items()}
 
 
-def _fetch_taxon_info(taxon_ids: Set[int], lineage_cache: dict, parent_cache: dict):
-    """Fetch and persist lineage/parent info not present in the batch cache."""
-    _load_cached_lineages(taxon_ids, lineage_cache)
-    _load_cached_parents(taxon_ids, parent_cache)
+def _taxa(taxon_ids):
+    """(taxid, ancestors, parent taxid or None) of each of `taxon_ids` MyTaxon knows."""
+    for chunk in batched(sorted(taxon_ids), _TAXA_CHUNK_SIZE):
+        for info in _client().gettaxa(list(chunk)):
+            if info.get("taxid") is not None:
+                yield info["taxid"], info.get("lineage", []), info.get("parent_taxid") or None
 
-    new_ids = set(taxon_ids) - set(lineage_cache)
 
-    mt = None
-    new_lineages: dict = {}
-    new_parents: dict = {}
+def _taxon_info(taxon_ids):
+    """({taxid: ancestors}, {taxid: parent}) for `taxon_ids` and their ancestors, from the cache or MyTaxon."""
+    lineages = _cached(LINEAGES, taxon_ids)
+    new_lineages, new_parents = {}, {}
+    for taxid, lineage, parent in _taxa(taxon_ids - lineages.keys()):
+        new_lineages[taxid], new_parents[taxid] = lineage, parent
+    lineages.update(new_lineages)
 
-    if new_ids:
-        mt = _get_client()
-        for chunk in batched(sorted(new_ids), _TAXA_CHUNK_SIZE):
-            taxon_info_list = mt.gettaxa(list(chunk))
-            for taxon_info in taxon_info_list:
-                taxid = taxon_info.get("taxid")
-                lineage = taxon_info.get("lineage", [])
-                parent_taxid = taxon_info.get("parent_taxid")
-                if taxid is not None:
-                    lineage_cache[taxid] = lineage
-                    parent = parent_taxid if parent_taxid else None
-                    parent_cache[taxid] = parent
-                    new_lineages[taxid] = lineage
-                    new_parents[taxid] = parent
-
-    lineage_taxon_ids: Set[int] = set(taxon_ids)
-    for lineage in lineage_cache.values():
-        try:
-            lineage_taxon_ids.update(lineage)
-        except TypeError:
-            pass
-
-    # Fetch parent info for lineage ancestors not yet in the batch cache.
-    _load_cached_parents(lineage_taxon_ids, parent_cache)
-    missing = lineage_taxon_ids - set(parent_cache)
-    if missing:
-        if mt is None:
-            mt = _get_client()
-        for chunk in batched(sorted(missing), _TAXA_CHUNK_SIZE):
-            try:
-                info_list = mt.gettaxa(list(chunk))
-                for taxon_info in info_list:
-                    taxid = taxon_info.get("taxid")
-                    parent_taxid = taxon_info.get("parent_taxid")
-                    if taxid is not None:
-                        parent = parent_taxid if parent_taxid else None
-                        parent_cache[taxid] = parent
-                        new_parents[taxid] = parent
-            except Exception as e:
-                logger.error("Error fetching lineage taxon info chunk: %s", e)
+    ancestors = taxon_ids.union(*lineages.values())
+    parents = new_parents | _cached(PARENTS, ancestors - new_parents.keys())
+    try:
+        for taxid, _, parent in _taxa(ancestors - parents.keys()):
+            parents[taxid] = new_parents[taxid] = parent
+    except Exception as e:
+        logger.error("Error fetching lineage taxon info: %s", e)
 
     LINEAGES.put_many(new_lineages)
     PARENTS.put_many(new_parents)
+    return lineages, parents
 
 
-def _get_lineage_entries(taxid: int, lineage_cache: dict, parent_cache: dict):
-    lineage_ids = list(lineage_cache.get(taxid, [])) + [taxid]
-    entries = []
-    for taxon in lineage_ids:
-        entry = {"taxon": taxon}
-        parent_taxon = parent_cache.get(taxon)
-        if taxon != 1 and parent_taxon is not None:
-            entry["parent_taxon"] = parent_taxon
-        entries.append(entry)
-    return entries
+def process_lineage(docs, source=None):
+    """Set `_meta.lineage` on the portal-visible records of one batch that have numeric taxonomy IDs.
 
-
-def _annotate_record(record: dict, lineage_cache: dict, parent_cache: dict):
-    """Add _meta.lineage to a single record based on its taxon IDs."""
-    lineage_entries_set: set = set()
-    for taxid in _extract_taxids(record):
-        for entry in _get_lineage_entries(taxid, lineage_cache, parent_cache):
-            lineage_entries_set.add((entry["taxon"], entry.get("parent_taxon")))
-
-    lineage_entries = []
-    for taxon, parent_taxon in lineage_entries_set:
-        entry = {"taxon": taxon}
-        if parent_taxon is not None:
-            entry["parent_taxon"] = parent_taxon
-        lineage_entries.append(entry)
-
-    if lineage_entries:
-        record.setdefault("_meta", {})["lineage"] = lineage_entries
-    else:
-        _remove_lineage(record)
-
-
-def _process_batch(batch: list):
-    eligible_records = []
-    all_ids: Set[int] = set()
-    for rec in batch:
-        if _should_annotate_lineage(rec):
-            eligible_records.append(rec)
-            all_ids.update(_extract_taxids(rec))
-        else:
-            _remove_lineage(rec)
-
-    lineage_cache: dict = {}
-    parent_cache: dict = {}
-    if all_ids:
-        _fetch_taxon_info(all_ids, lineage_cache, parent_cache)
-
-    for rec in eligible_records:
-        _annotate_record(rec, lineage_cache, parent_cache)
-
-    yield from batch
-
-
-def process_lineage(docs):
+    Removed from the other records.
     """
-        Add _meta.lineage (taxonoy lineage) to portal-visible records with numeric taxonomy IDs.
-    """
-    batch: list = []
-    for doc in docs:
-        batch.append(doc)
-        if len(batch) >= _BATCH_SIZE:
-            yield from _process_batch(batch)
-            batch = []
-
-    if batch:
-        yield from _process_batch(batch)
+    docs = list(docs)
+    taxids_by_doc = [_extract_taxids(doc) if _should_annotate_lineage(doc) else set() for doc in docs]
+    lineages, parents = _taxon_info(set().union(*taxids_by_doc))
+    for doc, taxids in zip(docs, taxids_by_doc):
+        # taxon -> its parent, for the record's taxa and their ancestors
+        taxa = {}
+        for taxid in taxids:
+            for taxon in [*lineages.get(taxid, []), taxid]:
+                taxa[taxon] = None if taxon == 1 else parents.get(taxon)
+        if taxa:
+            doc.setdefault("_meta", {})["lineage"] = [
+                {"taxon": taxon} if parent is None else {"taxon": taxon, "parent_taxon": parent}
+                for taxon, parent in taxa.items()
+            ]
+        elif isinstance(doc.get("_meta"), dict):
+            doc["_meta"].pop("lineage", None)
+    return docs

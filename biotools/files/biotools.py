@@ -1,6 +1,6 @@
 import datetime
 import logging
-import time
+import re
 
 import requests
 
@@ -46,6 +46,24 @@ CREDIT_ENTITY_TYPES = {
     "Institute": "Organization",
     "Organization": "Organization",
 }
+AUTHOR_ROLES = {"Developer", "Primary contact"}
+CONTRIBUTOR_ROLES = {"Maintainer", "Provider", "Contributor", "Support", "Documentor"}
+ORCID = re.compile(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]")
+
+DISCUSSION_LINK_TYPES = {"Issue tracker", "Mailing list", "Discussion forum"}
+
+# bio.tools licenses are SPDX identifiers, apart from these terms.
+NON_SPDX_LICENSES = {"Proprietary", "Freeware", "Not licensed", "Other"}
+
+# bio.tools maturity → the schema's creativeWorkStatus. An emerging tool is an
+# early release, but it is available; a legacy tool is deprecated or superseded.
+MATURITY_STATUS = {"Emerging": "Active", "Mature": "Active", "Legacy": "Retired"}
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
 
 
 def _credit_type(credit):
@@ -62,6 +80,31 @@ def _credit_type(credit):
     if credit.get("gridid") or credit.get("rorid") or credit.get("fundrefid"):
         return "Organization"
     return "Person"
+
+
+def _credit_identifier(credit):
+    """A credit's ORCID iD, or its ROR or GRID id, as one identifier."""
+    if orcid := str(credit.get("orcidid") or "").strip():
+        match = ORCID.search(orcid)
+        return f"https://orcid.org/{match.group()}" if match else orcid
+    if rorid := str(credit.get("rorid") or "").strip():
+        return rorid if rorid.startswith("http") else f"https://ror.org/{rorid}"
+    if gridid := str(credit.get("gridid") or "").strip():
+        return gridid
+    return None
+
+
+def _credit_entry(credit):
+    """A bio.tools credit as a schema.org Person or Organization."""
+    # Credit e-mails are left out, as for the other sources.
+    entry = {"@type": _credit_type(credit), "name": credit["name"]}
+    if identifier := _credit_identifier(credit):
+        entry["identifier"] = identifier
+    if url := credit.get("url"):
+        entry["url"] = url
+    if roles := [role for role in _as_list(credit.get("typeRole")) if role]:
+        entry["role"] = ", ".join(dict.fromkeys(roles))
+    return entry
 
 
 def parse():
@@ -149,91 +192,39 @@ def parse():
                             feature["inDefinedTermSet"] = "EDAM"
                         output["featureList"].append(feature)
 
-        # Credit handling based on typeEntity and typeRole
+        # Credits: funding agencies fund the tool; developers and primary
+        # contacts author it; maintainers, providers and the like contribute.
         if credits := tool.get("credit"):
-            funders = []
-            authors = []
-            contributors = []
-
-            # Sets to track unique entries by name or URL to prevent duplicates
-            unique_authors = set()
-            unique_contributors = set()
-            unique_funders = set()
+            authors = {}
+            contributors = {}
+            funders = {}
 
             for credit in credits:
                 if not credit.get("name"):
                     logger.warning(f"Skipping incomplete credit entry without a name: {credit}")
                     continue
 
-                credit_entry = {}
-                if credit.get("name"):
-                    credit_entry["name"] = credit.get("name")
-                if credit.get("email"):
-                    credit_entry["email"] = credit.get("email")
-                if credit.get("orcidid") or credit.get("url"):
-                    credit_entry["url"] = credit.get("orcidid") or credit.get("url")
-
-                identifier = credit.get("name") or credit.get("url")
-
-                credit_entry["@type"] = _credit_type(credit)
-
-                type_roles = credit.get("typeRole") or ["Developer"]
-                is_author = False
-
-                if isinstance(type_roles, list):
-                    for role in type_roles:
-                        if role in ["Developer", "Primary contact"]:
-                            # Prioritize authorship over contribution
-                            if identifier not in unique_authors:
-                                authors.append(credit_entry)
-                                unique_authors.add(identifier)
-                                is_author = True
-                            break  # Stop further processing if added as an author
-                    # Only add to contributors if not already added as an author
-                    if not is_author:
-                        for role in type_roles:
-                            if role in [
-                                "Maintainer",
-                                "Provider",
-                                "Contributor",
-                                "Support",
-                                "Documentor",
-                            ]:
-                                if identifier not in unique_contributors:
-                                    contributors.append(credit_entry)
-                                    unique_contributors.add(identifier)
-                                break
-                else:
-                    if type_roles in ["Developer", "Primary contact"]:
-                        if identifier not in unique_authors:
-                            authors.append(credit_entry)
-                            unique_authors.add(identifier)
-                            is_author = True
-                    elif not is_author and type_roles in [
-                        "Maintainer",
-                        "Provider",
-                        "Contributor",
-                        "Support",
-                        "Documentor",
-                    ]:
-                        if identifier not in unique_contributors:
-                            contributors.append(credit_entry)
-                            unique_contributors.add(identifier)
-
                 if credit.get("typeEntity") == "Funding agency":
-                    if identifier not in unique_funders:
-                        funders.append(credit_entry)
-                        unique_funders.add(identifier)
+                    funders.setdefault(credit["name"], {"@type": "Organization", "name": credit["name"]})
+                    continue
+
+                # A credit without a role is the tool's developer.
+                roles = set(_as_list(credit.get("typeRole"))) or {"Developer"}
+                if roles & AUTHOR_ROLES:
+                    authors.setdefault(credit["name"], _credit_entry(credit))
+                elif roles & CONTRIBUTOR_ROLES:
+                    contributors.setdefault(credit["name"], _credit_entry(credit))
 
             if authors:
-                output["author"] = authors
+                output["author"] = list(authors.values())
             if contributors:
-                output["contributor"] = contributors
+                output["contributor"] = list(contributors.values())
             if funders:
-                output["funding"] = [{"@type": "MonetaryGrant", "funder": funder} for funder in funders]
+                output["funding"] = [{"@type": "MonetaryGrant", "funder": funder} for funder in funders.values()]
 
         # Publication handling based on type
         if publications := tool.get("publication"):
+            usage_papers = []
             for pub in publications:
                 # A bio.tools publication is an article whether or not the
                 # metadata lookup returns a journal, and it ends up in citation,
@@ -282,6 +273,7 @@ def parse():
                     output.setdefault("isBasedOn", []).append(pub_entry)
                 elif pub_type == "Usage":
                     output.setdefault("citedBy", []).append(pub_entry)
+                    usage_papers.append(pub_entry)
                 elif pub_type == "Benchmarking study":
                     output.setdefault("isBasisFor", []).append(pub_entry)
                 elif pub_type in ["Review", "Other"]:
@@ -293,6 +285,16 @@ def parse():
                         logger.warning(pub_entry)
                         output.setdefault("citedBy", []).append(pub_entry)
 
+            # Without a Primary publication, a tool's other papers are its own: an
+            # audit of 10,931 such tools found 91% share an author with the tool.
+            # Papers bio.tools types Usage are by the tool's users and stay in citedBy.
+            if "citation" not in output and "citedBy" in output:
+                own_papers = [paper for paper in output.pop("citedBy") if paper not in usage_papers]
+                if own_papers:
+                    output["citation"] = own_papers
+                if usage_papers:
+                    output["citedBy"] = usage_papers
+
         # Relations
         if relations := tool.get("relation"):
             for relation in relations:
@@ -301,41 +303,41 @@ def parse():
                 if not relation_entry:
                     continue
 
-                if relation_type in ["isNewVersionOf", "hasNewVersion"]:
-                    output.setdefault("sameAs", []).append(relation_entry)
-                elif relation_type == "uses":
-                    relation_dict = {"@type": "CreativeWork", "identifier": relation_entry}
-                    relation_dict["url"] = f"https://bio.tools/{relation_entry}"
-                    relation_dict["@type"] = "ComputationalTool"
-                    output.setdefault("isBasedOn", []).append(relation_dict)
+                related_tool = {
+                    "@type": "ComputationalTool",
+                    "identifier": relation_entry,
+                    "url": f"https://bio.tools/{relation_entry}",
+                }
+                if relation_type == "uses":
+                    output.setdefault("isBasedOn", []).append(related_tool)
+                    # A tool this one uses is one of its software requirements.
+                    output.setdefault("softwareRequirements", []).append(related_tool["url"])
                 elif relation_type == "usedBy":
-                    output.setdefault("isBasisFor", []).append(
-                        {
-                            "identifier": relation_entry,
-                            "url": f"https://bio.tools/{relation_entry}",
-                            "@type": "ComputationalTool",
-                        }
-                    )
+                    output.setdefault("isBasisFor", []).append(related_tool)
                 elif relation_type == "includes":
-                    output.setdefault("hasPart", []).append(
-                        {
-                            "identifier": relation_entry,
-                            "url": f"https://bio.tools/{relation_entry}",
-                            "@type": "ComputationalTool",
-                        }
-                    )
+                    output.setdefault("hasPart", []).append(related_tool)
                 elif relation_type == "includedIn":
-                    output.setdefault("isPartOf", []).append({"@type": "CreativeWork", "identifier": relation_entry})
+                    output.setdefault("isPartOf", []).append(related_tool)
                 else:
-                    output.setdefault("isRelatedTo", []).append({"identifier": relation_entry, "@type": "CreativeWork"})
-                    logger.warning("Unknown relation type: %s", relation_type)
+                    # isNewVersionOf and hasNewVersion name another version of
+                    # the tool, which is related to it but not the same tool.
+                    if relation_type not in ["isNewVersionOf", "hasNewVersion"]:
+                        logger.warning("Unknown relation type: %s", relation_type)
+                    if relation_type:
+                        related_tool["relationship"] = relation_type
+                    output.setdefault("isRelatedTo", []).append(related_tool)
 
         # Software-specific fields
         if version := tool.get("version"):
             output["softwareVersion"] = version
 
         if license := tool.get("license"):
-            output["license"] = license
+            # The schema wants the license as a URL. bio.tools' own JSON-LD
+            # export links an SPDX license the same way.
+            if license in NON_SPDX_LICENSES or not re.fullmatch(r"[\w.+-]+", license):
+                output["license"] = license
+            else:
+                output["license"] = f"https://spdx.org/licenses/{license}"
 
         if programming_language := tool.get("language"):
             output["programmingLanguage"] = programming_language
@@ -343,66 +345,80 @@ def parse():
         if os := tool.get("operatingSystem"):
             output["operatingSystem"] = os
 
+        # Repository links and source code downloads, as URL strings.
+        code_repositories = []
+
         if links := tool.get("link"):
             for link in links:
-                link_type = link.get("type")
+                # bio.tools gives each link a list of types.
+                link_types = set(_as_list(link.get("type")))
                 link_url = link.get("url")
                 if not link_url:
                     continue
-                if link_type == "Software catalogue":
-                    output.setdefault("sdPublisher", []).append({"@type": "DataCatalog", "url": link_url})
-                elif link_type == "Repository":
-                    output.setdefault("codeRepository", []).append({"url": link_url})
+                if "Repository" in link_types:
+                    code_repositories.append(link_url)
+                elif link_types & DISCUSSION_LINK_TYPES:
+                    output.setdefault("discussionUrl", []).append(link_url)
                 else:
+                    # "Software catalogue" links stay here rather than in
+                    # sdPublisher: most point at the tool's WorkflowHub or
+                    # mybiosoftware.com entry, not at where its metadata came from.
                     output.setdefault("isRelatedTo", []).append({"@type": "CreativeWork", "url": link_url})
-                    logger.warning("Unknown link type: %s", link_type)
 
-        # Download URLs
+        # Download URLs. bio.tools capitalizes some download types differently
+        # from its documentation ("Tool wrapper (Galaxy)").
         if downloads := tool.get("download"):
             for download in downloads:
                 download_url = download.get("url")
-                download_type = download.get("type")
+                download_type = str(download.get("type") or "").casefold()
 
                 if not download_url:
                     continue  # Skip if either URL or type is missing
 
-                if download_type == "API specification":
+                if download_type == "api specification":
                     output.setdefault("softwareHelp", []).append({"@type": "CreativeWork", "url": download_url})
-                elif download_type == "Biological data":
+                elif download_type == "biological data":
                     output.setdefault("softwareAddOn", []).append({"@type": "CreativeWork", "url": download_url})
-                elif download_type == "Binaries":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                elif download_type == "Command-line specificaiton":
+                elif download_type == "binaries":
+                    output.setdefault("downloadUrl", []).append(download_url)
+                elif download_type == "command-line specification":
                     output.setdefault("softwareHelp", []).append({"@type": "CreativeWork", "url": download_url})
-                elif download_type == "Container file":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                elif download_type == "Icon":
+                elif download_type == "container file":
+                    output.setdefault("downloadUrl", []).append(download_url)
+                elif download_type == "icon":
                     output.setdefault("thumbnailUrl", []).append(download_url)
-                elif download_type == "Screenshot":
+                elif download_type == "screenshot":
                     output.setdefault("thumbnailUrl", []).append(download_url)
-                elif download_type == "Source code":
-                    output.setdefault("codeRepository", []).append(download_url)
-                elif download_type == "Software package":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                elif download_type == "Test data":
+                elif download_type == "source code":
+                    code_repositories.append(download_url)
+                elif download_type == "software package":
+                    output.setdefault("downloadUrl", []).append(download_url)
+                elif download_type == "test data":
                     output.setdefault("softwareAddOn", []).append({"@type": "CreativeWork", "url": download_url})
-                elif download_type == "Test script":
+                elif download_type == "test script":
                     output.setdefault("softwareAddOn", []).append({"@type": "CreativeWork", "url": download_url})
-                elif download_type == "Tool wrapper (CWL)":
-                    output["programmingLanguage"] = "CWL"
-                elif download_type == "Tool wrapper (galaxy)":
+                elif download_type == "tool wrapper (galaxy)":
                     output["availableOnDevice"] = "Galaxy"
-                elif download_type == "Tool wrapper (taverna)":
+                elif download_type == "tool wrapper (taverna)":
                     output["applicationSuite"] = "Taverna"
-                elif download_type == "VM image":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                elif download_type == "Downloads page":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                elif download_type == "Other":
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
+                elif download_type in [
+                    "tool wrapper (cwl)",
+                    "tool wrapper (other)",
+                    "vm image",
+                    "downloads page",
+                    "other",
+                ]:
+                    # A CWL wrapper is a download, not the tool's programming language.
+                    output.setdefault("downloadUrl", []).append(download_url)
                 else:
-                    output.setdefault("downloadUrl", []).append({"name": download_url})
-                    logger.warning("Unknown download type: %s", download_type)
+                    output.setdefault("downloadUrl", []).append(download_url)
+                    logger.warning("Unknown download type: %s", download.get("type"))
+
+        if code_repositories:
+            unique_repositories = {}
+            for url in code_repositories:
+                unique_repositories.setdefault(url.rstrip("/").casefold(), url)
+            output["codeRepository"] = list(unique_repositories.values())
 
         # Cost and accessibility
         if cost := tool.get("cost"):
@@ -431,8 +447,9 @@ def parse():
                 software_help_entry = {"@type": "CreativeWork"}
                 if url := doc.get("url"):
                     software_help_entry["url"] = url
-                if doc_type := doc.get("type"):
-                    software_help_entry["name"] = doc_type
+                # bio.tools gives each documentation link a list of types.
+                if doc_types := [doc_type for doc_type in _as_list(doc.get("type")) if doc_type]:
+                    software_help_entry["name"] = ", ".join(doc_types)
                 if software_help_entry:
                     software_help.append(software_help_entry)
             if software_help:
@@ -442,9 +459,27 @@ def parse():
                     output["softwareHelp"] = software_help
 
         if other_ids := tool.get("otherID"):
+            dois = []
+            rrids = []
             for oid in other_ids:
+                value = str(oid.get("value") or "").strip()
                 if oid.get("type") == "doi":
-                    output["doi"] = oid.get("value")
+                    # bio.tools writes DOIs as "doi:10.5281/zenodo.24516953".
+                    doi = re.sub(r"^(doi:|https?://(dx\.)?doi\.org/)", "", value, flags=re.IGNORECASE).strip()
+                    if not doi.startswith("10."):
+                        continue
+                    # The DOI for "all versions" (Zenodo's concept DOI) names the tool itself.
+                    if oid.get("version") == "all versions":
+                        dois.insert(0, doi)
+                    else:
+                        dois.append(doi)
+                elif oid.get("type") == "rrid":
+                    if rrid := re.sub(r"^rrid:", "", value, flags=re.IGNORECASE).strip():
+                        rrids.append(f"RRID:{rrid}")
+            if dois:
+                output["doi"] = dois[0]
+            if rrids:
+                output["identifier"] = [output["identifier"], *dict.fromkeys(rrids)]
 
         if tool_type := tool.get("toolType"):
             output["applicationCategory"] = tool_type
@@ -453,7 +488,10 @@ def parse():
             output["keywords"] = collection_id
 
         if maturity := tool.get("maturity"):
-            output["creativeWorkStatus"] = maturity
+            if status := MATURITY_STATUS.get(maturity):
+                output["creativeWorkStatus"] = status
+            else:
+                logger.warning("Unknown maturity: %s", maturity)
 
         # Initialize lists to gather all inputs and outputs
         all_inputs = []

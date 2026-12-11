@@ -2,12 +2,16 @@
 
 import functools
 import os
+import re
 import time
 import traceback
+from datetime import date
 
 import orjson
+import requests
 from config import logger
 
+from .cache import Cache
 
 DESCRIPTION_ENRICHMENT_TYPES = frozenset({"Dataset", "DataCollection", "ResourceCatalog"})
 
@@ -36,6 +40,60 @@ def retry(retry_num, retry_sleep_sec):
         return wrapper
 
     return decorator
+
+
+_ATTEMPTS = 5
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_RETRY_SECONDS = 5
+_MAX_RETRY_AFTER = 120
+_TIMEOUT = (10, 120)
+
+
+def request_json(method, url, **kwargs):
+    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After)."""
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            response = requests.request(method, url, timeout=_TIMEOUT, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as error:
+            if attempt == _ATTEMPTS:
+                raise
+            reason, delay = type(error).__name__, _RETRY_SECONDS * attempt
+        else:
+            if response.status_code not in _RETRY_STATUSES or attempt == _ATTEMPTS:
+                response.raise_for_status()
+                return response.json()
+            reason, delay = f"HTTP {response.status_code}", _retry_after(response, _RETRY_SECONDS * attempt)
+        logger.warning("%s failed (%s); retrying in %ss", url, reason, delay)
+        time.sleep(delay)
+
+
+def _retry_after(response, default):
+    try:
+        return min(int(response.headers["Retry-After"]), _MAX_RETRY_AFTER)
+    except (KeyError, ValueError):
+        return default
+
+
+OLS_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/terms"
+# term IRI -> label, only for labels OLS returned
+OLS_LABELS = Cache("ols_labels", normalize=False)
+
+
+def ols_label(iri):
+    """A term's label from the EBI Ontology Lookup Service, kept in cache.db. None when OLS gives none."""
+    if label := OLS_LABELS.get(iri):
+        return label
+    try:
+        response = requests.get(OLS_TERMS_URL, params={"iri": iri}, timeout=30)
+        response.raise_for_status()
+        terms = response.json().get("_embedded", {}).get("terms") or []
+    except (requests.RequestException, ValueError) as e:
+        logger.warning("OLS lookup of %s failed: %s", iri, e)
+        return None
+    label = terms[0].get("label") if terms else None
+    if label:
+        OLS_LABELS.put(iri, label)
+    return label
 
 
 def iter_ndjson(data_folder, filename="data.ndjson"):
@@ -102,3 +160,50 @@ def dict_entries(doc, field):
     for entry in as_list(doc.get(field)):
         if isinstance(entry, dict):
             yield entry
+
+
+def in_catalog(doc, name):
+    """True when an `includedInDataCatalog` entry, or its `name`, is `name` (lowercase), ignoring case and spaces."""
+    return any(
+        value.strip().lower() == name
+        for catalog in as_list(doc.get("includedInDataCatalog"))
+        for value in _iter_string_values(catalog.get("name") if isinstance(catalog, dict) else catalog)
+    )
+
+
+_MONTHS = {
+    name: number
+    for number, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1
+    )
+}
+
+
+def partial_date(year, month=None, day=None):
+    """ISO date of only the parts given, or None if they are not a real date."""
+    try:
+        date(year, month or 1, day or 1)
+    except (TypeError, ValueError):
+        return None
+    if month is None:
+        return f"{year:04d}"
+    if day is None:
+        return f"{year:04d}-{month:02d}"
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def pubmed_date(pubdate):
+    """The parts of a PubMed date it states: '2016 Oct 14', '2019 Mar', '2019'.
+
+    Seasons and month ranges keep only the year, day ranges the month. Nothing is filled in.
+    """
+    parts = pubdate.split()
+    if not parts or not re.fullmatch(r"\d{4}", parts[0]):
+        return None
+    year = int(parts[0])
+    month = _MONTHS.get(parts[1].casefold()) if len(parts) > 1 else None
+    if not month or parts[2:3] == ["-"]:
+        return partial_date(year)
+    if len(parts) > 2 and parts[2].isdigit():
+        return partial_date(year, month, int(parts[2])) or partial_date(year, month)
+    return partial_date(year, month)

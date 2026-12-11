@@ -58,6 +58,26 @@ def normalize_key(s: str) -> str:
     return s
 
 
+# Two parse defaults that differ in year, month and day: a part dateutil took from the default
+# comes out different between the two parses.
+DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
+
+
+def partial_date(value):
+    """`value` as YYYY-MM-DD, YYYY-MM or YYYY, at the precision the source gave; None without a year."""
+    try:
+        first, second = (dateutil.parser.parse(value, ignoretz=True, default=d) for d in DATE_DEFAULTS)
+    except (dateutil.parser.ParserError, ValueError, OverflowError, TypeError):
+        return None
+    if first.year != second.year:
+        return None
+    if first.month != second.month:
+        return f"{first.year:04d}"
+    if first.day != second.day:
+        return f"{first.year:04d}-{first.month:02d}"
+    return first.date().isoformat()
+
+
 def parse_lat_lon(s):
     """Assumes format '54 N 20 W' -> (54.0, -20.0)."""
     parts = s.strip().split()
@@ -362,12 +382,11 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
                         insert_value(output, k, typed_object(k, {nde_mapping[k][1]: value}))
                     elif k in nde_mapping and nde_mapping[k][0] == "value":
                         if k in ["dateCollected", "dateModified", "datePublished"]:
-                            try:
-                                if k not in output.keys():
-                                    value = dateutil.parser.parse(value, ignoretz=True).date().isoformat()
-                                    insert_value(output, k, value)
-                            except Exception as e:
-                                logger.warning(f"Error parsing date '{value}': {e}")
+                            if k not in output.keys():
+                                if date := partial_date(value):
+                                    insert_value(output, k, date)
+                                else:
+                                    logger.warning(f"Error parsing date '{value}'")
                         elif k in ["description"]:
                             if description := output.get("description"):
                                 description += " " + value

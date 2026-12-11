@@ -395,14 +395,9 @@ class CeirrItemProcessorPipeline:
 
     def add_contributors(self, output, item):
         contact_name = clean_value(item.get("contact_name"))
-        contact_email = clean_value(item.get("contact_email"))
         institution = clean_value(item.get("contributing_institution"))
-        if contact_name or contact_email:
-            contributor = {"@type": "Person"}
-            if contact_name:
-                contributor["name"] = contact_name
-            if contact_email:
-                contributor["email"] = contact_email
+        if contact_name:
+            contributor = {"@type": "Person", "name": contact_name}
             if institution:
                 contributor["affiliation"] = institution
             insert_value(output, "contributor", contributor)
