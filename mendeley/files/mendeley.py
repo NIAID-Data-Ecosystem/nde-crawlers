@@ -116,15 +116,10 @@ def parse():
     logger.info("Retrieving Metadata Sources")
 
     # After we have the ids we use the function declared above and map the list of ids we've obtained from the OAI-PMH and ping their api for metadata.
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        response_list = list(pool.map(get_url, urls))
-        # TODO RESPONSE_LIST IS WHAT WE WANT TO CACHE
+    # Responses are parsed in order as they arrive.
+    response_list = ThreadPoolExecutor(max_workers=3).map(get_url, urls)
+    # TODO RESPONSE_LIST IS WHAT WE WANT TO CACHE
 
-    logger.info("Finished Retrieving Metadata Sources. Total Metadata Sources: %s", url_count)
-
-    logger.info("Parsing records")
-
-    # Finally we handle the transformations after retrieving all the metadata.
     for response in response_list:
         if response and response.status_code == 200:
             metadata_count += 1
@@ -172,17 +167,20 @@ def parse():
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
-                output["distribution"] = [
-                    {
+                output["distribution"] = []
+                for file in files:
+                    details = file.get("content_details") or {}
+                    download = {
                         "@type": "DataDownload",
-                        "name": file["filename"],
-                        "encodingFormat": file["content_details"]["content_type"],
-                        "contentSize": format_size(file["content_details"]["size"]),
-                        "dateModified": parser.parse(file["content_details"]["created_date"]).strftime("%Y-%m-%d"),
-                        "contentUrl": file["content_details"]["download_url"],
+                        "name": file.get("filename"),
+                        "encodingFormat": details.get("content_type"),
+                        "contentUrl": details.get("download_url"),
                     }
-                    for file in files
-                ]
+                    if size := details.get("size"):
+                        download["contentSize"] = format_size(size)
+                    if created_date := details.get("created_date"):
+                        download["dateModified"] = parser.parse(created_date).strftime("%Y-%m-%d")
+                    output["distribution"].append({key: value for key, value in download.items() if value})
 
             citation_list = []
             if articles := metadata.get("articles"):
@@ -300,3 +298,5 @@ def parse():
                     output["funding"] = funding
 
             yield output
+
+    logger.info("Finished Retrieving Metadata Sources. Total Metadata Sources: %s", url_count)
