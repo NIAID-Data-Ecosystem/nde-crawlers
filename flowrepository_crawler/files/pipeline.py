@@ -10,8 +10,29 @@
 import datetime
 import logging
 import re
+import string
 
 logger = logging.getLogger("nde-logger")
+
+# Funding placeholders and "no funding" statements, casefolded without surrounding punctuation ("-" becomes "")
+NO_FUNDING = {
+    "",
+    "none",
+    "n/a",
+    "na",
+    "n.a",
+    "non",
+    "not disclosed",
+    "see linked paper",
+    "see manuscript",
+    "see linked manuscript",
+    "see publication",
+    "see the publication",
+    "as described in the publication",
+    "no funding",
+    "no specific funding",
+    "no funding was used for this project",
+}
 
 
 __all__ = [
@@ -204,7 +225,7 @@ class FlowRepositoryItemProcessorPipeline:
 
         # TODO Funding is under one string and there's no clear delimiter. We will keep it as if its only one funder for now.
         if funding := item.pop("Funding:", None):
-            if funding.casefold() not in none_list:
+            if funding.strip(string.punctuation + string.whitespace).casefold() not in NO_FUNDING:
                 output["funding"] = {"@type": "MonetaryGrant", "description": funding}
 
         # pop unneeded values
