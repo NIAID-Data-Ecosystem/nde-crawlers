@@ -28,8 +28,7 @@ SAMPLE_ALLOWED_FIELDS = {
     "numberOfItems",
 }
 
-# What every AIRR-seq study measures. Samples copy these, not the Dataset's
-# per-subject variables, which belong to other subjects.
+# What every AIRR-seq study measures.
 AIRR_VARIABLES = [
     {
         "@type": "DefinedTerm",
@@ -163,8 +162,7 @@ def build_dataset_record(sid, metadata, core, samples, subjects):
 
     out["description"] = " ".join(filter(None, [desc, inc_exc])).strip()
 
-    # The lab (its PI, with the lab address), the submitter and the collector,
-    # each once. The contact strings carry personal e-mail addresses, which are dropped.
+    # The lab (its PI, with the lab address), the submitter and the collector, each once.
     study = core.get("study", {})
     authors = {}
     contacts = [(study.get("lab_name"), study.get("lab_address"))]
@@ -367,8 +365,7 @@ def add_library_methods(dataset_record, samples):
     if not (methods := list(dict.fromkeys(methods))):
         return
     techniques = _ensure_list(dataset_record.get("measurementTechnique"))
-    known = {str(term.get("name", "")).casefold() for term in techniques if isinstance(term, dict)}
-    techniques += [{"@type": "DefinedTerm", "name": m} for m in methods if m.casefold() not in known]
+    techniques += [{"@type": "DefinedTerm", "name": m} for m in methods]
     dataset_record["measurementTechnique"] = techniques
 
 

@@ -639,9 +639,7 @@ def _build_sample_record(
                 add_species(name=species_block.strip())
 
         # HLA typing: VDJServer's own subject.mhc list ("HLA-A*30:02"), or AIRR's genotype set.
-        for allele in _ensure_list(subject.get("mhc")):
-            if isinstance(allele, str):
-                add_associated_genotype(allele)
+        add_associated_genotype(subject.get("mhc"))
 
         genotype = subject.get("genotype") or {}
         mhc_set = genotype.get("mhc_genotype_set")
@@ -651,8 +649,8 @@ def _build_sample_record(
                 if isinstance(entry, dict):
                     add_associated_genotype(entry.get("mhc_genotype_id"))
                     for allele in _ensure_list(entry.get("mhc_alleles")):
-                        if isinstance(allele, dict) and isinstance(allele.get("allele_designation"), str):
-                            add_associated_genotype(allele["allele_designation"])
+                        if isinstance(allele, dict):
+                            add_associated_genotype(allele.get("allele_designation"))
             for entry in _ensure_list(mhc_set.get("mhc_genotype_class_list")):
                 if isinstance(entry, dict):
                     add_associated_genotype(entry.get("mhc_genotype_id"))
@@ -811,10 +809,6 @@ def _build_sample_record(
             if not isinstance(file_entry, dict):
                 continue
             main_entry = {}
-            # AIRR gives a file name, not a link; a URL, if a repository gives one, is kept as one.
-            content_url = file_entry.get("file_url") or file_entry.get("content_url")
-            if content_url:
-                main_entry["contentUrl"] = content_url
             if file_entry.get("filename"):
                 main_entry["name"] = file_entry["filename"]
             if file_entry.get("file_type"):
