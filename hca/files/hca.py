@@ -245,14 +245,13 @@ def parse():
 
                 is_part_of = []
                 for tissue_atlas in project.get("tissueAtlas") or []:
-                    if isinstance(tissue_atlas, dict) and tissue_atlas.get("atlas"):
-                        name = f"{tissue_atlas['atlas']} {tissue_atlas.get('version') or ''}".strip()
-                        is_part_of.append({"@type": "CreativeWork", "name": f"{name} Tissue Atlas"})
+                    if tissue_atlas.get("atlas"):
+                        is_part_of.append(f"{tissue_atlas['atlas']} {tissue_atlas['version']} Tissue Atlas")
                 for network in project.get("bionetworkName") or []:
                     if network is not None:
-                        is_part_of.append({"@type": "CreativeWork", "name": f"{network} Biological Network Collection"})
+                        is_part_of.append(f"{network} Biological Network Collection")
                 if len(is_part_of):
-                    output["isPartOf"] = is_part_of
+                    output["isPartOf"] = [{"@type": "CreativeWork", "name": name} for name in is_part_of]
 
             sample_types = []
             if samples := metadata.get("samples"):
@@ -299,12 +298,10 @@ def parse():
                 species_list = []
                 sexes = []
                 stages = []
-                donor_count = 0
                 # donor diseases other than the specimen diseases in healthCondition
                 health_condition_names = [term["name"] for term in output.get("healthCondition", [])]
                 phenotypes = []
                 for donor_organism in donor_organisms:
-                    donor_count += donor_organism.get("donorCount") or 0
                     for disease in donor_organism.get("disease") or []:
                         if disease not in (None, "normal", *health_condition_names, *phenotypes):
                             phenotypes.append(disease)
@@ -326,7 +323,7 @@ def parse():
                     aggregate_element["developmentalStage"] = [
                         {"@type": "DefinedTerm", "name": stage} for stage in stages
                     ]
-                if donor_count:
+                if donor_count := sum(donor_organism.get("donorCount") or 0 for donor_organism in donor_organisms):
                     aggregate_element.setdefault("sampleQuantity", []).append(
                         {"@type": "QuantitativeValue", "value": donor_count, "unitText": "donors"}
                     )
@@ -352,7 +349,7 @@ def parse():
                     if technique is not None and technique not in techniques:
                         techniques.append(technique)
                 for instrument in protocol.get("instrumentManufacturerModel") or []:
-                    if instrument is None:
+                    if not instrument:
                         continue
                     term = {"@type": "DefinedTerm", "name": instrument}
                     if match := INSTRUMENT_EFO_RE.fullmatch(instrument):
