@@ -231,6 +231,30 @@ def _apply_version(output, root, url):
     output["url"] = "https://zenodo.org/record/" + concept_num
 
 
+def _author(element, name_tag):
+    """A DataCite creator or contributor as a Person with its name, ORCID and affiliations."""
+    author = {"@type": "Person"}
+    name = element.find(f"./{NS}{name_tag}")
+    orcid = element.find(f"./{NS}nameIdentifier[@nameIdentifierScheme='ORCID']")
+    if name is not None:
+        author["name"] = name.text
+    affiliations = []
+    for affiliation in element.findall(f"./{NS}affiliation"):
+        # elasticsearch cannot index strings longer than 32766 chars
+        if not affiliation.text or len(affiliation.text) >= 30000:
+            continue
+        organization = {"@type": "Organization", "name": affiliation.text}
+        ror = (affiliation.get("affiliationIdentifier") or "").strip().rstrip("/")
+        if ror and (affiliation.get("affiliationIdentifierScheme") or "").upper() == "ROR":
+            organization["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
+        affiliations.append(organization)
+    if affiliations:
+        author["affiliation"] = affiliations[0] if len(affiliations) == 1 else affiliations
+    if orcid is not None:
+        author["identifier"] = orcid.text
+    return author
+
+
 def build_doc(content, record_id, types, missing_types):
     """Transform one tarball member (raw XML bytes) into an NDE doc, or None.
 
@@ -334,28 +358,24 @@ def build_doc(content, record_id, types, missing_types):
             missing_types[(general, specific)] = (general, specific)
 
     # authors
+    creators = set()  # their names and ORCIDs
     for creator in root.findall(f".//{NS}creator"):
-        author = {"@type": "Person"}
-        name = creator.find(f"./{NS}creatorName")
-        orcid = creator.find(f"./{NS}nameIdentifier[@nameIdentifierScheme='ORCID']")
-        if name is not None:
-            author["name"] = name.text
-        affiliations = []
-        for affiliation in creator.findall(f"./{NS}affiliation"):
-            # elasticsearch cannot index strings longer than 32766 chars
-            if not affiliation.text or len(affiliation.text) >= 30000:
-                continue
-            organization = {"@type": "Organization", "name": affiliation.text}
-            ror = (affiliation.get("affiliationIdentifier") or "").strip().rstrip("/")
-            if ror and (affiliation.get("affiliationIdentifierScheme") or "").upper() == "ROR":
-                organization["identifier"] = "https://ror.org/" + ror.rsplit("/", 1)[-1]
-            affiliations.append(organization)
-        if affiliations:
-            author["affiliation"] = affiliations[0] if len(affiliations) == 1 else affiliations
-        if orcid is not None:
-            author["identifier"] = orcid.text
-        if author:
-            output["author"].append(author)
+        output["author"].append(author := _author(creator, "creatorName"))
+        creators |= {value.casefold() for value in (author.get("name"), author.get("identifier")) if value}
+
+    # Dataset has no contributor property: non-creator contributors are authors with role ["contributor", <type>]
+    for contributor in root.findall(f".//{NS}contributor"):
+        author = _author(contributor, "contributorName")
+        if contributor.get("contributorType") == "Funder" or not author.get("name"):
+            continue
+        if {value.casefold() for value in (author["name"], author.get("identifier")) if value} & creators:
+            continue
+        if contributor.find(f"./{NS}contributorName[@nameType='Organizational']") is not None:
+            author["@type"] = "Organization"
+            if ror := contributor.findtext(f"./{NS}nameIdentifier[@nameIdentifierScheme='ROR']"):
+                author["identifier"] = "https://ror.org/" + ror.strip().rstrip("/").rsplit("/", 1)[-1]
+        author["role"] = ["contributor", contributor.get("contributorType")]
+        output["author"].append(author)
 
     # license / conditionsOfAccess
     licenses = []
