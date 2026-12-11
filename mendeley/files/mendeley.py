@@ -75,6 +75,16 @@ def with_oai_retries(call):
             time.sleep(delay)
 
 
+def format_size(size):
+    """A byte count as text with a 1000-based unit, e.g. 1754012023 -> "1.75 GB"."""
+    if size < 1000:
+        return f"{size} bytes"
+    for unit in ("KB", "MB", "GB", "TB"):
+        size /= 1000
+        if size < 1000 or unit == "TB":
+            return f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
 def parse():
     sickle = Sickle("https://data.mendeley.com/oai", max_retries=3)
     records = with_oai_retries(lambda: sickle.ListRecords(metadataPrefix="oai_dc", ignore_deleted=True))
@@ -96,13 +106,7 @@ def parse():
             metadata = record.metadata
 
             if relation := metadata.get("relation"):
-                (
-                    urls.append(
-                        "https://data.mendeley.com/api/datasets-v2/datasets/"
-                        + relation[0].split("/")[-1]
-                        + "?fields=repository.*"
-                    )
-                )
+                urls.append("https://data.mendeley.com/public-api/datasets/" + relation[0].split("/")[-1])
 
         except StopIteration:
             logger.info("Finished Retrieving ids. Total ids: %s", count)
@@ -166,33 +170,17 @@ def parse():
                     authors.append(author_obj)
                 output["author"] = authors
             if files := metadata.get("files"):
-                distribution_obj = {"@type": "DataDownload"}
-                for file in files:
-                    if filename := file.get("filename"):
-                        distribution_obj["name"] = filename
-                    if content_details := file.get("content_details"):
-                        if content_type := content_details.get("content_type"):
-                            distribution_obj["encodingFormat"] = content_type
-                        if size := content_details.get("size"):
-                            distribution_obj["contentSize"] = size
-                        if created_date := content_details.get("created_date"):
-                            distribution_obj["dateModified"] = parser.parse(created_date).strftime("%Y-%m-%d")
-                        if download_url := content_details.get("download_url"):
-                            distribution_obj["contentUrl"] = download_url
-                    if metrics := content_details.get("metrics"):
-                        if downloads := metrics.get("downloads"):
-                            distribution_obj["aggregateRating"] = {
-                                "@type": "AggregateRating",
-                                "reviewCount": downloads,
-                                "reviewAspect": "downloads",
-                            }
-                        if previews := metrics.get("previews"):
-                            distribution_obj["aggregateRating"] = {
-                                "@type": "AggregateRating",
-                                "reviewCount": previews,
-                                "reviewAspect": "downloads",
-                            }
-                output["distribution"] = distribution_obj
+                output["distribution"] = [
+                    {
+                        "@type": "DataDownload",
+                        "name": file["filename"],
+                        "encodingFormat": file["content_details"]["content_type"],
+                        "contentSize": format_size(file["content_details"]["size"]),
+                        "dateModified": parser.parse(file["content_details"]["created_date"]).strftime("%Y-%m-%d"),
+                        "contentUrl": file["content_details"]["download_url"],
+                    }
+                    for file in files
+                ]
 
             citation_list = []
             if articles := metadata.get("articles"):
