@@ -2,9 +2,9 @@ source_property,nde_property
 Repository ID:,identifier
 Experiment Name:,name
 MIFlowCyt score:,aggregateRating.ratingValue
-Primary researcher:,author.name
-PI/manager:,author.name
-Uploaded by:,author.name
+Primary researcher:,"author.name,author.role"
+PI/manager:,"author.name,author.role"
+Uploaded by:,"author.name,author.role"
 Experiment dates:,"temporalCoverage.startDate,temporalCoverage.endDate"
 Dataset uploaded:,datePublished
 Keywords:,keywords

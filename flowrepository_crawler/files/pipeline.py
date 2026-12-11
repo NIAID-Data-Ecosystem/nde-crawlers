@@ -41,14 +41,12 @@ __all__ = [
 
 
 class FlowRepositoryItemProcessorPipeline:
-    def match(self, authors, author_name):
-        match = False
-        for name in authors:
-            if name["name"] == author_name:
-                match = True
-        if not match:
-            author = {"@type": "Person", "name": author_name}
-            authors.append(author)
+    def match(self, authors, author_name, role):
+        for author in authors:
+            if author["name"] == author_name:
+                author.setdefault("role", []).append(role)
+                return authors
+        authors.append({"@type": "Person", "name": author_name, "role": [role]})
 
         return authors
 
@@ -107,7 +105,7 @@ class FlowRepositoryItemProcessorPipeline:
         authors = []
 
         if author_name := item.pop("Primary researcher:", None):
-            author = {"@type": "Person", "name": author_name}
+            author = {"@type": "Person", "name": author_name, "role": ["Primary researcher"]}
             # if there is a Primary research then attach aff names
             if aff_names := [name for name in item.pop("Organizations:", None) or [] if name != "None"]:
                 affiliations = []
@@ -124,10 +122,15 @@ class FlowRepositoryItemProcessorPipeline:
                     authors.append(author)
 
         if author_name := item.pop("PI/manager:", None):
-            authors = self.match(authors, author_name)
+            authors = self.match(authors, author_name, "PI/manager")
 
         if author_name := item.pop("Uploaded by:", None):
-            authors = self.match(authors, author_name)
+            authors = self.match(authors, author_name, "Uploader")
+
+        # One role stays a string
+        for author in authors:
+            if len(author.get("role", [])) == 1:
+                author["role"] = author["role"][0]
 
         if authors:
             output["author"] = authors
