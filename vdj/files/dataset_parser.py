@@ -59,7 +59,8 @@ STUDY_KEYWORDS = {
     "is_10x_genomics": "10x Genomics",
 }
 
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# An e-mail address, with the brackets some contacts put around it ("Name (address)")
+EMAIL = re.compile(r"[(<\[]?[\w.+-]+@[\w-]+(?:\.[\w-]+)+[)>\]]?")
 BIOPROJECT = re.compile(r"PRJ[DEN][A-Z]\d+")
 DOI = re.compile(r"10\.\d{4,9}/\S+")
 PMID = re.compile(r"(?:PMID:\s*)?(\d+)", re.IGNORECASE)
