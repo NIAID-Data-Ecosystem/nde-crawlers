@@ -201,43 +201,6 @@ def parse():
     # List all files in the json directory
     json_files = [f for f in os.listdir(json_dir) if os.path.isfile(os.path.join(json_dir, f))]
 
-    # phs002203 has a issue where all the keys are in the description field and
-    # not in the configuration field we need to move them back to the configuration field
-    # phs002978 has the same issue but the keys are in the studyinex field
-    bad_keys = [
-        "attributions",
-        "consentgroups",
-        "description",
-        "diseases",
-        "displaypublicsummary",
-        "publication",
-        "studyhistory",
-        "studyinex",
-        "studynameentrez",
-        "studynamereportpage",
-        "studytypes",
-        "studyurls",
-    ]
-
-    def move_keys(description, description_keys, configuration):
-        keys_to_move = []
-
-        if isinstance(description, dict):
-            # Collect keys to move
-            for key, value in description.items():
-                if key in description_keys:
-                    keys_to_move.append(key)
-                elif isinstance(value, dict):
-                    move_keys(value, description_keys, configuration)
-                elif isinstance(value, list):
-                    for item in value:
-                        if isinstance(item, dict):
-                            move_keys(item, description_keys, configuration)
-
-            # Move keys
-            for key in keys_to_move:
-                configuration[key] = description.pop(key)
-
     # Iterate over each file and process it
     for json_file in json_files:
         output = {
@@ -320,15 +283,7 @@ def parse():
             authors = []
             fundings = []
 
-            # fix the bad keys
-            configuration = data.get("configuration", {})
-            description = configuration.get("description", {})
-            move_keys(description, bad_keys, configuration)
-            description = configuration.get("studyinex", {})
-            move_keys(description, bad_keys, configuration)
-            description = configuration.get("studyhistory", {})
-            move_keys(description, bad_keys, configuration)
-            configuration = {k: v for k, v in configuration.items() if v}
+            configuration = {k: v for k, v in data.get("configuration", {}).items() if v}
 
             authorized_access = data.get("authorizedaccess", {})
             authorized_access = {k: v for k, v in authorized_access.items() if v}
@@ -338,49 +293,18 @@ def parse():
                     if not isinstance(headers, list):
                         headers = [headers]
                     for header in headers:
-                        title = header.get("@title")
+                        title = header.get("@title").casefold()
                         name = header.get("attname")
-                        institution = header.get("institution")
-                        if "investigator" in title.casefold() or "fundus" in title.casefold():
-                            author = {
-                                "@type": "Person",
-                                "name": name,
-                                "affiliation": {"@type": "Organization", "name": institution},
-                            }
-                            authors.append(author)
-                        elif title.casefold() in funding_list:
-                            funding = {
-                                "@type": "MonetaryGrant",
-                                "identifier": name,
-                                "funder": {"@type": "Organization", "name": institution},
-                            }
-                            fundings.append(funding)
-                        elif any(
-                            term in title.casefold()
-                            for term in [
-                                "funding",
-                                "funder",
-                                "funders",
-                                "fund",
-                                "funds",
-                                "financial",
-                                "grant",
-                                "founding",
-                            ]
-                        ):
-                            funding = {
-                                "@type": "MonetaryGrant",
-                                "identifier": name,
-                                "funder": {"@type": "Organization", "name": institution},
-                            }
-                            fundings.append(funding)
+                        institution = {"@type": "Organization", "name": header.get("institution")}
+                        # "fund" also matches funding, funder(s) and funds
+                        is_funding = title in funding_list or any(
+                            term in title for term in ("fund", "financial", "grant", "founding")
+                        )
+                        if is_funding and "investigator" not in title and "fundus" not in title:
+                            fundings.append({"@type": "MonetaryGrant", "identifier": name, "funder": institution})
                         else:
-                            author = {
-                                "@type": ("Organization" if title.casefold() in organization_list else "Person"),
-                                "name": name,
-                                "affiliation": {"@type": "Organization", "name": institution},
-                            }
-                            authors.append(author)
+                            author_type = "Organization" if title in organization_list else "Person"
+                            authors.append({"@type": author_type, "name": name, "affiliation": institution})
 
             if authors:
                 output["author"] = authors
