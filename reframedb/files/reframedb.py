@@ -211,25 +211,25 @@ def _assay_reference(assay_id, title):
     return reference
 
 
-def map_related_assays(metadata, titles):
+def map_related_assays(metadata, listing):
     """The assays a secondary or counter assay follows up (isBasedOn), and the others it names (isRelatedTo).
 
-    `titles` maps every REFRAMEdb assay id to its title; ids not in it are not linked.
+    `listing` maps every REFRAMEdb assay id to its assay list entry; ids not in it are not linked.
     """
     own_id = metadata.get("assay_id")
     summary = metadata.get("summary") or ""
     based_on = []
     if SECONDARY_ASSAY.match(summary):
         first_sentence = re.split(r"(?<=\.)\s", summary.strip(), maxsplit=1)[0]
-        based_on = _unique(a for a in ASSAY_ID.findall(first_sentence) if a != own_id and a in titles)
+        based_on = _unique(a for a in ASSAY_ID.findall(first_sentence) if a != own_id and a in listing)
     named = ASSAY_ID.findall(f"{summary} {metadata.get('purpose') or ''}")
-    related = _unique(a for a in named if a != own_id and a in titles and a not in based_on)
+    related = _unique(a for a in named if a != own_id and a in listing and a not in based_on)
 
     output = {}
     if based_on:
-        output["isBasedOn"] = [_assay_reference(a, titles[a]) for a in based_on]
+        output["isBasedOn"] = [_assay_reference(a, listing[a].get("title")) for a in based_on]
     if related:
-        output["isRelatedTo"] = [_assay_reference(a, titles[a]) for a in related]
+        output["isRelatedTo"] = [_assay_reference(a, listing[a].get("title")) for a in related]
     return output
 
 
@@ -265,13 +265,12 @@ def parse():
     response = requests.get(assay_list_url)
     assays = json.loads(response.text)
 
-    # save the id of each assay to request later w/ full details, and its title for links between assays
-    titles = {assay["assay_id"]: assay.get("title") for assay in assays}
-    # The list also carries the screened-compound counts, which assay_details leaves out.
+    # Each assay's list entry, to request its full details: its title links assays to each other,
+    # and it carries the screened-compound counts, which assay_details leaves out.
     listing = {assay["assay_id"]: assay for assay in assays}
 
     count = 0
-    for id in titles:
+    for id in listing:
         # ping individual assay url to get full metadata
         individual_assay_url = f"https://reframedb.org/api/assay_details?aid={id}"
         response = requests.get(individual_assay_url)
@@ -320,7 +319,7 @@ def parse():
             output["description"] = description
         if indication:
             output["healthCondition"] = {"@type": "DefinedTerm", "name": indication}
-        if sample := map_screened_compounds(listing.get(id, {})):
+        if sample := map_screened_compounds(listing[id]):
             output["sample"] = sample
         if assay_type := metadata.get("assay_type"):
             normalized_assay_type = assay_type.replace(";", ",")
@@ -337,7 +336,7 @@ def parse():
                 logger.warning("Skipping invalid pmid from bibliography for %s: %r", id, bibliography)
         if published := parse_publish_date(metadata.get("publish_date")):
             output["datePublished"] = published
-        output.update(map_related_assays(metadata, titles))
+        output.update(map_related_assays(metadata, listing))
 
         # set conditionsOfAccess and isAccessibleForFree
         output["conditionsOfAccess"] = "Restricted"
