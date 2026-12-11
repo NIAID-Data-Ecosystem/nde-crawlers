@@ -249,7 +249,8 @@ def record_generator():
                 record["creditText"] = credit_text
             if policy_url := record["attributes"].get("policy_url"):
                 if not _looks_like_url(policy_url):
-                    policy_url = "https://clinepidb.org/ce/app" + policy_url
+                    # "/static-content/…", or on one study "app/static-content/…"
+                    policy_url = "https://clinepidb.org/ce/app/" + policy_url.lstrip("/").removeprefix("app/")
                 record["usageInfo"] = {"@type": "CreativeWork", "url": policy_url}
 
             sample = {"@type": "Sample", "sampleType": []}
