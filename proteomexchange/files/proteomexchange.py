@@ -16,7 +16,7 @@ logger = logging.getLogger("nde-logger")
 PROXI_BASE = "https://proteomecentral.proteomexchange.org/api/proxi/v0.1"
 GET_DATASET_URL = "https://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={}"
 
-# The hosting repository's page for the dataset, PRIDE's first as before.
+# The hosting repository's page for the dataset, PRIDE's first.
 DATASET_URI_TERMS = (
     "PRIDE project URI",
     "iProX dataset URI",
@@ -30,7 +30,6 @@ REPOSITORY_ID_TERMS = (
     "MassIVE dataset identifier",
     "jPOST dataset identifier",
     "iProX dataset identifier",
-    "Panorama Public dataset identifier",
 )
 KEYWORD_TERMS = ("submitter keyword", "curator keyword", "ProteomeXchange project tag")
 # The repository a reanalysis's parent dataset is in, by the term that names the parent.
@@ -258,8 +257,6 @@ def _compact_sdrf(dataset):
             tuple(row[index] if index < len(row) else None for index in columns) for row in table["rows"]
         )
         dataset["sdrf"] = {
-            "source": source,
-            "url": entry.get("ui_url"),
             "titles": [titles[index] for index in columns],
             "rows": [list(row) for row in rows],
         }
@@ -518,12 +515,11 @@ def _parse_dataset(dataset):
         return None
 
     result["_id"] = pxd_id
-    # The hosting repository's own accession (MSV…, JPST…, IPX…). Panorama Public
-    # gives its dataset URL here, which is not an identifier.
+    # The hosting repository's own accession (MSV…, JPST…, IPX…).
     repository_ids = [
         repository_id
         for term_name in REPOSITORY_ID_TERMS
-        if (repository_id := _get_term(identifiers, term_name)) and not repository_id.startswith("http")
+        if (repository_id := _get_term(identifiers, term_name))
     ]
     result["identifier"] = [pxd_id, *repository_ids] if repository_ids else pxd_id
 
@@ -612,7 +608,6 @@ def _parse_dataset(dataset):
 
     history = _get_latest_history(dataset)
 
-    # The latest history entry never has identifierDate; the first ones do.
     date_created = _identifier_date(dataset)
 
     revision_date = history.get("revisionDate")
@@ -709,7 +704,6 @@ def _parse_dataset(dataset):
             sd_publisher["url"] = repository_url
         result["sdPublisher"] = sd_publisher
 
-    # URL: the hosting repository's dataset page, else ProteomeCentral's
     dataset_url = repository_url or GET_DATASET_URL.format(pxd_id)
     result["url"] = dataset_url
 
