@@ -495,6 +495,9 @@ def parse():
             if is_related_to:
                 output["isRelatedTo"] = is_related_to
 
+            if url := data.get("datadictionaryurl"):
+                output["hasPart"] = {"@type": "CreativeWork", "name": "Data Dictionary", "url": url}
+
             policy = authorized_access.get("policy", {})
             acknowledgementtext = policy.get("acknowledgementtext", {})
             documentset = policy.get("documentset", {})

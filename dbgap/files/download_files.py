@@ -107,10 +107,11 @@ def download_highest_version_xml(ftp, phs_dir, highest_version_dir, download_dir
         logger.info(f"Downloaded: {highest_xml} to {local_filepath}")
     else:
         logger.info(f"No xml file found in {highest_version_dir}")
+    return files
 
 @retry(retry_num=10, retry_sleep_sec=5)
 def write_json(ftp, download_dir, json_dir, phs, highest_version_dir):
-    download_highest_version_xml(ftp, phs, highest_version_dir)
+    files = download_highest_version_xml(ftp, phs, highest_version_dir)
     local_filepath = os.path.join(download_dir, phs + ".xml")
 
     if os.path.exists(local_filepath):
@@ -124,6 +125,9 @@ def write_json(ftp, download_dir, json_dir, phs, highest_version_dir):
 
             parsed_xml["gapexchange"]["studies"]["study"].pop("analyses", None)
             parsed_xml["gapexchange"]["studies"]["study"].pop("annotations", None)
+            if "pheno_variable_summaries" in files:
+                url = f"https://{ftp_url}{highest_version_dir}/pheno_variable_summaries/"
+                parsed_xml["gapexchange"]["studies"]["study"]["datadictionaryurl"] = url
         with open(f"{json_dir}/{phs}.json", "w", encoding="utf-8") as json_file:
             json.dump(parsed_xml, json_file, indent=2)
     else:
