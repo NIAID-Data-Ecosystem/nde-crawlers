@@ -492,6 +492,7 @@ def process_networks(networks, valid_network_ids):
             date_formatted = date.split(" ")[0]
             output["date"] = date_formatted
 
+        is_based_on = []
         is_based_on_dict = {"@type": "CreativeWork"}
         if properties_data_source := get_value("dataSource"):
             is_based_on_dict["url"] = properties_data_source
@@ -506,7 +507,11 @@ def process_networks(networks, valid_network_ids):
             else:
                 is_based_on_dict["name"] = was_derived_from
         if len(is_based_on_dict) > 1:
-            output["isBasedOn"] = is_based_on_dict
+            is_based_on.append(is_based_on_dict)
+        if generated_by := get_value("prov:wasGeneratedBy"):
+            is_based_on.append({"@type": "SoftwareApplication", "name": strip_html_tags(generated_by)})
+        if is_based_on:
+            output["isBasedOn"] = is_based_on if len(is_based_on) > 1 else is_based_on[0]
 
         if properties_treatment := get_value("Treatment"):
             output["variableMeasured"] = {"@type": "DefinedTerm", "name": properties_treatment}
