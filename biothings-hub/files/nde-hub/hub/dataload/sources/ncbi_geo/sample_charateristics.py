@@ -100,6 +100,11 @@ DEVELOPMENTAL_STAGE_UNITS = {
     "age_(yrs)": "years",
 }
 
+# The stage tags name a stage. Their value is an age only as a number, a space and a unit ("14 days old"):
+# "8-cell", "3rd instar larvae", "3-4 weeks" and "50% epiboly" are names.
+STAGE_TAGS = ("dev_stage", "developmental_stage")
+STAGE_AGE = re.compile(r"[\d.,]+\s+\S.*")
+
 # Above this a GEO characteristic is a typo or an identifier, not a measurement.
 # It also keeps every emitted value inside the 8 bytes BSON allows for an int.
 MAX_PLAUSIBLE_QUANTITY = 1e12
@@ -484,7 +489,9 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
                     d["name"] = subproperty
                 elif k == "developmentalStage":
                     # A numeric age is a quantity; a named stage stays a term.
-                    d = build_quantity(subproperty, v, DEVELOPMENTAL_STAGE_UNITS)
+                    d = None
+                    if subproperty not in STAGE_TAGS or STAGE_AGE.fullmatch(v):
+                        d = build_quantity(subproperty, v, DEVELOPMENTAL_STAGE_UNITS)
                     if d is OUT_OF_RANGE:
                         logger.warning(f"Implausible developmentalStage '{subproperty}': {v}")
                         add_extra(output, subproperty, v)
