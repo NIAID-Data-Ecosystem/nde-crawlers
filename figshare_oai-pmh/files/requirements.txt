@@ -1,4 +1,2 @@
 orjson
-Sickle
 xmltodict
-python-dateutil

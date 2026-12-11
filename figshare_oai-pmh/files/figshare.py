@@ -1,14 +1,9 @@
 import datetime
 import json
-
-# import time
 import logging
 import re
 
-# from xml.etree import ElementTree
 from oai_helper import oai_helper
-
-# from sickle import Sickle
 from sql_database import NDEDatabase
 
 logging.basicConfig(
@@ -96,40 +91,7 @@ class Figshare(NDEDatabase):
     SQL_DB = "figshare_filter.db"
     EXPIRE = datetime.timedelta(days=90)
 
-    # sickle = Sickle('https://api.figshare.com/v2/oai',
-    #                 max_retries=10, default_retry_after=20)
-
     def load_cache(self):
-        # """Retrives the raw data using a sickle request and formats so dump can store it into the cache table
-        # Returns:
-        #     A tuple (_id, data formatted as a json string)
-        # """
-        # records = self.sickle.ListRecords(
-        #     metadataPrefix='uketd_dc', ignore_deleted=True)
-
-        # while True:
-        #     try:
-        #         # get the next item
-        #         record = records.next()
-        #         count += 1
-        #         if count % 100 == 0:
-        #             time.sleep(1)
-        #             logger.info("Loading cache. Loaded %s records", count)
-
-        #         if count % 1000 == 0:
-        #             raise StopIteration
-
-        #         # in each doc we want record.identifier and record stored
-        #         doc = {'header': dict(record.header), 'metadata': record.metadata,
-        #                'xml': ElementTree.tostring(record.xml, encoding='unicode')}
-
-        #         yield (record.header.identifier, json.dumps(doc))
-
-        #     except StopIteration:
-        #         logger.info("Finished Loading. Total Records: %s", count)
-        #         # if StopIteration is raised, break from loop
-        #         break
-
         records = oai_helper()
         count = 0
         for record in records:
@@ -138,26 +100,15 @@ class Figshare(NDEDatabase):
         logger.info("Finished Loading. Total Records: %s", count)
 
     def parse(self, records):
-        # used to test single record
-        # record = sickle.GetRecord(
-        #     identifier='oai:figshare.com:article/5849037', metadataPrefix='uketd_dc')
         # TODO parse time
         count = 0
         for record in records:
             data = json.loads(record[1])
             metadata = data["metadata"]
 
-            # testing for missing properties
-            # for key in metadata:
-            #     if key not in properties:
-            #         missing.append(key)
-
             count += 1
             if count % 1000 == 0:
                 logger.info("Parsed %s records", count)
-                # logging missing properties
-                # if len(missing):
-                #     logger.info(f'Missing {missing}')
 
             output = {
                 "includedInDataCatalog": {
@@ -184,13 +135,6 @@ class Figshare(NDEDatabase):
                 if creator_list:
                     output["author"] = creator_list
 
-            # TODO
-            # checking if covid related article for outbreak api
-            #     for keyword in subject:
-            #         if keyword.lower() in covid_keywords:
-            #             output['outbreakapi'] = True
-            #         else:
-            #             output['outbreakapi'] = False
             if subject := metadata.get("subject"):
                 output["keywords"] = subject
 
@@ -283,42 +227,11 @@ class Figshare(NDEDatabase):
         last_updated = self.retreive_last_updated()
 
         # get all the records since last_updated to add into current cache
-        # logger.info("Updating cache from %s", last_updated)
-        # records = self.sickle.ListRecords(**{
-        #     'metadataPrefix': 'uketd_dc',
-        #     'ignore_deleted': True,
-        #     'from': last_updated
-        # }
-        # )
         records = oai_helper(last_updated)
         count = 0
         for record in records:
             count += 1
             yield record
         logger.info("Finished updating cache. Total new records: %s", count)
-
-        # # Very similar to load_cache()
-        # count = 0
-        # while True:
-        #     try:
-        #         # get the next item
-        #         record = records.next()
-        #         count += 1
-        #         if count % 100 == 0:
-        #             time.sleep(1)
-        #             logger.info(
-        #                 "Updating cache. %s new updated records", count)
-
-        #         # in each doc we want record.identifier and record stored
-        #         doc = {'header': dict(record.header), 'metadata': record.metadata,
-        #                'xml': ElementTree.tostring(record.xml, encoding='unicode')}
-
-        #         yield (record.header.identifier, json.dumps(doc))
-
-        #     except StopIteration:
-        #         logger.info(
-        #             "Finished updating cache. Total new records: %s", count)
-        #         # if StopIteration is raised, break from loop
-        #         break
 
         self.insert_last_updated()

@@ -1,7 +1,5 @@
 orjson
 datetime
-sickle
 pandas
 requests
 wget
-python-dateutil
