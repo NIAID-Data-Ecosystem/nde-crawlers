@@ -193,6 +193,13 @@ def parse():
                 result["citation"] = [{"@type": "ScholarlyArticle", "url": citation_url}]
 
         result["conditionsOfAccess"] = "Restricted" if study.get("data_available_for_request") else "Closed"
+        # data_availability_status is "Available", "Pending — <reason>", blank or null.
+        status = (study.get("data_availability_status") or "").strip()
+        if status == "Available":
+            result["creativeWorkStatus"] = "Active"
+        elif status.startswith("Pending"):
+            result["creativeWorkStatus"] = "Draft"
+            result["conditionsOfAccess"] = "Embargoed"
 
         # nct_number arrives as "", None or "N/A" when the study has no trial
         # registration; none of those belong in identifier.
