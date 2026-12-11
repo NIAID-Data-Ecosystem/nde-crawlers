@@ -171,8 +171,7 @@ def map_schema_json(schema_json):
             schema_json["keywords"] = keywords
 
     # The license ImmPort exports is its user agreement, which governs data use.
-    license_url = re.sub(r"^https?://(www\.)?", "", str(schema_json.get("license", ""))).rstrip("/").casefold()
-    if license_url == "immport.org/agreement":
+    if schema_json.get("license") == USER_AGREEMENT_URL:
         schema_json["usageInfo"] = dict(USER_AGREEMENT)
 
     # identifier: list of strings/dicts → list of strings (extract "value" if dict)
@@ -191,7 +190,7 @@ def map_schema_json(schema_json):
     return schema_json
 
 
-def map_grants(schema_json, grant_titles):
+def map_grants(schema_json):
     """Name each grant after its title, which the JSON-LD export gives as the funder's name.
 
     A grant NIH RePORTER knows is replaced by its curated record at upload, but
@@ -207,8 +206,6 @@ def map_grants(schema_json, grant_titles):
             continue
         funder = grant["funder"]
         title = str(funder.get("name") or "").strip()
-        if title and title not in grant_titles:
-            continue
         del grant["funder"]
         if title:
             grant["name"] = title
@@ -322,7 +319,7 @@ def map_study_search(study):
 
 def merge_study_search(schema_json, study):
     """Add the search hit's fields to a mapped JSON-LD record."""
-    map_grants(schema_json, {title.strip() for title in study.get("contract_grant_name") or []})
+    map_grants(schema_json)
 
     search_dict = map_study_search(study)
     if research_focus := search_dict.pop("keywords", None):
