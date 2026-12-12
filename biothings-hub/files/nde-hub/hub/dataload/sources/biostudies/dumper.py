@@ -32,6 +32,7 @@ class Biostudies_Dumper(dumper.BaseDumper):
         # The worker rebuilds what it needs on first use.
         state = self.__dict__.copy()
         state["_state"] = dict.fromkeys(self._state)
+        state["prepared"] = False
         return state
 
     def prepare_client(self):
