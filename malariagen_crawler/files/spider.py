@@ -23,7 +23,8 @@ class MalariaGenSpider(scrapy.Spider):
         }
     }
 
-    start_urls = ["https://malariagen.net/data/archive/"]
+    # The full list of data packages; the old /data/archive/ page returns 404 (seen from 2026-12-05).
+    start_urls = ["https://malariagen.net/data/full/"]
 
     def parse(self, response):
         # Extract dataset links
