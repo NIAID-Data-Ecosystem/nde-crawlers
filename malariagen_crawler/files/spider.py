@@ -6,6 +6,7 @@
 
 import logging
 from datetime import datetime
+from urllib.parse import urlparse
 
 import scrapy
 
@@ -101,11 +102,9 @@ class MalariaGenSpider(scrapy.Spider):
         project_name = "".join(project_name_parts).strip()  # Joins all parts together into one string
         project_url = response.urljoin(response.css(".hero-info.white a::attr(href)").get(default=None))
 
-        open_urls = [
-            "https://www.malariagen.net/project/pf3k/",
-            "https://www.malariagen.net/project/p-falciparum-community-project/",
-        ]
-        if project_url in open_urls:
+        # Match on the path: malariagen.net dropped "www.", so the full project URLs no longer match.
+        open_projects = ["/project/pf3k/", "/project/p-falciparum-community-project/"]
+        if urlparse(project_url).path in open_projects:
             access_text = "Open"
         else:
             access_text = "Restricted"
