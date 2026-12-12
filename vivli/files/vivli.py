@@ -63,7 +63,9 @@ def _date(value):
     """An ISO date from a Vivli timestamp, or None for blanks and the 0001-01-01 sentinel."""
     if not (value := _text(value)) or value.startswith(SENTINEL_YEAR):
         return None
-    return datetime.datetime.fromisoformat(value.split(".")[0]).date().isoformat()
+    # Only the date part is kept. Parsing the whole timestamp breaks on Python 3.10, whose
+    # fromisoformat rejects the trailing "Z" Vivli sends when there are no fractional seconds.
+    return datetime.date.fromisoformat(value[:10]).isoformat()
 
 
 def _org_key(name):
