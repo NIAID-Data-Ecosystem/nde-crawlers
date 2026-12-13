@@ -24,7 +24,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import as_list, request_json
+from .common import CONTACT_EMAIL, USER_AGENT, as_list, request_json
 
 # normalize=False: both tables are keyed by the caller's own spelling -- grants by
 # `_funding_key` (which strips every space, not just the ends) and funders by the
@@ -36,6 +36,10 @@ RORS = Cache("ror_funder_ids", normalize=False)
 
 REPORTER_URL = "https://api.reporter.nih.gov/v2/projects/search"
 ROR_URL = "https://api.ror.org/v2/organizations"
+CROSSREF_FUNDERS_URL = "https://api.crossref.org/funders"
+# Crossref answers 429 under load; a request with a `mailto` goes to its steadier "polite" pool.
+_CROSSREF_SESSION = requests.Session()
+_CROSSREF_SESSION.headers["User-Agent"] = USER_AGENT
 # A Crossref Funder ID, bare or as a DOI, e.g. 100000865 or https://doi.org/10.13039/501100020018.
 _CROSSREF_FUNDER_ID = re.compile(r"(?:https?://(?:dx\.)?doi\.org/)?(?:10\.13039/)?(\d{9,12})", re.IGNORECASE)
 # [application type][activity code] IC serial[-support year[suffix]], e.g. 1R35GM130311-01A1.
@@ -73,6 +77,14 @@ def _funding_key(identifier):
     return identifier.replace(" ", "").lower()
 
 
+def _crossref_funders(name):
+    """Crossref's funder search for `name`, retrying connection errors, 429 and 5xx (honoring Retry-After)."""
+    params = {"query": name}
+    if CONTACT_EMAIL:
+        params["mailto"] = CONTACT_EMAIL
+    return request_json("GET", CROSSREF_FUNDERS_URL, session=_CROSSREF_SESSION, params=params)
+
+
 def standardize_funder(funder):
     """Standardize a funder name against CrossRef, caching hits and misses."""
     if cached := FUNDERS.get(funder):
@@ -83,19 +95,16 @@ def standardize_funder(funder):
     funder_name = re.sub(r"\([^)]*\)", "", funder).strip().replace("&", "and")
     funder_acronym_list = re.findall(r"\(([^)]*)\)", funder)
     funder_acronym = funder_acronym_list[0] if funder_acronym_list else ""
-    url = f"https://api.crossref.org/funders?query={funder_name}"
 
     try:
-        response = requests.get(url)
-        response.raise_for_status()
-        data = response.json()
-    except (requests.exceptions.RequestException, json.JSONDecodeError) as e:
-        logger.error("Error fetching funder from CrossRef API: %s", e)
+        data = _crossref_funders(funder_name)
+    except (requests.RequestException, ValueError) as e:
+        logger.error("Error fetching funder %r from CrossRef API: %s", funder_name, e)
         return {"name": funder, "@type": "Organization"}
 
     funder_dict = {}
     if "message" not in data or "items" not in data["message"]:
-        logger.debug("No message in response for %s, %s", funder_name, url)
+        logger.debug("No message in response for %s", funder_name)
     else:
         for item in data["message"]["items"]:
             alt_names = [alt_name.lower() for alt_name in item.get("alt-names", [])]
@@ -109,7 +118,7 @@ def standardize_funder(funder):
                 break
 
     if not funder_dict:
-        logger.debug("NO FUNDING INFORMATION FOUND FOR %s, %s", funder_name, url)
+        logger.debug("NO FUNDING INFORMATION FOUND FOR %s", funder_name)
         funder_dict = {"name": funder, "@type": "Organization"}
     else:
         try:

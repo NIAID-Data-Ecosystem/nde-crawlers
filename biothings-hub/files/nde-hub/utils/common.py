@@ -56,11 +56,14 @@ _MAX_RETRY_AFTER = 120
 _TIMEOUT = (10, 120)
 
 
-def request_json(method, url, **kwargs):
-    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After)."""
+def request_json(method, url, session=None, **kwargs):
+    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After).
+
+    `session`, a requests.Session, reuses its connections and headers; without one each call connects anew.
+    """
     for attempt in range(1, _ATTEMPTS + 1):
         try:
-            response = requests.request(method, url, timeout=_TIMEOUT, **kwargs)
+            response = (session or requests).request(method, url, timeout=_TIMEOUT, **kwargs)
         except (requests.ConnectionError, requests.Timeout) as error:
             if attempt == _ATTEMPTS:
                 raise

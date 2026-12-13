@@ -31,7 +31,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | BioThings ontology APIs | network error, or no JSON after 7 tries | nothing cached for the mention: descriptions skips it, citations uses the MeSH term, dde keeps the term as given |
 | EXTRACT | a request fails: connection errors, timeouts, 403, 429 and 5xx after 4 attempts (403 and 429 wait 5, 10, 20 s, or `Retry-After`); other HTTP errors at once | record skipped; asked again after 1 hour. A 403 or 429 warning gives `server`, `cf-ray`, `cf-mitigated`, `retry-after` and the start of the body |
 | EXTRACT | 3 requests in a row fail that way | circuit open for 5 minutes in that worker: records skipped, nothing stored. Closed again when the next upload starts |
-| Crossref funders | error | funder kept by name, not stored |
+| Crossref funders | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts (honouring `Retry-After`); other HTTP errors at once | funder kept by name, not stored |
 | ROR | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | funder kept with its Crossref Funder ID, as is a Crossref Funder ID the source gave; not stored |
 | NIH RePORTER (funding) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | the batch's grants not yet answered: cached grants used whatever their age, otherwise left as they are; nothing stored for them |
 | PubMed ESummary, Crossref works (mdc) | a chunk fails | its papers added as DOI-only entries, not stored |
