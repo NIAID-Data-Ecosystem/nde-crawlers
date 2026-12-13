@@ -7,6 +7,7 @@ import time
 import traceback
 from datetime import date
 
+import config
 import orjson
 import requests
 from config import logger
@@ -14,6 +15,12 @@ from config import logger
 from .cache import Cache
 
 DESCRIPTION_ENRICHMENT_TYPES = frozenset({"Dataset", "DataCollection", "ResourceCatalog"})
+
+PROJECT_URL = "https://github.com/NIAID-Data-Ecosystem/nde-crawlers"
+# A project address API operators can write to, set in config_local.py. Unset, none is sent.
+CONTACT_EMAIL = getattr(config, "NDE_CONTACT_EMAIL", None) or None
+# Sent instead of requests' default, so an API can tell the hub's traffic apart and reach the project.
+USER_AGENT = f"NDE-hub ({PROJECT_URL}" + (f"; mailto:{CONTACT_EMAIL}" if CONTACT_EMAIL else "") + ")"
 
 
 def retry(retry_num, retry_sleep_sec):

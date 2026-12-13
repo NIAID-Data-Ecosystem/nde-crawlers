@@ -4,8 +4,10 @@ Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
 Descriptions go to the EXTRACT tagger (tagger.jensenlab.org), whose response is
 cached (`cache.Cache`) per record id, so only records seen for the first time
-cost a request. Request failures are cached briefly and repeated service
-failures open a worker-local circuit breaker. The tagged names are then
+cost a request. Throttling (403, 429) and transient failures are retried with
+backoff; a request that still fails is cached briefly, and three of those in a
+row pause EXTRACT in that worker for five minutes, or until the next upload
+starts. The tagged names are then
 validated against EXTRACT's candidate NCBI taxon ids and standardized with
 UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
@@ -21,7 +23,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import _retry_after, as_list, supports_description_enrichment
+from .common import USER_AGENT, _retry_after, as_list, supports_description_enrichment
 from .taxonomy import classify_from_lineage
 from .term_matching import (
     compact_term_text,
@@ -68,9 +70,17 @@ _EXTRACT_CHUNK_SIZE = 5000
 _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 _EXTRACT_MAX_ATTEMPTS = 4
-_EXTRACT_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+_EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
+# tagger.jensenlab.org is behind Cloudflare, which now and then answers 403 to several workers in
+# the same second; the same text sent again later gets a 200. So 403 is throttling, like 429, and is
+# retried after a longer wait (5, 10, 20 s, or the server's Retry-After) than a 5xx.
+_EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
+_EXTRACT_THROTTLE_DELAY = 5
+# Logged for a 403 or 429, with the start of the body, to tell a rate limit from a bot challenge.
+_EXTRACT_DIAGNOSTIC_HEADERS = ("server", "cf-ray", "cf-mitigated", "retry-after")
+# Requests that failed after all their attempts, in a row, before EXTRACT is paused in the worker.
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
-_EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 60 * 60
+_EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 5 * 60
 
 
 class ExtractCircuitOpen(RuntimeError):
@@ -82,6 +92,7 @@ _extract_circuit_open_until = 0.0
 
 # Reuse HTTP connections for EXTRACT.
 _EXTRACT_SESSION = requests.Session()
+_EXTRACT_SESSION.headers["User-Agent"] = USER_AGENT
 
 # Place names and terms EXTRACT reliably gets wrong.
 BASIC_DROP_LIST = frozenset(
@@ -311,6 +322,12 @@ def _reset_extract_circuit():
     _extract_circuit_open_until = 0.0
 
 
+def reset_caches():
+    """Close the circuit at the start of each upload, so one source's EXTRACT trouble doesn't skip
+    the next source this worker uploads."""
+    _reset_extract_circuit()
+
+
 def _extract_circuit_is_open():
     """True while this worker is cooling down after repeated EXTRACT failures."""
     global _extract_circuit_failures, _extract_circuit_open_until
@@ -325,11 +342,11 @@ def _extract_circuit_is_open():
     return False
 
 
-def _record_extract_service_failure(reason, open_immediately=False):
-    """Open the process-local circuit after repeated service-level failures."""
+def _record_extract_service_failure(reason):
+    """Open the process-local circuit after repeated requests that failed all their attempts."""
     global _extract_circuit_failures, _extract_circuit_open_until
     _extract_circuit_failures += 1
-    if not open_immediately and _extract_circuit_failures < _EXTRACT_CIRCUIT_FAILURE_THRESHOLD:
+    if _extract_circuit_failures < _EXTRACT_CIRCUIT_FAILURE_THRESHOLD:
         return
 
     _extract_circuit_open_until = time.monotonic() + _EXTRACT_CIRCUIT_COOLDOWN_SECONDS
@@ -355,8 +372,20 @@ def _extract_error_summary(error):
     return f"{type(error).__name__}: {error}"[:500]
 
 
+def _throttle_details(response):
+    """The diagnostic headers and the start of the body of a 403 or 429 response.
+
+    Only the response: the request carries the record's text, which stays out of the logs.
+    """
+    headers = ", ".join(
+        f"{name}={response.headers[name]}" for name in _EXTRACT_DIAGNOSTIC_HEADERS if name in response.headers
+    )
+    body = " ".join((response.text or "")[:1000].split())[:200]
+    return f"{headers or 'no server or cf-* headers'}; body: {body!r}"
+
+
 def query_extract_api(description, entity_types, session=None):
-    """Query EXTRACT for one or more entity types, retrying transient failures."""
+    """Query EXTRACT for one or more entity types, retrying throttling and transient failures."""
     if _extract_circuit_is_open():
         raise ExtractCircuitOpen("EXTRACT circuit breaker is open")
 
@@ -365,10 +394,11 @@ def query_extract_api(description, entity_types, session=None):
     params = {"document": description, "entity_types": entity_types, "format": "tsv"}
 
     for attempt in range(_EXTRACT_MAX_ATTEMPTS):
+        last_attempt = attempt + 1 == _EXTRACT_MAX_ATTEMPTS
         try:
             response = _extract_request(session, params)
         except (requests.ConnectionError, requests.Timeout) as e:
-            if attempt + 1 == _EXTRACT_MAX_ATTEMPTS:
+            if last_attempt:
                 _record_extract_service_failure(e)
                 raise
             delay = float(2**attempt)
@@ -381,16 +411,26 @@ def query_extract_api(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
-        if response.status_code in _EXTRACT_RETRY_STATUSES:
-            if attempt + 1 == _EXTRACT_MAX_ATTEMPTS:
+        throttled = response.status_code in _EXTRACT_THROTTLE_STATUSES
+        if throttled or response.status_code in _EXTRACT_RETRY_STATUSES:
+            details = f" ({_throttle_details(response)})" if throttled else ""
+            if last_attempt:
+                logger.warning(
+                    "EXTRACT returned HTTP %s for entity types %s on all %s attempts%s",
+                    response.status_code,
+                    entity_types,
+                    _EXTRACT_MAX_ATTEMPTS,
+                    details,
+                )
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            delay = _retry_after(response, 2**attempt)
+            delay = _retry_after(response, (_EXTRACT_THROTTLE_DELAY if throttled else 1) * 2**attempt)
             logger.warning(
-                "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs",
+                "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs%s",
                 response.status_code,
                 entity_types,
                 delay,
+                details,
             )
             time.sleep(delay)
             continue
@@ -398,10 +438,8 @@ def query_extract_api(description, entity_types, session=None):
         try:
             response.raise_for_status()
         except requests.HTTPError:
-            if response.status_code == 403:
-                _record_extract_service_failure("HTTP 403", open_immediately=True)
-            else:
-                _reset_extract_circuit()
+            # Any other 4xx is about this request; the service itself answered.
+            _reset_extract_circuit()
             raise
 
         _reset_extract_circuit()
