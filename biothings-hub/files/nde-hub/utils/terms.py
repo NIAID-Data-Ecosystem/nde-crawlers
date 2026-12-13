@@ -27,7 +27,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import _retry_after, as_list
+from .common import USER_AGENT, _retry_after, as_list
 from .taxonomy import classify_from_lineage
 
 _TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
@@ -172,12 +172,16 @@ _ONTOLOGY_URL_BY_PREFIX = {
     "DOID": "https://biothings.transltr.io/doid",
     "NCIT": "https://biothings.transltr.io/ncit",
 }
+# One lookup can make 16 requests to biothings.transltr.io; a new connection for each costs a TLS
+# handshake every time.
+_ONTOLOGY_SESSION = requests.Session()
+_ONTOLOGY_SESSION.headers["User-Agent"] = USER_AGENT
 
 
 def _retry_request(url, retries=7):
     """JSON from `url`. Raises requests.RequestException when the service can't be reached or never answers JSON."""
     for _ in range(retries):
-        response = requests.get(url, timeout=30)
+        response = _ONTOLOGY_SESSION.get(url, timeout=30)
         try:
             return response.json()
         except json.decoder.JSONDecodeError:
@@ -529,14 +533,17 @@ def _resolve_via_text2term(names, resolved):
         text2term.cache_ontology("https://purl.obolibrary.org/obo/ncbitaxon.owl", "ncbitaxon")
 
     results = text2term.map_terms(names, "ncbitaxon", use_cache=True)
-    results.sort_values(["Source Term", "Mapping Score"], ascending=[True, False], inplace=True)
-    results = results.drop_duplicates(subset=["Source Term"], keep="first")
-    logger.info("text2term mapped %s of %s terms", len(results), len(names))
+    # When text2term maps nothing it returns a frame without columns, which sort_values can't sort.
+    rows = []
+    if not results.empty:
+        results = results.sort_values(["Source Term", "Mapping Score"], ascending=[True, False])
+        rows = [row for _, row in results.drop_duplicates(subset=["Source Term"], keep="first").iterrows()]
+    logger.info("text2term mapped %s of %s terms", len(rows), len(names))
 
     lookups = []
     mapped = set()
     unresolved = []
-    for _, row in results.iterrows():
+    for row in rows:
         original_name = row["Source Term"]
         key = original_name.lower().strip()
         mapped.add(key)
