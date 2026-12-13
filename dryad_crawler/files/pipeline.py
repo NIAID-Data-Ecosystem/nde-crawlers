@@ -167,8 +167,8 @@ class DryadItemProcessorPipeline:
         if license_obj := item.pop("license", None):
             output["license"] = license_obj
 
-        if date_pub := item.pop("publicationDate", None):
-            date_pub = datetime.datetime.fromisoformat(date_pub).date().isoformat()
+        # format_date, not fromisoformat: Python 3.10's rejects a trailing "Z", which would drop the item.
+        if date_pub := self.format_date(item.pop("publicationDate", None) or ""):
             output["datePublished"] = date_pub
 
         if date_mod := self.format_date(item.pop("lastModificationDate", None) or ""):
