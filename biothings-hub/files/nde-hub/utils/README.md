@@ -289,6 +289,7 @@ sequenceDiagram
 
 - A missing file skips its stage, with a debug log only. A file missing a column the stage reads fails the upload, except `additional_type`'s `Term Name` and `URL`: without them it maps nothing.
 - `DELETE` in `Manually Mapped Term` (measurement_technique) or `Term Name` (additional_type) removes the value.
+- A measurement_technique row with a blank `URL` maps to its `Manually Mapped Term` with no `url` or `identifier`, and logs a warning naming the row.
 
 [drive_lookups.py](drive_lookups.py) refreshes the three sheet-backed files at the start of every upload, from `Stage.available()`:
 

@@ -96,21 +96,25 @@ def load_mapping(source):
         for row in csv.DictReader(csvfile):
             repo_technique = row["Repository Technique"].strip()
             manually_mapped = row["Manually Mapped Term"].strip() if row["Manually Mapped Term"] else ""
-            url = row["URL"].strip()
+            url = (row.get("URL") or "").strip()
 
             if manually_mapped.upper() == DELETE:
                 mapping.setdefault(repo_technique, [])
                 continue
 
+            if not url:
+                # Nothing to fetch, and no identifier to take from it: the term keeps its mapped name.
+                logger.warning("%s: the row for %r has no URL; fill it in in the mapping sheet", source, repo_technique)
             entry = {
                 "@type": "DefinedTerm",
-                "name": fetch_term_name_from_url(url) or manually_mapped or repo_technique,
+                "name": (url and fetch_term_name_from_url(url)) or manually_mapped or repo_technique,
                 "inDefinedTermSet": row["Ontology"].strip(),
-                "url": url,
-                "identifier": get_identifier(url),
                 "isCurated": True,
                 "field": row.get("Field", "measurementTechnique").strip() or "measurementTechnique",
             }
+            if url:
+                entry["url"] = url
+                entry["identifier"] = get_identifier(url)
             mapping.setdefault(repo_technique, []).append(entry)
     logger.info("Loaded %s measurementTechnique mappings for %s", len(mapping), source)
     return mapping

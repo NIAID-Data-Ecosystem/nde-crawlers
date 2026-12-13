@@ -38,6 +38,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | ClinicalTrials.gov (nctid) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | cached designs used whatever their age; otherwise nothing added |
 | OLS (nctid) | error | name `NCIT Term <id>`, not stored |
 | OLS or term URL (measurement_technique) | error | name from the CSV |
+| mapping row (measurement_technique) | blank `URL` | nothing fetched; name from the CSV, no `url` or `identifier`; warning naming the source and technique |
 | MyTaxon | lookup of the record's new taxa, or taxa cached over 365 days ago, fails | upload fails |
 | MyTaxon | lookup of ancestors' parents fails | logged |
 | text2term (terms) | error | logged; names stay unresolved |
