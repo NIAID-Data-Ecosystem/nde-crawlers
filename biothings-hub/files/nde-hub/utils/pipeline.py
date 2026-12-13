@@ -68,6 +68,8 @@ from .validate import add_date, add_metadata_score, check_schema, clean_descript
 
 DEFAULT_BATCH_SIZE = 10_000
 MONGO_DOC_SIZE_LIMIT = 16 * 1024 * 1024
+# Records without an _id each get a warning up to this many; the total is logged at the end.
+_MAX_LOGGED_WITHOUT_ID = 10
 
 
 # ---------------------------------------------------------------------------
@@ -477,9 +479,10 @@ def _post_process_stage(post_process):
 def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None):
     """Clean each description, run `docs` through every applicable stage, then finish each document.
 
-    Yields documents ready for MongoDB. Oversized documents are dropped with a
-    warning; everything else is validated by `check_schema` and will raise if
-    the source emitted something invalid.
+    Yields documents ready for MongoDB. Documents without an `_id` are dropped
+    before the stages, and oversized ones at the end, each with a warning;
+    everything else is validated by `check_schema` and will raise if the source
+    emitted something invalid.
     """
     unknown = set(skip) - set(STAGE_NAMES)
     if unknown:
@@ -522,9 +525,26 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
     summary = _new_stats(summary_fields)
     total = 0
     yielded = 0
+    without_id = 0
+
+    def with_ids(docs):
+        # One record without an _id would otherwise fail the whole upload in a stage or in finalize
+        # (mendeley's 12-12 crawl had 537 of them).
+        nonlocal without_id
+        for doc in docs:
+            if isinstance(doc.get("_id"), str) and doc["_id"].strip():
+                yield doc
+                continue
+            without_id += 1
+            if without_id <= _MAX_LOGGED_WITHOUT_ID:
+                logger.warning(
+                    "Pipeline for %s: dropping a record without an _id (fields: %s)",
+                    source,
+                    ", ".join(sorted(doc)[:10]) or "none",
+                )
 
     try:
-        for batch in batched(docs, batch_size):
+        for batch in batched(with_ids(docs), batch_size):
             total += len(batch)
             for doc in batch:
                 # Before the stages: EXTRACT reads, and its cache key hashes, the description as stored.
@@ -551,6 +571,8 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
 
             logger.info("Pipeline: %s documents processed (%s emitted)", total, yielded)
     finally:
+        if without_id:
+            logger.warning("Pipeline for %s dropped %s records without an _id", source, without_id)
         # Also report partial statistics when validation or upload consumption
         # stops the generator before the repository has finished.
         _log_stats(source, stages, stage_stats, summary)
@@ -559,10 +581,11 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
     skipped.update({stage.name: "no matching records" for stage in stages if stage.name not in ran})
 
     logger.info(
-        "Pipeline for %s finished: %s documents, %s emitted, %.1fs",
+        "Pipeline for %s finished: %s documents, %s emitted, %s dropped without an _id, %.1fs",
         source,
         total,
         yielded,
+        without_id,
         time.monotonic() - started,
     )
     logger.info("Pipeline for %s ran: %s", source, ran or "no stages")

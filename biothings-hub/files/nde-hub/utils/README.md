@@ -51,7 +51,7 @@ flowchart LR
 1. Picks the active stages. A stage is left out when it is in the uploader's `skip_stages`, or when `Stage.available()` finds its lookup data missing: no lookup file after the [Sheets refresh](#curated-lookup-files), or an empty lookup collection.
 2. Calls each active stage's `reset()`, which clears that module's in-process caches. Caches with no reset (`topic_category.load_topics`, the corrections index) last as long as the BioThings worker process, which also runs later uploads.
 3. Inserts the uploader's `post_process` before the first active stage of `mdc`, `lineage` and `corrections`, or at the end when none is active.
-4. For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored; then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
+4. Drops records without an `_id` (a warning for each of the first 10, then the count). For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored; then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
 5. Runs `finalize` on each record and yields it.
 6. Logs statistics in a `finally` block, so a failed upload logs them too.
 

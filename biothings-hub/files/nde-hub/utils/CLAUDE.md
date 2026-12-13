@@ -48,6 +48,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | curated lookup file | missing a column the stage reads | upload fails (`additional_type` without `Term Name` or `URL`: no mappings) |
 | DDE schema registry | unreachable, and a record's `@type` needs a parent lookup | upload fails: `ClassRegistryUnavailable` |
 | `check_schema` | invalid record | upload fails: `AssertionError: Schema validation failed [record _id=…]` |
+| record without `_id` | missing, not a string, or blank | dropped before the stages: a warning for each of the first 10, then the count, also in `Pipeline for <source> finished` |
 | record size | BSON of 16 MiB or more | record dropped; warning |
 | record size (mdc) | more than 300 new `citedBy` entries and BSON over 15 MiB | those entries removed, the counter kept; warning |
 | ClinicalTrials.gov (vivli, `clinical_trials`) | a batch request fails (as for nctid), or returns a different number of trials | upload fails |
