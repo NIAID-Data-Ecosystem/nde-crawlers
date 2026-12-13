@@ -1,4 +1,3 @@
-import json
 import logging
 import re
 import time
@@ -32,10 +31,6 @@ url_count = 0
 
 
 def get_url(url):
-    global url_count, session
-    url_count += 1
-    if url_count % 1000 == 0:
-        logger.info(f"Retrieved {url_count} Metadata Sources")
     try:
         response = session.get(url, timeout=60)
         response.raise_for_status()
@@ -43,6 +38,40 @@ def get_url(url):
     except requests.exceptions.RequestException as e:
         logger.error(f"Error retrieving URL {url}: {e}")
         return None
+
+
+# /public-api/datasets/<id> sometimes answers 200 with JSON that has no "id" (1,253 of 164,118 datasets
+# on 2026-12-13); the same URL asked again gives the full record. Such answers are retried, then skipped.
+METADATA_ATTEMPTS = 4
+METADATA_RETRY_DELAY = 5  # seconds before the first retry, doubled after each
+# The share of listed datasets that may give no record before the crawl fails, so that the hub keeps
+# the last good file instead of uploading a thinned one (as in dash).
+MAX_MISSING = 0.01
+
+
+def get_metadata(url):
+    """A dataset's metadata from the public API, or None if the request fails or no answer has an "id"."""
+    global url_count
+    url_count += 1
+    if url_count % 1000 == 0:
+        logger.info(f"Retrieved {url_count} Metadata Sources")
+    for attempt in range(1, METADATA_ATTEMPTS + 1):
+        if (response := get_url(url)) is None:
+            return None
+        try:
+            metadata = response.json()
+        except ValueError:
+            metadata = None
+        if isinstance(metadata, dict) and metadata.get("id"):
+            return metadata
+        if attempt < METADATA_ATTEMPTS:
+            delay = METADATA_RETRY_DELAY * 2 ** (attempt - 1)
+            logger.warning(
+                f"No dataset id in the answer from {url}; retrying in {delay}s ({attempt}/{METADATA_ATTEMPTS})"
+            )
+            time.sleep(delay)
+    logger.error(f"No dataset id in the answer from {url} after {METADATA_ATTEMPTS} attempts; skipping it")
+    return None
 
 
 # OAI-PMH pages that fail are retried with exponential backoff before the crawl gives up
@@ -109,15 +138,17 @@ def parse():
 
     # After we have the ids we use the function declared above and map the list of ids we've obtained from the OAI-PMH and ping their api for metadata.
     # Responses are parsed in order as they arrive.
-    response_list = ThreadPoolExecutor(max_workers=3).map(get_url, urls)
+    metadata_list = ThreadPoolExecutor(max_workers=3).map(get_metadata, urls)
     # TODO RESPONSE_LIST IS WHAT WE WANT TO CACHE
 
-    for response in response_list:
-        if response and response.status_code == 200:
+    missing = 0
+    for metadata in metadata_list:
+        if metadata is None:
+            missing += 1
+        else:
             metadata_count += 1
             if metadata_count % 1000 == 0:
                 logger.info(f"Parsed {metadata_count} records")
-            metadata = json.loads(response.text)
             output = {
                 "includedInDataCatalog": {
                     "@type": "DataCatalog",
@@ -127,9 +158,8 @@ def parse():
                 },
                 "@type": "Dataset",
             }
-            if mendeley_id := metadata.get("id"):
-                output["identifier"] = mendeley_id
-                output["_id"] = "Mendeley_" + mendeley_id
+            output["identifier"] = metadata["id"]
+            output["_id"] = "Mendeley_" + metadata["id"]
             if doi := metadata.get("doi"):
                 output["doi"] = doi["id"]
             if name := metadata.get("name"):
@@ -287,3 +317,7 @@ def parse():
             yield output
 
     logger.info("Finished Retrieving Metadata Sources. Total Metadata Sources: %s", url_count)
+    if missing:
+        logger.warning("%s of the %s listed datasets gave no record", missing, len(urls))
+    if missing > MAX_MISSING * len(urls):
+        raise RuntimeError(f"{missing} of the {len(urls)} listed datasets gave no record")
