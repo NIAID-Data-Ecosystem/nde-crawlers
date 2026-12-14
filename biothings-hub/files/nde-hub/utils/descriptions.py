@@ -4,7 +4,9 @@ Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
 Descriptions go to the EXTRACT tagger (tagger.jensenlab.org), whose response is
 cached (`cache.Cache`) per record id, so only records seen for the first time
-cost a request. Throttling (403, 429) and transient failures are retried with
+cost a request. Requests from all upload workers together are paced to
+`EXTRACT_MAX_REQUESTS_PER_SECOND` (default 4) through a locked file next to
+cache.db. Throttling (403, 429) and transient failures are retried with
 backoff; a request that still fails is cached briefly, and three of those in a
 row pause EXTRACT in that worker for five minutes, or until the next upload
 starts. The tagged names are then
@@ -13,15 +15,19 @@ UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
 
+import fcntl
 import hashlib
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import batched
 
+import config
 import requests
 from config import logger
 
+from . import cache as cache_module
 from .cache import Cache
 from .common import USER_AGENT, _retry_after, as_list, supports_description_enrichment
 from .taxonomy import classify_from_lineage
@@ -71,9 +77,9 @@ _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 _EXTRACT_MAX_ATTEMPTS = 4
 _EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
-# tagger.jensenlab.org is behind Cloudflare, which now and then answers 403 to several workers in
-# the same second; the same text sent again later gets a 200. So 403 is throttling, like 429, and is
-# retried after a longer wait (5, 10, 20 s, or the server's Retry-After) than a 5xx.
+# tagger.jensenlab.org's own server (behind Cloudflare) answers 403, with an Apache "Forbidden" page,
+# when the hub sends too fast; the same text sent again later gets a 200. So 403 is throttling, like
+# 429, and is retried after a longer wait (5, 10, 20 s, or the server's Retry-After) than a 5xx.
 _EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
 _EXTRACT_THROTTLE_DELAY = 5
 # Logged for a 403 or 429, with the start of the body, to tell a rate limit from a bot challenge.
@@ -81,6 +87,13 @@ _EXTRACT_DIAGNOSTIC_HEADERS = ("server", "cf-ray", "cf-mitigated", "retry-after"
 # Requests that failed after all their attempts, in a row, before EXTRACT is paused in the worker.
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
 _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 5 * 60
+# At most this many EXTRACT requests a second from the whole hub: every upload worker process
+# together, retries included. One upload alone sends about 4.9 a second and ran for hours without a
+# 403; six at once were refused almost every request. 0 or None turns the limit off.
+_EXTRACT_MAX_REQUESTS_PER_SECOND = getattr(config, "EXTRACT_MAX_REQUESTS_PER_SECOND", 4)
+# The workers take turns through this file, next to cache.db; it holds the time of the last request.
+_EXTRACT_RATE_FILE_NAME = "extract_rate.lock"
+_extract_rate_warned = False
 
 
 class ExtractCircuitOpen(RuntimeError):
@@ -358,8 +371,43 @@ def _record_extract_service_failure(reason):
     )
 
 
+def _wait_for_extract_turn():
+    """Space EXTRACT requests from all hub processes at least 1/_EXTRACT_MAX_REQUESTS_PER_SECOND apart.
+
+    Upload workers are separate processes, so they share the pace through a locked file. If the file
+    can't be opened, the limit is off for that request, with one warning per process.
+    """
+    global _extract_rate_warned
+    if not _EXTRACT_MAX_REQUESTS_PER_SECOND:
+        return
+    interval = 1.0 / _EXTRACT_MAX_REQUESTS_PER_SECOND
+    path = os.path.join(os.path.dirname(cache_module.DB_PATH), _EXTRACT_RATE_FILE_NAME)
+    try:
+        handle = open(path, "a+")
+    except OSError as e:
+        if not _extract_rate_warned:
+            logger.warning("EXTRACT rate limit off: can't open %s (%s)", path, e)
+            _extract_rate_warned = True
+        return
+    with handle:  # closing the file releases the lock
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle.seek(0)
+        try:
+            last = float(handle.read() or 0)
+        except ValueError:
+            last = 0.0
+        # Capped at one interval, in case the clock stepped back since the last request.
+        wait = min(last + interval - time.time(), interval)
+        if wait > 0:
+            time.sleep(wait)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(repr(time.time()))
+
+
 def _extract_request(session, params):
     """Keep descriptions in the request body and avoid URL-length limits."""
+    _wait_for_extract_turn()
     return session.post(_EXTRACT_URL, data=params, timeout=_EXTRACT_TIMEOUT)
 
 
