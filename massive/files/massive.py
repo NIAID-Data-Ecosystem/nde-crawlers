@@ -40,9 +40,10 @@ UPDATE_KNOWN_PAGE_LIMIT = int(os.getenv("MASSIVE_UPDATE_KNOWN_PAGE_LIMIT", "1"))
 FETCH_HISTORY = os.getenv("MASSIVE_FETCH_HISTORY", "true").casefold() in {"1", "true", "yes", "y"}
 HISTORY_URL = f"{BASE_URL}/MassiveServlet"
 HISTORY_CACHE_PATH = os.getenv("MASSIVE_HISTORY_CACHE", "/cache/massive_history.json")
-# MassIVE refuses a client for about a minute (429, without a Retry-After) once it has sent some
-# 30 requests in a minute, so history requests are spaced to stay under that.
-HISTORY_SLEEP = float(os.getenv("MASSIVE_HISTORY_SLEEP", "2.0"))
+# MassIVE refuses a client for about a minute (429, without a Retry-After) once it has sent 30
+# requests in a minute, so history requests are spaced to stay under that: 24 a minute. At 2 s,
+# with answers that take 0.03 s, every 30th request was refused.
+HISTORY_SLEEP = float(os.getenv("MASSIVE_HISTORY_SLEEP", "2.5"))
 # A refused history request is asked again after this many seconds, up to this many times.
 HISTORY_REFUSED_WAIT = 65
 HISTORY_REFUSED_RETRIES = 5
