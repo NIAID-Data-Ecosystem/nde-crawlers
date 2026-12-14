@@ -45,6 +45,8 @@ def write_ndjson(queue):
             record = queue.get()
             if record == "STOP":
                 break
+            if record == "ABORT":
+                raise RuntimeError("A dataset failed, not saving a partial release")
             if record:
                 line = orjson.dumps(record) + b"\n"
                 fd.write(line)
@@ -97,6 +99,7 @@ if __name__ == "__main__":
         writer_process.start()
         logger.info("Writer process started.")
 
+        failed = []
         # Use ProcessPoolExecutor with a maximum of 4 workers
         with ProcessPoolExecutor(max_workers=4) as executor:
             future_to_dataset = {
@@ -114,6 +117,13 @@ if __name__ == "__main__":
                     logger.error(
                         f"Process failed for dataset: {dataset_name} with error: {e}"
                     )
+                    failed.append(dataset_name)
 
-        # Signal the generator to stop
-        queue.put("STOP")
+        # Signal the writer to save the release, or to drop it if a dataset failed
+        # (a partial file would replace the full one on the hub)
+        queue.put("ABORT" if failed else "STOP")
+        # Wait for the writer before the manager, and its queue, shuts down
+        writer_process.join()
+
+    if failed:
+        raise RuntimeError(f"Crawl failed for datasets: {', '.join(failed)}")
