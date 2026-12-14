@@ -105,6 +105,10 @@ DEVELOPMENTAL_STAGE_UNITS = {
 STAGE_TAGS = ("dev_stage", "developmental_stage")
 STAGE_AGE = re.compile(r"[\d.,]+\s+\S.*")
 
+# An age range: "6-8 weeks", "6 - 8 weeks", "6 to 8 weeks", "40–45 days", "6~8 wks". Only a unit may
+# follow the second number, so a date such as "2019-05-03" is not a range.
+AGE_RANGE = re.compile(r"\s*([+-]?[\d,]*\.?\d+)\s*(?:-|–|~|～|to)\s*([\d,]*\.?\d+)\s*(-?[^\W\d_].*)?", re.IGNORECASE)
+
 # Above this a GEO characteristic is a typo or an identifier, not a measurement.
 # It also keeps every emitted value inside the 8 bytes BSON allows for an int.
 MAX_PLAUSIBLE_QUANTITY = 1e12
@@ -148,6 +152,26 @@ def build_quantity(subproperty, field_value, units):
 
     d = {"@type": "QuantitativeValue", "value": int(number) if number.is_integer() else number}
     if unit := (unit or units.get(subproperty)):
+        d["unitText"] = unit
+    return d
+
+
+def build_age_range(subproperty, field_value, units):
+    """QuantitativeValue with minValue and maxValue for an age range, or None when the value is not one.
+
+    build_quantity reads only the first number, so "6-8 weeks" would become 6 with the unit "-8 weeks".
+    """
+    match = AGE_RANGE.fullmatch(str(field_value))
+    if not match:
+        return None
+    low, high = (float(n.replace(",", "")) for n in match.group(1, 2))
+    if not -MAX_PLAUSIBLE_QUANTITY <= low <= high <= MAX_PLAUSIBLE_QUANTITY:
+        return None
+
+    d = {"@type": "QuantitativeValue"}
+    for key, number in (("minValue", low), ("maxValue", high)):
+        d[key] = int(number) if number.is_integer() else number
+    if unit := ((match.group(3) or "").strip() or units.get(subproperty)):
         d["unitText"] = unit
     return d
 
@@ -491,7 +515,9 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
                     # A numeric age is a quantity; a named stage stays a term.
                     d = None
                     if subproperty not in STAGE_TAGS or STAGE_AGE.fullmatch(v):
-                        d = build_quantity(subproperty, v, DEVELOPMENTAL_STAGE_UNITS)
+                        d = build_age_range(subproperty, v, DEVELOPMENTAL_STAGE_UNITS) or build_quantity(
+                            subproperty, v, DEVELOPMENTAL_STAGE_UNITS
+                        )
                     if d is OUT_OF_RANGE:
                         logger.warning(f"Implausible developmentalStage '{subproperty}': {v}")
                         add_extra(output, subproperty, v)
