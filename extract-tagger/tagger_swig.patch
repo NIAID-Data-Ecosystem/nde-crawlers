@@ -1,0 +1,33 @@
+diff --git a/tagger_swig.i b/tagger_swig.i
+index 07e2e20..b476ba6 100644
+--- a/tagger_swig.i
++++ b/tagger_swig.i
+@@ -12,6 +12,20 @@
+ 	delete $1;
+ }
+ 
++%typemap(in) char* document {
++	Py_ssize_t size = 0;
++	const char* utf8 = PyUnicode_AsUTF8AndSize($input, &size);
++	if (utf8 == NULL) {
++		SWIG_fail;
++	}
++	$1 = new char[size+1];
++	memcpy($1, utf8, size+1);
++}
++
++%typemap(freearg) char* document {
++	delete[] $1;
++}
++
+ %typemap(out) Entities {
+ 	PyObject* entities = PyTuple_New((int)$1.size());
+ 	for (int i = 0; i < (int)$1.size(); i++) {
+@@ -54,6 +68,7 @@
+ 			PyTuple_SetItem(match, 2, Py_None);
+ 		}
+ 		PyList_SetItem(matches, i, match);
++		delete $1.at(i);
+ 	}
+ 	$result = matches;
+ }
