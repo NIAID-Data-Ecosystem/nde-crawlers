@@ -7,7 +7,8 @@ cached (`cache.Cache`) per record id, so only records seen for the first time
 cost a request. Requests from all upload workers together are paced to
 `EXTRACT_MAX_REQUESTS_PER_SECOND` (default 3) through a locked file next to
 cache.db. Throttling (403, 429) makes every worker wait, with growing waits,
-and the request is asked again: it fails only after 30 minutes of that.
+and the request is asked again on a new connection: it fails only after 30
+minutes of that.
 Connection errors, timeouts and 5xx are retried 4 times. A request that still
 fails is cached briefly, and three of those in a row pause EXTRACT in that
 worker for five minutes, or until the next upload starts: its records are
@@ -91,6 +92,9 @@ _EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
 # that kept sending at full rate would keep the block going, and skipping records while it lasts
 # loses their tags. A request fails only _EXTRACT_THROTTLE_MAX_WAIT seconds after its first 403 or
 # 429, so a block that lasts hours still can't stall an upload for good.
+# A block can also hold one connection only: a worker got 403 for every text for 30 minutes, each
+# retry on the same kept-alive connection, while the other workers and a new connection got 200. So
+# the worker that gets a 403 or 429 closes its connections, and the retry goes out on a new one.
 _EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
 _EXTRACT_THROTTLE_DELAY = 5
 _EXTRACT_THROTTLE_MAX_DELAY = 5 * 60
@@ -523,7 +527,8 @@ def query_extract_api(description, entity_types, session=None):
     """Query EXTRACT for one or more entity types, retrying throttling and transient failures.
 
     A 403 or 429 makes every worker wait, longer for each one in a row from any worker, and is asked
-    again until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first one; connection errors,
+    again, on a new connection, until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first
+    one; connection errors,
     timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
     """
     if _extract_circuit_is_open():
@@ -555,6 +560,8 @@ def query_extract_api(description, entity_types, session=None):
             continue
 
         if response.status_code in _EXTRACT_THROTTLE_STATUSES:
+            # The body is already read; the next request, of this record or the next, opens a new connection.
+            session.close()
             throttled += 1
             if throttled_since is None:
                 throttled_since = time.time()
