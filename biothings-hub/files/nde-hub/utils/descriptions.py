@@ -83,10 +83,11 @@ _EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
 # tagger.jensenlab.org's own server (behind Cloudflare) answers 403, with an Apache "Forbidden" page,
 # when the hub sends too fast, and then refuses every worker for a while; the same text sent later
 # gets a 200. So 403 is throttling, like 429: the worker that gets one makes every worker wait 5, 10,
-# 20 ... s (at most _EXTRACT_THROTTLE_MAX_DELAY at a time, or the server's Retry-After) and asks
-# again. Workers that kept sending at full rate would keep the block going, and skipping records
-# while it lasts loses their tags. The request fails only after _EXTRACT_THROTTLE_MAX_WAIT seconds
-# of waiting, so a block that lasts hours still can't stall an upload for good.
+# 20 ... s, doubling with each 403 or 429 in a row from any worker until EXTRACT answers again (at
+# most _EXTRACT_THROTTLE_MAX_DELAY at a time, or the server's Retry-After), and asks again. Workers
+# that kept sending at full rate would keep the block going, and skipping records while it lasts
+# loses their tags. A request fails only _EXTRACT_THROTTLE_MAX_WAIT seconds after its first 403 or
+# 429, so a block that lasts hours still can't stall an upload for good.
 _EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
 _EXTRACT_THROTTLE_DELAY = 5
 _EXTRACT_THROTTLE_MAX_DELAY = 5 * 60
@@ -101,10 +102,12 @@ _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 5 * 60
 # without a 403; six at once were refused almost every request, and after that even 4 a second got
 # bursts of 403s. 0 or None turns the pacing off (the shared waits after a 403 or 429 stay).
 _EXTRACT_MAX_REQUESTS_PER_SECOND = getattr(config, "EXTRACT_MAX_REQUESTS_PER_SECOND", 3)
-# The workers take turns through this file, next to cache.db. It holds two times: the last request,
-# and the time every worker waits until after a 403 or 429.
+# The workers take turns through this file, next to cache.db. It holds the time of the last request,
+# the time every worker waits until after a 403 or 429, and how many of those came in a row.
 _EXTRACT_RATE_FILE_NAME = "extract_rate.lock"
 _extract_rate_warned = False
+# 403s and 429s in a row that the rate file showed at this worker's last turn.
+_extract_throttles_seen = 0
 
 
 class ExtractCircuitOpen(RuntimeError):
@@ -406,24 +409,25 @@ def _open_extract_rate_file():
 
 
 def _read_extract_rate_file(handle, now):
-    """(time of the last request, time every worker waits until) from the locked rate file.
+    """(time of the last request, time every worker waits until, 403s and 429s in a row) from the
+    locked rate file.
 
     Times the clock can't have reached yet (it stepped back since they were written) are dropped.
     """
     handle.seek(0)
     try:
-        last, pause_until = ([float(value) for value in handle.read().split()] + [0.0, 0.0])[:2]
+        last, pause_until, in_a_row = ([float(value) for value in handle.read().split()] + [0.0, 0.0, 0.0])[:3]
     except ValueError:
-        last, pause_until = 0.0, 0.0
+        last, pause_until, in_a_row = 0.0, 0.0, 0.0
     if pause_until > now + _EXTRACT_THROTTLE_MAX_DELAY:
         pause_until = 0.0
-    return min(last, now), pause_until
+    return min(last, now), pause_until, int(in_a_row)
 
 
-def _write_extract_rate_file(handle, last, pause_until):
+def _write_extract_rate_file(handle, last, pause_until, in_a_row):
     handle.seek(0)
     handle.truncate()
-    handle.write(f"{last!r} {pause_until!r}")
+    handle.write(f"{last!r} {pause_until!r} {in_a_row}")
 
 
 def _wait_for_extract_turn():
@@ -433,32 +437,56 @@ def _wait_for_extract_turn():
     before the end of a wait some worker set after a 403 or 429. The lock is held while waiting, so
     the workers go one at a time.
     """
+    global _extract_throttles_seen
+    _extract_throttles_seen = 0
     interval = 1.0 / _EXTRACT_MAX_REQUESTS_PER_SECOND if _EXTRACT_MAX_REQUESTS_PER_SECOND else 0.0
     handle = _open_extract_rate_file()
     if handle is None:
         return
     with handle:
         now = time.time()
-        last, pause_until = _read_extract_rate_file(handle, now)
+        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
         wait = max(last + interval, pause_until) - now
         if wait > 0:
             time.sleep(wait)
-        _write_extract_rate_file(handle, time.time(), pause_until)
+        _write_extract_rate_file(handle, time.time(), pause_until, in_a_row)
+    _extract_throttles_seen = in_a_row
 
 
-def _pause_extract_requests(seconds):
-    """Make every worker wait `seconds` from now before its next EXTRACT request.
+def _throttle_delay(response, in_a_row):
+    """5, 10, 20 ... s for the 1st, 2nd, 3rd ... 403 or 429 in a row, or the server's Retry-After."""
+    default = _EXTRACT_THROTTLE_DELAY * 2 ** min(in_a_row - 1, 16)
+    return min(_retry_after(response, default), _EXTRACT_THROTTLE_MAX_DELAY)
 
-    False when the rate file can't be opened; the caller then waits by itself.
+
+def _record_extract_throttle(response):
+    """Count a 403 or 429 for every worker, and make every worker wait the delay for that count.
+
+    Returns (seconds, count in a row), or None when the rate file can't be opened.
     """
     handle = _open_extract_rate_file()
     if handle is None:
-        return False
+        return None
     with handle:
         now = time.time()
-        last, pause_until = _read_extract_rate_file(handle, now)
-        _write_extract_rate_file(handle, last, max(pause_until, now + seconds))
-    return True
+        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
+        in_a_row += 1
+        delay = _throttle_delay(response, in_a_row)
+        _write_extract_rate_file(handle, last, max(pause_until, now + delay), in_a_row)
+    return delay, in_a_row
+
+
+def _end_extract_throttle():
+    """EXTRACT answered: the next 403 or 429 starts again from the shortest wait."""
+    if not _extract_throttles_seen:
+        return
+    handle = _open_extract_rate_file()
+    if handle is None:
+        return
+    with handle:
+        last, pause_until, in_a_row = _read_extract_rate_file(handle, time.time())
+        if in_a_row:
+            _write_extract_rate_file(handle, last, pause_until, 0)
 
 
 def _extract_request(session, params):
@@ -491,9 +519,9 @@ def _throttle_details(response):
 def query_extract_api(description, entity_types, session=None):
     """Query EXTRACT for one or more entity types, retrying throttling and transient failures.
 
-    A 403 or 429 makes every worker wait, longer each time, and is asked again until
-    _EXTRACT_THROTTLE_MAX_WAIT seconds of waiting; connection errors, timeouts and 5xx get
-    _EXTRACT_MAX_ATTEMPTS attempts in all.
+    A 403 or 429 makes every worker wait, longer for each one in a row from any worker, and is asked
+    again until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first one; connection errors,
+    timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
     """
     if _extract_circuit_is_open():
         raise ExtractCircuitOpen("EXTRACT circuit breaker is open")
@@ -503,8 +531,8 @@ def query_extract_api(description, entity_types, session=None):
     params = {"document": description, "entity_types": entity_types, "format": "tsv"}
 
     failures = 0  # connection errors, timeouts and 5xx
-    throttled = 0  # 403s and 429s
-    throttle_waited = 0.0
+    throttled = 0  # 403s and 429s for this request
+    throttled_since = None
     while True:
         try:
             response = _extract_request(session, params)
@@ -524,28 +552,32 @@ def query_extract_api(description, entity_types, session=None):
             continue
 
         if response.status_code in _EXTRACT_THROTTLE_STATUSES:
-            delay = min(_retry_after(response, _EXTRACT_THROTTLE_DELAY * 2**throttled), _EXTRACT_THROTTLE_MAX_DELAY)
             throttled += 1
-            if throttle_waited + delay > _EXTRACT_THROTTLE_MAX_WAIT:
+            if throttled_since is None:
+                throttled_since = time.time()
+            shared = _record_extract_throttle(response)
+            delay, in_a_row = shared or (_throttle_delay(response, throttled), throttled)
+            waited = time.time() - throttled_since
+            if waited + delay > _EXTRACT_THROTTLE_MAX_WAIT:
                 logger.warning(
-                    "EXTRACT returned HTTP %s for entity types %s %s times in %.0fs of waiting; giving up (%s)",
+                    "EXTRACT returned HTTP %s for entity types %s %s times in %.0fs; giving up (%s)",
                     response.status_code,
                     entity_types,
                     throttled,
-                    throttle_waited,
+                    waited,
                     _throttle_details(response),
                 )
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            throttle_waited += delay
             logger.warning(
-                "EXTRACT returned HTTP %s for entity types %s; all workers wait %.1fs (%s)",
+                "EXTRACT returned HTTP %s for entity types %s; all workers wait %.1fs (%s in a row; %s)",
                 response.status_code,
                 entity_types,
                 delay,
+                in_a_row,
                 _throttle_details(response),
             )
-            if not _pause_extract_requests(delay):
+            if shared is None:
                 time.sleep(delay)
             continue
 
@@ -570,6 +602,7 @@ def query_extract_api(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
+        _end_extract_throttle()
         try:
             response.raise_for_status()
         except requests.HTTPError:
