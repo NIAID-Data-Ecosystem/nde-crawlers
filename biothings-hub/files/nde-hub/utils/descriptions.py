@@ -2,16 +2,11 @@
 
 Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
-Descriptions go to the EXTRACT tagger (tagger.jensenlab.org), whose response is
-cached (`cache.Cache`) per record id, so only records seen for the first time
-cost a request. Requests from all upload workers together are paced to
-`EXTRACT_MAX_REQUESTS_PER_SECOND` (default 3) through a locked file next to
-cache.db. Throttling (403, 429) makes every worker wait, with growing waits,
-and the request is asked again on a new connection: it fails only after 30
-minutes of that. A text over 15,000 bytes as sent goes in pieces, split
-between sentences, since EXTRACT refuses a long one.
-Connection errors, timeouts and 5xx are retried 4 times. A request that still
-fails is cached briefly, and three of those in a row pause EXTRACT in that
+Descriptions go to EXTRACT's tagger: JensenLab's tagger and dictionary, run by
+us (`extract-tagger/` in the repo, at `EXTRACT_URL`). Its response is cached
+(`cache.Cache`) per record id, so only records seen for the first time cost a
+request. Connection errors, timeouts and 5xx are retried 4 times. A request that
+still fails is cached briefly, and three of those in a row pause EXTRACT in that
 worker for five minutes, or until the next upload starts: its records are
 skipped meanwhile. The tagged names are then
 validated against EXTRACT's candidate NCBI taxon ids and standardized with
@@ -19,23 +14,18 @@ UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
 
-import fcntl
 import hashlib
 import json
-import os
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import batched
-from urllib.parse import quote_plus
 
 import config
 import requests
 from config import logger
 
-from . import cache as cache_module
 from .cache import Cache
-from .common import USER_AGENT, _retry_after, as_list, supports_description_enrichment
+from .common import as_list, supports_description_enrichment
 from .taxonomy import classify_from_lineage
 from .term_matching import (
     compact_term_text,
@@ -79,49 +69,17 @@ _SPECIES_TYPE = "-2"
 _DISEASE_TYPE = "-26"
 
 _EXTRACT_CHUNK_SIZE = 5000
-# Answers are stored at least this often, in seconds, not only at the end of a chunk: when EXTRACT
-# answers about once a second, a chunk takes hours, and a hub restart would lose all its answers.
-_EXTRACT_SAVE_INTERVAL = 60
-# EXTRACT refuses a long text at once: a request body of about 25,000 bytes got its server's 500, and
-# one of 30,000 Cloudflare's 502, while 20,000 got 200. A text longer than this many bytes as sent
-# (form-encoded) goes in pieces, split between sentences, and the pieces' rows are joined.
-_EXTRACT_MAX_PIECE_BYTES = 15000
-_EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
+# Our own copy of EXTRACT's tagger (extract-tagger/). The public one, tagger.jensenlab.org, answers
+# the same requests but refuses the hub's volume (403s from about 3 requests a second) and texts over
+# about 20 KB, so it isn't suited as EXTRACT_URL.
+_EXTRACT_URL = getattr(config, "EXTRACT_URL", None) or "http://localhost:8020/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 # Attempts in all for connection errors, timeouts and these statuses, 1, 2, 4 s apart.
 _EXTRACT_MAX_ATTEMPTS = 4
 _EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
-# tagger.jensenlab.org's own server (behind Cloudflare) answers 403, with an Apache "Forbidden" page,
-# when the hub sends too fast, and then refuses every worker for a while; the same text sent later
-# gets a 200. So 403 is throttling, like 429: the worker that gets one makes every worker wait 5, 10,
-# 20 ... s, doubling with each 403 or 429 in a row from any worker until EXTRACT answers again (at
-# most _EXTRACT_THROTTLE_MAX_DELAY at a time, or the server's Retry-After), and asks again. Workers
-# that kept sending at full rate would keep the block going, and skipping records while it lasts
-# loses their tags. A request fails only _EXTRACT_THROTTLE_MAX_WAIT seconds after its first 403 or
-# 429, so a block that lasts hours still can't stall an upload for good.
-# A block can also hold one connection only: a worker got 403 for every text for 30 minutes, each
-# retry on the same kept-alive connection, while the other workers and a new connection got 200. So
-# the worker that gets a 403 or 429 closes its connections, and the retry goes out on a new one.
-_EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
-_EXTRACT_THROTTLE_DELAY = 5
-_EXTRACT_THROTTLE_MAX_DELAY = 5 * 60
-_EXTRACT_THROTTLE_MAX_WAIT = 30 * 60
-# Logged for a 403 or 429, with the start of the body, to tell a rate limit from a bot challenge.
-_EXTRACT_DIAGNOSTIC_HEADERS = ("server", "cf-ray", "cf-mitigated", "retry-after")
 # Requests that failed after all their attempts, in a row, before EXTRACT is paused in the worker.
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
 _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 5 * 60
-# At most this many EXTRACT requests a second from the whole hub: every upload worker process
-# together, retries included. One upload alone sends about 4.9 a second and once ran for hours
-# without a 403; six at once were refused almost every request, and after that even 4 a second got
-# bursts of 403s. 0 or None turns the pacing off (the shared waits after a 403 or 429 stay).
-_EXTRACT_MAX_REQUESTS_PER_SECOND = getattr(config, "EXTRACT_MAX_REQUESTS_PER_SECOND", 3)
-# The workers take turns through this file, next to cache.db. It holds the time of the last request,
-# the time every worker waits until after a 403 or 429, and how many of those came in a row.
-_EXTRACT_RATE_FILE_NAME = "extract_rate.lock"
-_extract_rate_warned = False
-# 403s and 429s in a row that the rate file showed at this worker's last turn.
-_extract_throttles_seen = 0
 
 
 class ExtractCircuitOpen(RuntimeError):
@@ -133,7 +91,6 @@ _extract_circuit_open_until = 0.0
 
 # Reuse HTTP connections for EXTRACT.
 _EXTRACT_SESSION = requests.Session()
-_EXTRACT_SESSION.headers["User-Agent"] = USER_AGENT
 
 # Place names and terms EXTRACT reliably gets wrong.
 BASIC_DROP_LIST = frozenset(
@@ -356,46 +313,6 @@ def _entity_types_param(entity_types):
     return " ".join(entity_types)
 
 
-def _extract_pieces(text):
-    """`text` in pieces of at most _EXTRACT_MAX_PIECE_BYTES form-encoded, split between sentences;
-    a longer sentence between words, and a longer word between characters."""
-    if len(quote_plus(text)) <= _EXTRACT_MAX_PIECE_BYTES:
-        return [text]
-    units = []  # (text, encoded size); form encoding is per character, so sizes add up
-    for sentence in re.split(r"(?<=[.!?])\s+|\s*\n\s*", text):
-        size = len(quote_plus(sentence))
-        if size <= _EXTRACT_MAX_PIECE_BYTES:
-            units.append((sentence, size))
-            continue
-        for word in sentence.split():
-            size = len(quote_plus(word))
-            if size <= _EXTRACT_MAX_PIECE_BYTES:
-                units.append((word, size))
-                continue
-            part, part_size = "", 0
-            for char in word:
-                char_size = len(quote_plus(char))
-                if part and part_size + char_size > _EXTRACT_MAX_PIECE_BYTES:
-                    units.append((part, part_size))
-                    part, part_size = "", 0
-                part += char
-                part_size += char_size
-            units.append((part, part_size))
-
-    pieces, current, current_size = [], [], 0
-    for unit, size in units:
-        if not unit:
-            continue
-        if current and current_size + 1 + size > _EXTRACT_MAX_PIECE_BYTES:
-            pieces.append(" ".join(current))
-            current, current_size = [], 0
-        current_size += size + (1 if current else 0)  # the joining space is one byte, "+"
-        current.append(unit)
-    if current:
-        pieces.append(" ".join(current))
-    return pieces
-
-
 def _reset_extract_circuit():
     """Reset process-local EXTRACT service failure state."""
     global _extract_circuit_failures, _extract_circuit_open_until
@@ -439,113 +356,8 @@ def _record_extract_service_failure(reason):
     )
 
 
-def _open_extract_rate_file():
-    """The rate file, opened and locked (closing it releases the lock).
-
-    None, with one warning per process, when it can't be opened: requests are then not paced across
-    workers, and a worker's waits after a 403 or 429 are its own.
-    """
-    global _extract_rate_warned
-    path = os.path.join(os.path.dirname(cache_module.DB_PATH), _EXTRACT_RATE_FILE_NAME)
-    try:
-        handle = open(path, "a+")
-    except OSError as e:
-        if not _extract_rate_warned:
-            logger.warning("EXTRACT rate limit off: can't open %s (%s)", path, e)
-            _extract_rate_warned = True
-        return None
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-    except BaseException:
-        handle.close()
-        raise
-    return handle
-
-
-def _read_extract_rate_file(handle, now):
-    """(time of the last request, time every worker waits until, 403s and 429s in a row) from the
-    locked rate file.
-
-    Times the clock can't have reached yet (it stepped back since they were written) are dropped.
-    """
-    handle.seek(0)
-    try:
-        last, pause_until, in_a_row = ([float(value) for value in handle.read().split()] + [0.0, 0.0, 0.0])[:3]
-    except ValueError:
-        last, pause_until, in_a_row = 0.0, 0.0, 0.0
-    if pause_until > now + _EXTRACT_THROTTLE_MAX_DELAY:
-        pause_until = 0.0
-    return min(last, now), pause_until, int(in_a_row)
-
-
-def _write_extract_rate_file(handle, last, pause_until, in_a_row):
-    handle.seek(0)
-    handle.truncate()
-    handle.write(f"{last!r} {pause_until!r} {in_a_row}")
-
-
-def _wait_for_extract_turn():
-    """Wait until this worker may send an EXTRACT request.
-
-    That is 1/_EXTRACT_MAX_REQUESTS_PER_SECOND after the last request from any hub process, and not
-    before the end of a wait some worker set after a 403 or 429. The lock is held while waiting, so
-    the workers go one at a time.
-    """
-    global _extract_throttles_seen
-    _extract_throttles_seen = 0
-    interval = 1.0 / _EXTRACT_MAX_REQUESTS_PER_SECOND if _EXTRACT_MAX_REQUESTS_PER_SECOND else 0.0
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return
-    with handle:
-        now = time.time()
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
-        wait = max(last + interval, pause_until) - now
-        if wait > 0:
-            time.sleep(wait)
-        _write_extract_rate_file(handle, time.time(), pause_until, in_a_row)
-    _extract_throttles_seen = in_a_row
-
-
-def _throttle_delay(response, in_a_row):
-    """5, 10, 20 ... s for the 1st, 2nd, 3rd ... 403 or 429 in a row, or the server's Retry-After."""
-    default = _EXTRACT_THROTTLE_DELAY * 2 ** min(in_a_row - 1, 16)
-    return min(_retry_after(response, default), _EXTRACT_THROTTLE_MAX_DELAY)
-
-
-def _record_extract_throttle(response):
-    """Count a 403 or 429 for every worker, and make every worker wait the delay for that count.
-
-    Returns (seconds, count in a row), or None when the rate file can't be opened.
-    """
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return None
-    with handle:
-        now = time.time()
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
-        in_a_row += 1
-        delay = _throttle_delay(response, in_a_row)
-        _write_extract_rate_file(handle, last, max(pause_until, now + delay), in_a_row)
-    return delay, in_a_row
-
-
-def _end_extract_throttle():
-    """EXTRACT answered: the next 403 or 429 starts again from the shortest wait."""
-    if not _extract_throttles_seen:
-        return
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return
-    with handle:
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, time.time())
-        if in_a_row:
-            _write_extract_rate_file(handle, last, pause_until, 0)
-
-
 def _extract_request(session, params):
     """Keep descriptions in the request body and avoid URL-length limits."""
-    _wait_for_extract_turn()
     return session.post(_EXTRACT_URL, data=params, timeout=_EXTRACT_TIMEOUT)
 
 
@@ -558,37 +370,10 @@ def _extract_error_summary(error):
     return f"{type(error).__name__}: {error}"[:500]
 
 
-def _throttle_details(response):
-    """The diagnostic headers and the start of the body of a 403 or 429 response.
-
-    Only the response: the request carries the record's text, which stays out of the logs.
-    """
-    headers = ", ".join(
-        f"{name}={response.headers[name]}" for name in _EXTRACT_DIAGNOSTIC_HEADERS if name in response.headers
-    )
-    body = " ".join((response.text or "")[:1000].split())[:200]
-    return f"{headers or 'no server or cf-* headers'}; body: {body!r}"
-
-
 def query_extract_api(description, entity_types, session=None):
     """Query EXTRACT for one or more entity types; the TSV rows.
 
-    A text over _EXTRACT_MAX_PIECE_BYTES is sent in pieces (`_extract_pieces`) and their rows joined;
-    a piece that fails fails the text.
-    """
-    pieces = _extract_pieces(description)
-    if len(pieces) == 1:
-        return _query_extract_piece(description, entity_types, session)
-    responses = [_query_extract_piece(piece, entity_types, session) for piece in pieces]
-    return "\n".join(response.strip("\n") for response in responses if response.strip())
-
-
-def _query_extract_piece(description, entity_types, session=None):
-    """Query EXTRACT for one text, retrying throttling and transient failures.
-
-    A 403 or 429 makes every worker wait, longer for each one in a row from any worker, and is asked
-    again, on a new connection, until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first
-    one; connection errors, timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
+    Connection errors, timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all, 1, 2, 4 s apart.
     """
     if _extract_circuit_is_open():
         raise ExtractCircuitOpen("EXTRACT circuit breaker is open")
@@ -597,18 +382,15 @@ def _query_extract_piece(description, entity_types, session=None):
     session = session or _EXTRACT_SESSION
     params = {"document": description, "entity_types": entity_types, "format": "tsv"}
 
-    failures = 0  # connection errors, timeouts and 5xx
-    throttled = 0  # 403s and 429s for this request
-    throttled_since = None
-    while True:
+    for attempt in range(_EXTRACT_MAX_ATTEMPTS):
+        last_attempt = attempt + 1 == _EXTRACT_MAX_ATTEMPTS
+        delay = float(2**attempt)
         try:
             response = _extract_request(session, params)
         except (requests.ConnectionError, requests.Timeout) as e:
-            failures += 1
-            if failures >= _EXTRACT_MAX_ATTEMPTS:
+            if last_attempt:
                 _record_extract_service_failure(e)
                 raise
-            delay = float(2 ** (failures - 1))
             logger.warning(
                 "EXTRACT request failed for entity types %s (%s); retrying in %.1fs",
                 entity_types,
@@ -618,41 +400,8 @@ def _query_extract_piece(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
-        if response.status_code in _EXTRACT_THROTTLE_STATUSES:
-            # The body is already read; the next request, of this record or the next, opens a new connection.
-            session.close()
-            throttled += 1
-            if throttled_since is None:
-                throttled_since = time.time()
-            shared = _record_extract_throttle(response)
-            delay, in_a_row = shared or (_throttle_delay(response, throttled), throttled)
-            waited = time.time() - throttled_since
-            if waited + delay > _EXTRACT_THROTTLE_MAX_WAIT:
-                logger.warning(
-                    "EXTRACT returned HTTP %s for entity types %s %s times in %.0fs; giving up (%s)",
-                    response.status_code,
-                    entity_types,
-                    throttled,
-                    waited,
-                    _throttle_details(response),
-                )
-                _record_extract_service_failure(f"HTTP {response.status_code}")
-                response.raise_for_status()
-            logger.warning(
-                "EXTRACT returned HTTP %s for entity types %s; all workers wait %.1fs (%s in a row; %s)",
-                response.status_code,
-                entity_types,
-                delay,
-                in_a_row,
-                _throttle_details(response),
-            )
-            if shared is None:
-                time.sleep(delay)
-            continue
-
         if response.status_code in _EXTRACT_RETRY_STATUSES:
-            failures += 1
-            if failures >= _EXTRACT_MAX_ATTEMPTS:
+            if last_attempt:
                 logger.warning(
                     "EXTRACT returned HTTP %s for entity types %s on all %s attempts",
                     response.status_code,
@@ -661,7 +410,6 @@ def _query_extract_piece(description, entity_types, session=None):
                 )
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            delay = _retry_after(response, 2 ** (failures - 1))
             logger.warning(
                 "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs",
                 response.status_code,
@@ -671,16 +419,12 @@ def _query_extract_piece(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
-        _end_extract_throttle()
-        try:
-            response.raise_for_status()
-        except requests.HTTPError:
-            # Any other 4xx is about this request; the service itself answered.
-            _reset_extract_circuit()
-            raise
-
+        # The service answered: any other error status is about this request.
         _reset_extract_circuit()
+        response.raise_for_status()
         return response.text
+
+    raise RuntimeError("EXTRACT retry loop ended unexpectedly")
 
 
 def _iter_extract_tsv_lines(text_response):
@@ -772,7 +516,6 @@ def _extract_entities(doc_list):
         }
         pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
         pending_failures = {_SPECIES_TYPE: [], _DISEASE_TYPE: []}
-        last_saved = time.monotonic()
 
         for doc in chunk_docs:
             count += 1
@@ -835,11 +578,6 @@ def _extract_entities(doc_list):
                             pending_writes[entity_type][ndeid] = response_text
                     finally:
                         api_seconds += time.monotonic() - api_started
-                    if time.monotonic() - last_saved >= _EXTRACT_SAVE_INTERVAL:
-                        _cache_extract_results(pending_writes, pending_failures)
-                        pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
-                        pending_failures = {_SPECIES_TYPE: [], _DISEASE_TYPE: []}
-                        last_saved = time.monotonic()
 
             try:
                 if _SPECIES_TYPE in responses:
