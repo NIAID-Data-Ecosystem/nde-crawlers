@@ -33,19 +33,35 @@ HEADERS = {
     )
 }
 
+# After this many connection failures in a row (timeouts, DNS errors, refused
+# connections) ATCC is taken to be down and skipped for the rest of the run, so an
+# unreachable site cannot cost a timeout for every strain.
+MAX_CONNECTION_FAILURES = 30
+_connection_failures = 0
+
 
 def fetch_atcc_html(product_id, timeout=30):
     """GET the ATCC product page for a product id.
 
     Returns the HTML string, or None on error (logged, not raised, so one bad
-    record cannot abort a crawl).
+    record cannot abort a crawl) or once ATCC has been given up on.
     """
+    global _connection_failures
+    if _connection_failures >= MAX_CONNECTION_FAILURES:
+        return None
     url = f"https://www.atcc.org/products/{product_id}"
     try:
         resp = requests.get(url, headers=HEADERS, timeout=timeout)
     except requests.RequestException as e:
         logger.warning(f"ATCC {product_id}: request failed: {e}")
+        if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+            _connection_failures += 1
+            if _connection_failures == MAX_CONNECTION_FAILURES:
+                logger.error(
+                    f"ATCC: {_connection_failures} connection failures in a row, skipping it for the rest of the run"
+                )
         return None
+    _connection_failures = 0  # any HTTP answer, 404 included, means the site is up
     if resp.status_code != 200:
         logger.warning(f"ATCC {product_id}: HTTP {resp.status_code}")
         return None

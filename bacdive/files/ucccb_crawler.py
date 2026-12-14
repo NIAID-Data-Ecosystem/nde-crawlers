@@ -18,18 +18,34 @@ logger = logging.getLogger("nde-logger")
 
 VIEW_URL = "https://ucccb.uc.pt/strain-details/"
 
+# After this many connection failures in a row (timeouts, DNS errors, refused
+# connections) UCCCB is taken to be down and skipped for the rest of the run, so an
+# unreachable site cannot cost a timeout for every strain.
+MAX_CONNECTION_FAILURES = 30
+_connection_failures = 0
+
 
 def fetch_ucccb_html(detail, timeout=30):
     """GET the UCCCB strain-details page for a ``detail`` id (e.g. "UCCCB10").
 
     Returns the HTML string, or None on error (logged, not raised, so one bad
-    record cannot abort a crawl).
+    record cannot abort a crawl) or once UCCCB has been given up on.
     """
+    global _connection_failures
+    if _connection_failures >= MAX_CONNECTION_FAILURES:
+        return None
     try:
         resp = requests.get(VIEW_URL, params={"detail": detail}, timeout=timeout)
     except requests.RequestException as e:
         logger.warning(f"UCCCB {detail}: request failed: {e}")
+        if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+            _connection_failures += 1
+            if _connection_failures == MAX_CONNECTION_FAILURES:
+                logger.error(
+                    f"UCCCB: {_connection_failures} connection failures in a row, skipping it for the rest of the run"
+                )
         return None
+    _connection_failures = 0  # any HTTP answer, 404 included, means the site is up
     if resp.status_code != 200:
         logger.warning(f"UCCCB {detail}: HTTP {resp.status_code}")
         return None
