@@ -8,7 +8,8 @@ cost a request. Requests from all upload workers together are paced to
 `EXTRACT_MAX_REQUESTS_PER_SECOND` (default 3) through a locked file next to
 cache.db. Throttling (403, 429) makes every worker wait, with growing waits,
 and the request is asked again on a new connection: it fails only after 30
-minutes of that.
+minutes of that. A text over 15,000 bytes as sent goes in pieces, split
+between sentences, since EXTRACT refuses a long one.
 Connection errors, timeouts and 5xx are retried 4 times. A request that still
 fails is cached briefly, and three of those in a row pause EXTRACT in that
 worker for five minutes, or until the next upload starts: its records are
@@ -22,9 +23,11 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import batched
+from urllib.parse import quote_plus
 
 import config
 import requests
@@ -79,6 +82,10 @@ _EXTRACT_CHUNK_SIZE = 5000
 # Answers are stored at least this often, in seconds, not only at the end of a chunk: when EXTRACT
 # answers about once a second, a chunk takes hours, and a hub restart would lose all its answers.
 _EXTRACT_SAVE_INTERVAL = 60
+# EXTRACT refuses a long text at once: a request body of about 25,000 bytes got its server's 500, and
+# one of 30,000 Cloudflare's 502, while 20,000 got 200. A text longer than this many bytes as sent
+# (form-encoded) goes in pieces, split between sentences, and the pieces' rows are joined.
+_EXTRACT_MAX_PIECE_BYTES = 15000
 _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 # Attempts in all for connection errors, timeouts and these statuses, 1, 2, 4 s apart.
@@ -349,6 +356,46 @@ def _entity_types_param(entity_types):
     return " ".join(entity_types)
 
 
+def _extract_pieces(text):
+    """`text` in pieces of at most _EXTRACT_MAX_PIECE_BYTES form-encoded, split between sentences;
+    a longer sentence between words, and a longer word between characters."""
+    if len(quote_plus(text)) <= _EXTRACT_MAX_PIECE_BYTES:
+        return [text]
+    units = []  # (text, encoded size); form encoding is per character, so sizes add up
+    for sentence in re.split(r"(?<=[.!?])\s+|\s*\n\s*", text):
+        size = len(quote_plus(sentence))
+        if size <= _EXTRACT_MAX_PIECE_BYTES:
+            units.append((sentence, size))
+            continue
+        for word in sentence.split():
+            size = len(quote_plus(word))
+            if size <= _EXTRACT_MAX_PIECE_BYTES:
+                units.append((word, size))
+                continue
+            part, part_size = "", 0
+            for char in word:
+                char_size = len(quote_plus(char))
+                if part and part_size + char_size > _EXTRACT_MAX_PIECE_BYTES:
+                    units.append((part, part_size))
+                    part, part_size = "", 0
+                part += char
+                part_size += char_size
+            units.append((part, part_size))
+
+    pieces, current, current_size = [], [], 0
+    for unit, size in units:
+        if not unit:
+            continue
+        if current and current_size + 1 + size > _EXTRACT_MAX_PIECE_BYTES:
+            pieces.append(" ".join(current))
+            current, current_size = [], 0
+        current_size += size + (1 if current else 0)  # the joining space is one byte, "+"
+        current.append(unit)
+    if current:
+        pieces.append(" ".join(current))
+    return pieces
+
+
 def _reset_extract_circuit():
     """Reset process-local EXTRACT service failure state."""
     global _extract_circuit_failures, _extract_circuit_open_until
@@ -524,12 +571,24 @@ def _throttle_details(response):
 
 
 def query_extract_api(description, entity_types, session=None):
-    """Query EXTRACT for one or more entity types, retrying throttling and transient failures.
+    """Query EXTRACT for one or more entity types; the TSV rows.
+
+    A text over _EXTRACT_MAX_PIECE_BYTES is sent in pieces (`_extract_pieces`) and their rows joined;
+    a piece that fails fails the text.
+    """
+    pieces = _extract_pieces(description)
+    if len(pieces) == 1:
+        return _query_extract_piece(description, entity_types, session)
+    responses = [_query_extract_piece(piece, entity_types, session) for piece in pieces]
+    return "\n".join(response.strip("\n") for response in responses if response.strip())
+
+
+def _query_extract_piece(description, entity_types, session=None):
+    """Query EXTRACT for one text, retrying throttling and transient failures.
 
     A 403 or 429 makes every worker wait, longer for each one in a row from any worker, and is asked
     again, on a new connection, until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first
-    one; connection errors,
-    timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
+    one; connection errors, timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
     """
     if _extract_circuit_is_open():
         raise ExtractCircuitOpen("EXTRACT circuit breaker is open")
