@@ -75,6 +75,9 @@ _SPECIES_TYPE = "-2"
 _DISEASE_TYPE = "-26"
 
 _EXTRACT_CHUNK_SIZE = 5000
+# Answers are stored at least this often, in seconds, not only at the end of a chunk: when EXTRACT
+# answers about once a second, a chunk takes hours, and a hub restart would lose all its answers.
+_EXTRACT_SAVE_INTERVAL = 60
 _EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 # Attempts in all for connection errors, timeouts and these statuses, 1, 2, 4 s apart.
@@ -703,6 +706,7 @@ def _extract_entities(doc_list):
         }
         pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
         pending_failures = {_SPECIES_TYPE: [], _DISEASE_TYPE: []}
+        last_saved = time.monotonic()
 
         for doc in chunk_docs:
             count += 1
@@ -765,6 +769,11 @@ def _extract_entities(doc_list):
                             pending_writes[entity_type][ndeid] = response_text
                     finally:
                         api_seconds += time.monotonic() - api_started
+                    if time.monotonic() - last_saved >= _EXTRACT_SAVE_INTERVAL:
+                        _cache_extract_results(pending_writes, pending_failures)
+                        pending_writes = {_SPECIES_TYPE: {}, _DISEASE_TYPE: {}}
+                        pending_failures = {_SPECIES_TYPE: [], _DISEASE_TYPE: []}
+                        last_saved = time.monotonic()
 
             try:
                 if _SPECIES_TYPE in responses:
