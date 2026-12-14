@@ -26,6 +26,8 @@ PLACEHOLDERS = {"", "na", "n/a", "n/a - amr", "none", "not available", "not appl
 SENTINEL_YEAR = "0001"
 # An NIH project number, e.g. R61AT012421-01, 1UG3AR076573-01 or 1OT2HD108112-01.
 NIH_GRANT = re.compile(r"[1-9]?([A-Z][0-9A-Z]{2}[A-Z]{2}\d{6})(-\d{2}(?:[A-Z]\d+)*)?")
+# A web address in a grant id field, with the separator before it.
+GRANT_ID_URL = re.compile(r"[\s,;]*https?://\S*")
 # Eligibility sexes, as Vivli spells them.
 SEXES = {
     "all": ["Female", "Male"],
@@ -120,8 +122,9 @@ def map_funding(request, nih_grants):
         if parent := _text(organization.get("parentRorName")):
             funder["parentOrganization"] = parent
         grant = {"@type": "MonetaryGrant", "funder": funder}
-        # grantId also holds HEAL Data Platform study pages and "NA".
-        if (grant_id := _text(organization.get("grantId"))) and not grant_id.startswith("http"):
+        # grantId also holds "NA" and HEAL Data Platform study pages, alone or after the grant
+        # number ("1UG3AR076568-01, https://healdata.org/portal/discovery/HDP00728/").
+        if grant_id := _text(GRANT_ID_URL.sub("", organization.get("grantId") or "")):
             grant["identifier"] = grant_id
             grant_keys.add(_grant_key(grant_id))
         funding.append(grant)
