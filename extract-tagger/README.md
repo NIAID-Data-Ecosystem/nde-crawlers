@@ -67,8 +67,29 @@ when nothing matches.
 - Whitespace inside a matched text is collapsed to one space. EXTRACT writes a match that spans a newline
   on two lines, which breaks the row.
 - Rows come in the order of their first mention. EXTRACT's order is arbitrary.
-- The dictionary is the one published on 2024-09-13. EXTRACT's own stop list has entries it lacks, so a
-  few names EXTRACT skips are tagged here: 8 in 5,127 answers compared, and none the other way.
+- The dictionary is the one published on 2024-09-13, and EXTRACT's own stop list is longer than the
+  published one: it tags "mouse models" but not "mouse model", "cholera toxin" but not "pertussis toxin",
+  the acronym VEE but not AML. [extra_stop.tsv](extra_stop.tsv) adds the entries that matter for NDE's
+  records (see below). With it, 47 of 488,780 answers compared differ from EXTRACT's (0.01%): 19 name the
+  same entity in other words, 16 are names only one of the two dictionaries has, and 12 are pieces of
+  words broken by a space ("Rat e"). Without it 711 differed (0.15%), nearly all by a name EXTRACT skips.
+
+## The extra stop list
+
+[extra_stop.tsv](extra_stop.tsv) lists what tagger.jensenlab.org leaves untagged and the published
+dictionary's stop list doesn't stop: 110 names and 48 phrases. They turned up when 488,780 of EXTRACT's
+answers that the hub had cached, for 353,022 records of 18 sources, were compared with this tagger's, and
+each was confirmed on tagger.jensenlab.org on 2026-12-14. One entry a line, then a tab and its kind:
+
+| Kind | Entry | Effect |
+|---|---|---|
+| `t` | a name, e.g. `AML`, `run_data`, `Rhizobium sp` | not tagged when spelled exactly so. It is blocked in the tagger, like the entries of the dictionary's own stop list, so a shorter name inside it is still found (`Rhizobium`) |
+| `p` | a phrase, e.g. `mouse model`, `pertussis toxin` | the name the phrase starts with isn't tagged there, whatever the case and whatever separates the words (`Mouse-Model`). The same name elsewhere in the text still is |
+
+The list only has what showed up in those records. With a list drawn from half of them, 0.04% of the other
+half's answers still differed, so expect about that on new records, not 0.01%. To add an entry, confirm it
+on tagger.jensenlab.org first: the name is tagged by itself, or in other words, but not spelled so or in
+this phrase. Then rebuild the image. Answers the hub has already cached keep the rows they have.
 
 ## Settings
 
@@ -76,6 +97,7 @@ when nothing matches.
 |---|---|---|
 | `GUNICORN_CMD_ARGS` (environment) | `--preload --bind 0.0.0.0:8020 --workers 4 --threads 4 --worker-tmp-dir /dev/shm --no-control-socket` | gunicorn's options. Keep `--preload`: without it every worker loads its own copy of the dictionary |
 | `TAGGER_DICTIONARY` (environment) | `/opt/tagger/dictionary` | directory with `tagger_entities.tsv`, `tagger_names.tsv` and `tagger_global.tsv`, e.g. a mounted volume with another dictionary |
+| `TAGGER_EXTRA_STOP` (environment) | `/opt/tagger/extra_stop.tsv` | the extra stop list, e.g. a mounted file with more entries |
 | `TAGGER_COMMIT` (build argument) | `3773f783…`, the last upstream commit (2022-07-20) | tagger version |
 | `DICTIONARY_URL`, `DICTIONARY_SHA256` (build arguments) | `tagger_dictionary.tar.gz` of 2024-09-13 | dictionary version |
 

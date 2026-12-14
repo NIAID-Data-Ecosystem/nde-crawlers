@@ -45,7 +45,7 @@ RUN pip install --no-cache-dir gunicorn==27.0.1
 WORKDIR /opt/tagger
 COPY --from=build /build/tagger/LICENSE /build/tagger/tagger.py /build/tagger/tagger_swig.py /build/tagger/_tagger_swig.so ./
 COPY --from=dictionary /dictionary dictionary
-COPY server.py ./
+COPY server.py extra_stop.tsv ./
 USER nobody
 # --preload loads the dictionary once, before the workers fork: they share its memory.
 # -e GUNICORN_CMD_ARGS=... on `docker run` replaces all of these.
