@@ -198,7 +198,7 @@ def ms_timestamp_to_date(value: Any) -> Optional[str]:
 
 def ark_release_date(value: Any) -> Optional[str]:
     """The month an ARK release ("2024.06.R1") names, as YYYY-MM, e.g. "2024-06"."""
-    match = re.fullmatch(r"\s*(\d{4})\.(\d{1,2})\.R\d+\s*", str(value or ""))
+    match = re.fullmatch(r"\s*(\d{4})\.(0?[1-9]|1[0-2])\.R\d+\s*", str(value or ""))
     if not match:
         return None
     return f"{int(match.group(1)):04d}-{int(match.group(2)):02d}"
