@@ -124,8 +124,9 @@ def record_generator():
             }
         )
 
-        # set name to records.displayName
-        _record_dict["name"] = _strip_tags(_record_dict["displayName"])
+        # set name to records.displayName, which can be null
+        if name := _strip_tags(_record_dict["displayName"] or ""):
+            _record_dict["name"] = name
         # set identifier to records.id.value
         _record_dict["identifier"] = _record_dict["id"][0]["value"]
 
@@ -157,7 +158,7 @@ def record_generator():
             _record_dict["keywords"] = [newcategory]
 
         if short_name := _strip_tags(_record_dict["attributes"].pop("short_display_name") or ""):
-            if short_name != _record_dict["name"]:
+            if short_name != _record_dict.get("name"):
                 _record_dict["alternateName"] = short_name
         if credit_text := _record_dict["attributes"].pop("short_attribution"):
             _record_dict["creditText"] = credit_text
@@ -214,7 +215,11 @@ def record_generator():
         is_based_on = []
         for hit in _record_dict["tables"]["HyperLinks"]:
             url = (hit["url"] or "").strip()
-            parsed = urlparse(url)
+            # urlparse raises ValueError on a bracket in the host, e.g. "http://www.ncbi.nlm.nih.gov]"
+            try:
+                parsed = urlparse(url)
+            except ValueError:
+                continue
             if parsed.scheme not in ("http", "https", "ftp") or not parsed.netloc or "/record/dataset/" in parsed.path:
                 continue
             work = {"@type": "CreativeWork", "url": url}
