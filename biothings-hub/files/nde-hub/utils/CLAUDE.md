@@ -12,7 +12,7 @@ Each upload writes these lines to the `hub` logger:
 - `Pipeline augmentation summary: repository=… …`: the whole pipeline, each record counted once; field lines name the stages that augmented or rewrote it.
 - `Pipeline for <source> finished` / `ran` / `skipped`: totals, batches run per stage, and the reason each stage was skipped. Not written when the upload fails; the stats lines above are.
 
-The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages also log their own summaries, e.g. `Make Data Count papers: …` and `Lookup sync: …`.
+The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages also log their own summaries, e.g. `Make Data Count papers: …`, `Lookup sync: …` and `EXTRACT: docs=… api_calls=… circuit_skips=…`, where `api_calls` counts requests to the EXTRACT tagger container.
 
 ## Failure behaviour
 
@@ -29,8 +29,8 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
 | UniProt | error | the mention is skipped, or the value kept unresolved |
 | BioThings ontology APIs | network error, or no JSON after 7 tries | nothing cached for the mention: descriptions skips it, citations uses the MeSH term, dde keeps the term as given |
-| EXTRACT | a request fails: connection errors (nothing answers at `EXTRACT_URL`: the tagger is down, or loading its dictionary, about 35 s after it starts), timeouts and 5xx after 4 attempts (1, 2, 4 s apart); other HTTP errors at once | record skipped; asked again after 1 hour |
-| EXTRACT | 3 requests in a row fail that way | circuit open for 5 minutes in that worker: records skipped, nothing stored. Closed again when the next upload starts |
+| EXTRACT | a request fails: connection errors (nothing answers at `EXTRACT_URL`: the tagger is down, or loading its dictionary for about 40 s after it starts), timeouts and 5xx after 4 attempts (1, 2, 4 s apart); other HTTP errors at once | record skipped; asked again after 1 hour |
+| EXTRACT | 3 requests in a row fail all 4 attempts (another HTTP error doesn't count) | circuit open for 5 minutes in that worker: records skipped, nothing stored. Closed again when the next upload starts |
 | Crossref funders | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts (honouring `Retry-After`); other HTTP errors at once | funder kept by name, not stored |
 | ROR | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | funder kept with its Crossref Funder ID, as is a Crossref Funder ID the source gave; not stored |
 | NIH RePORTER (funding) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | the batch's grants not yet answered: cached grants used whatever their age, otherwise left as they are; nothing stored for them |

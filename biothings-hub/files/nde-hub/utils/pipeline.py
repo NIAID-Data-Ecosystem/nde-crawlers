@@ -45,9 +45,9 @@ The base class already decorates `load_data`. Override it (keeping
 `@nde_upload_wrapper`) when the records need custom parsing. Two optional
 settings on the uploader change the pipeline:
 
-    post_process(self, doc)      applied after every stage but before
-                                 `mdc`, `lineage`,
-                                 `corrections` and `catalog_identifier`;
+    post_process(self, doc)      applied after the augmenting stages, before
+                                 the first active of `mdc`, `lineage` and
+                                 `corrections` (last when none is active);
                                  return the document or None to drop it
     skip_stages = ("...",)       stage names this source should not run
 """

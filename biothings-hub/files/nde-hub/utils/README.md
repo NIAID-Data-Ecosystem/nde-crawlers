@@ -33,15 +33,16 @@ flowchart LR
     sheets["Google Sheets"] -.->|"drive_lookups"| files["curated lookup files"]
     files -.-> pipeline
     pipeline -.->|"requests"| apis["external APIs"]
+    pipeline -.->|"EXTRACT_URL"| tagger["EXTRACT tagger<br/>Docker container on the hub host"]
 ```
 
 | Base class ([nde.py](../hub/dataload/nde.py)) | ES mapping | Sources |
 |---|---|---|
 | `NDESourceUploader` | resource mapping | most sources |
 | `NDESourceSampleUploader` | Sample mapping | bacdive, bei, biosample, ceirr, ncbi_geo (GSM), usidnet |
-| `NDECombinedUploader` | both, merged | hubmap, node, vdj |
+| `NDECombinedUploader` | both, merged | hubmap, node, proteomexchange, vdj |
 
-- All three wrap `load_data` in `nde_upload_wrapper`. biostudies uses BioThings' `ParallelizedSourceUploader` with the same decorator.
+- All three wrap `load_data` in `nde_upload_wrapper`. biostudies uses BioThings' `ParallelizedSourceUploader` with the same decorator: each input file runs the pipeline on its own, with its own batches and statistics, up to 3 at a time.
 - The lookup sources ([pubtator](../hub/dataload/sources/pubtator), [article_ids](../hub/dataload/sources/article_ids), [mdc](../hub/dataload/sources/mdc)) subclass BioThings' `BaseSourceUploader`; their records skip the pipeline.
 
 ## The pipeline
@@ -49,13 +50,13 @@ flowchart LR
 [pipeline.py](pipeline.py) `run_pipeline(docs, source, skip, batch_size, post_process)`:
 
 1. Picks the active stages. A stage is left out when it is in the uploader's `skip_stages`, or when `Stage.available()` finds its lookup data missing: no lookup file after the [Sheets refresh](#curated-lookup-files), or an empty lookup collection.
-2. Calls each active stage's `reset()`, which clears that module's in-process caches. Caches with no reset (`topic_category.load_topics`, the corrections index) last as long as the BioThings worker process, which also runs later uploads.
+2. Calls each active stage's `reset()`, which clears that module's in-process caches. Caches with no reset (`topic_category.load_topics`, the corrections index, and the term labels measurement_technique fetches, a failed fetch included) last as long as the BioThings worker process, which also runs later uploads.
 3. Inserts the uploader's `post_process` before the first active stage of `mdc`, `lineage` and `corrections`, or at the end when none is active.
-4. Drops records without an `_id` (a warning for each of the first 10, then the count). For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored; then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
+4. Drops records whose `_id` is missing, not a string, or blank (a warning for each of the first 10, then the count). For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored; then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
 5. Runs `finalize` on each record and yields it.
 6. Logs statistics in a `finally` block, so a failed upload logs them too.
 
-`Stage` imports its module, `utils/<name>.py`, at the start of the first upload that doesn't skip the stage. text2term (topic_category), rdflib (measurement_technique) and Biopython (citations) load then, not when `pipeline.py` is imported.
+`Stage` imports its module, `utils/<name>.py`, at the start of the first upload whose `skip_stages` doesn't list the stage, even when its lookup data then turns out to be missing. text2term (topic_category), rdflib (measurement_technique) and Biopython (citations) load then, not when `pipeline.py` is imported.
 
 ```mermaid
 flowchart TD
@@ -84,30 +85,31 @@ Order rules, from the comment above `STAGES`:
 - `citations` runs first: it adds funding, species and health conditions that later stages standardize.
 - `mdc` runs after `post_process`, so records a source drops are never looked up.
 - `corrections` runs after the augmenting stages, once funding is final: it matches on funding identifiers.
-- `catalog_identifier` runs last, so it also reaches catalogs a source adds in `post_process`.
+- `catalog_identifier` runs last, so it also reaches catalogs a source adds in `post_process`. That holds while one of `mdc`, `lineage` and `corrections` runs: a source that skips all three runs `post_process` after `catalog_identifier`.
 
 ### Stages
 
 | # | Stage → entry point | Runs on a batch when a record has | Lookup data | Does |
 |---|---|---|---|---|
-| 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species and diseases the record's text mentions; removes `pmids` and `pmcs` |
+| 1 | [`citations`](citations.py) → `add_citations` | a `pmids` or `pmcs` key, or a `citation[].doi` | `pubtator_*`, `article_ids_*` ‡ | Resolves PMC ids and DOIs to PMIDs; adds each paper's PubMed citation and grants, and the PubTator species (none on a BacDive record) and diseases the record's text mentions; removes `pmids` and `pmcs` |
 | 2 | [`funding`](funding.py) → `standardize_funding` | `funding` | — | Replaces a grant whose identifier is an NIH project or contract number with NIH RePORTER's grant, keeping `fromPMID` on a PubMed grant; names the funders of grants without an identifier, other than PubMed grants, through Crossref, keeping identifiers the source gave; replaces a funder's Crossref Funder ID with the ROR id of the organization ROR lists it on, adding that organization's parent as `parentOrganization`, and a Crossref Funder ID the source gave, on any grant RePORTER didn't replace, with its ROR id, so a funder isn't listed under both; drops a grant listed earlier (the same entry, or the same identifier and URL) |
-| 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Replaces values with cached standard terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
-| 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description`, and no taxonomy or no `healthCondition` ² | — | Mines the description, and a record's unindexed `text`, with EXTRACT; keeps mentions that match a UniProt taxon or an ontology term |
+| 3 | [`terms`](terms.py) → `standardize_terms` | `species`, `infectiousAgent` or `healthCondition` ¹ | — | Leaves values flagged `curatedBy`, `fromPMID` or `fromEXTRACT` as they are; replaces the others with cached standard terms; removes the place names in `terms.DROP_LIST_TERMS` from the taxa, and repeated terms; resolves new species through UniProt or text2term; moves taxa between `species` and `infectiousAgent` by classification |
+| 4 | [`descriptions`](descriptions.py) → `augment_from_descriptions` | a `description` or `text`, and no taxonomy or no `healthCondition` ² | — | Sends the description, and a record's unindexed `text`, to the [EXTRACT tagger](#extract-tagger) container: for species when the record has no taxonomy, for diseases when it has no `healthCondition`. Keeps the mentions that match a UniProt taxon or an ontology term |
 | 5 | [`measurement_technique`](measurement_technique.py) → `process_measurement_technique` | `measurementTechnique` | `<source>.csv` † | Replaces repository technique names with curated terms; `DELETE` drops a name; a `Field` column routes a name to `keywords` or another field |
 | 6 | [`nctid`](nctid.py) → `add_nct_measurement_techniques` | `nctid` | `nctid.csv` † | Adds NCIT techniques for the trial's ClinicalTrials.gov study design: intervention model, allocation and masking, or for an observational trial its model, patient registry and time perspective |
 | 7 | [`additional_type`](additional_type.py) → `curate_additional_types` | an `isBasedOn` or `hasPart` entry with `additionalType` | `<source>.tsv` † | Replaces `additionalType` labels with curated terms; `DELETE` removes the label |
 | 8 | [`topic_category`](topic_category.py) → `add_topic_category` | — (every batch) | `<source>.json` † | Adds GPT-assigned topics mapped to EDAM |
 | 9 | [`disambiguating_description`](disambiguating_description.py) → `add_disambiguating_description` | — (every batch) | `<source>.csv` † | Sets the curated summary for the record's `_id` |
 | – | `post_process` (uploader method) | — (every batch) | — | Source-specific; returns the record, or `None` to drop it |
-| 10 | [`mdc`](mdc.py) → `add_data_citations` | `@type` `Dataset` | `mdc` †, `article_ids_doi` ‡ | Adds Make Data Count links: Primary papers to `citation`, Secondary to `citedBy`, and a reuse `interactionStatistic` |
-| 11 | [`lineage`](lineage.py) → `process_lineage` | — (every batch) | — | Sets `_meta.lineage`, a `{taxon, parent_taxon}` pair for each of the record's taxa and their ancestors, for the taxonomy browser |
+| 10 | [`mdc`](mdc.py) → `add_data_citations` | `@type` `Dataset` | `mdc` †, `article_ids_doi` ‡ | Looks up the record's `_id`, `identifier`, `doi`, SRA accession URL and the Zenodo versions in `sameAs`; adds Make Data Count links: Primary papers to `citation`, Secondary to `citedBy`, and a reuse `interactionStatistic` |
+| 11 | [`lineage`](lineage.py) → `process_lineage` | — (every batch) | — | On ² records and bio.tools ComputationalTools, sets `_meta.lineage` for the taxonomy browser: a `{taxon, parent_taxon}` pair for each numeric taxon of the record and its ancestors, `{taxon}` alone for the root or a taxon whose parent is unknown |
 | 12 | [`corrections`](corrections.py) → `apply_corrections` | — (every batch) | — | Adds curated `sourceOrganization` entries, matched by `_id` or funding identifier |
 | 13 | [`catalog_identifier`](catalog_identifier.py) → `add_catalog_identifiers` | `includedInDataCatalog` | `catalog_identifier_lookup.tsv` † | Sets each catalog's `identifier` from its `name` |
 
 † Missing: the stage is skipped for the whole upload. ‡ Not loaded: a batch that needs it fails the upload.<br>
 ¹ Not for a Sample without `additionalType: BioSample` (`common.supports_term_standardization`).<br>
-² Only Dataset, DataCollection, ResourceCatalog, or a BioSample Sample (`common.supports_description_enrichment`).
+² Only Dataset, DataCollection, ResourceCatalog, or a BioSample Sample (`common.supports_description_enrichment`).<br>
+`<source>` is the uploader's `main_source`, or its `name`: ncbi_geo's GSE and GSM uploaders share one set of files.
 
 ## Field ownership
 
@@ -139,10 +141,11 @@ Order rules, from the comment above `STAGES`:
 | Property on an added value | Set by |
 |---|---|
 | `fromPMID: true` | citations: citations with no record entry merged in, grants, PubTator terms the record didn't list; funding keeps it on a PubMed grant it replaces |
-| `fromEXTRACT: true` | descriptions: terms EXTRACT found in the description |
+| `fromEXTRACT: true` | descriptions: terms the EXTRACT tagger found in the description or `text` |
 | `fromNCT: true` | nctid |
 | `fromGPT: true` | topic_category |
 | `fromMDC: true` | mdc: papers and the counter |
+| `isCurated` | `true`: measurement_technique and additional_type terms, and diseases matched in the BioThings ontology APIs (terms, descriptions). `false`: what citations adds, and nctid's terms. Taxa from terms and descriptions: either, by how they were resolved |
 | `originalName` | terms, descriptions, measurement_technique, additional_type: the mention or label a term was resolved from |
 
 A field whose values all carry one of `validate.AUGMENTED_FLAGS` (the five `from*` flags) earns no completeness score. `scores.py`'s augmentable fields with any flagged value are listed in `_meta.required_augmented_fields` / `_meta.recommended_augmented_fields`.
@@ -156,6 +159,7 @@ flowchart LR
         idfiles["PMID / PMCID / DOI files<br/>Europe PMC, NCBI"]
         bq["Make Data Count<br/>BigQuery"]
         apis["external APIs"]
+        tagger["EXTRACT tagger<br/>container on the hub host"]
         sheets["Google Sheets"]
         curators["curators"]
         ghrepo["nde-metadata-corrections<br/>GitHub"]
@@ -180,6 +184,7 @@ flowchart LR
     idfiles -->|"article_ids source"| ai
     bq -->|"mdc source"| mdccol
     apis -->|"answers, stored by the stages"| cachedb
+    tagger -->|"answers, stored by descriptions"| cachedb
     curators --> sheets
     sheets -->|"drive_lookups"| hostfiles
     curators --> hostfiles
@@ -204,10 +209,11 @@ flowchart LR
 - One table per `Cache("<table>")`, with rows `(key PRIMARY KEY, value, updated)`. `value` is JSON, or NULL for a miss: the question was asked and got no answer. `updated` is the write time in epoch seconds.
 - `put_many` stores answers; an answer replaces a miss. `miss_many` records misses; a miss replaces only an expired answer.
 - Expiry is set per table: `Cache("<table>", max_age=…, miss_age=…)`, in seconds, default 365 days for answers and 90 days for misses; `None` never expires. `get_many` and `misses` read only rows within that age, so an older row is asked again. `get_many(keys, any_age=True)` reads answers of any age (the fallback of nctid when ClinicalTrials.gov fails, of funding when RePORTER fails, and of corrections when GitHub gives nothing).
-- `items()` returns answers of any age: `terms` builds its in-memory lookup from them and fetches nothing itself.
+- `items()` returns answers of any age. `terms` builds its in-memory lookup from `pubtator_species_terms` and `health_condition_terms` this way. It never writes them: citations and descriptions do.
 - `normalize=True` (the default) lower-cases and strips keys on write and read.
 - Reads go to the file every time; a row one worker writes is seen by the next read. Exception: `terms` loads `pubtator_species_terms` and `health_condition_terms` into memory once per upload, so it misses rows written later in that upload.
 - One connection per process and thread, WAL journal, 60 s busy timeout. Keep the file on local disk: WAL does not work over a network filesystem.
+- A change to what a stage stores reaches keys already stored only when their rows expire. Delete the table's rows to apply it at once.
 - Read and write errors are logged and read as empty.
 
 | Table | Key | Value | Written by | Read by | Misses, expiry |
@@ -218,7 +224,7 @@ flowchart LR
 | `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | 365 days (`terms` reads every row) |
 | `species_details` | species name ᴺ | UniProt term with lineage and classification | terms, descriptions | terms, descriptions | miss: the name resolved to nothing; asked again after 90 days. Answers 365 days |
 | `taxon_details` | taxon id | UniProt details | descriptions | descriptions | miss: permanent UniProt failure; asked again after 90 days. Answers 365 days |
-| `extract_species`, `extract_disease` | record `_id`, lower-cased, `#` and the first 16 hex digits of the SHA-1 of the text EXTRACT reads, whitespace collapsed | EXTRACT TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: edited text gets a new key |
+| `extract_species`, `extract_disease` | record `_id`, lower-cased, `#` and the first 16 hex digits of the SHA-1 of the text the tagger reads, whitespace collapsed | the [EXTRACT tagger](#extract-tagger)'s TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: edited text gets a new key |
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
 | `health_condition_rejects` | mention ᴺ or ontology id | misses only | descriptions | descriptions | asked again after 90 days |
 | `pubtator_rejects` | MeSH or taxon id + mention ᴺ | misses only: the PubTator term doesn't match the mention | citations | citations | asked again after 90 days |
@@ -247,6 +253,7 @@ Hub sources load these into the Mongo src database. Stages read them through [lo
 | `mdc` | `mdc`, 3rd of the month 12:00 | Make Data Count release table in BigQuery | `_id`: `dataset_key\|publication_doi\|citation_type`; link fields; index on `dataset_key` | mdc | the `mdc` stage is skipped |
 
 - An id listed with different PMIDs has `pmid: null` and a `pmids` list; it resolves to nothing.
+- The `article_ids` and `mdc` uploaders key their documents with `article_ids.normalize_doi`. After changing it, upload both sources again.
 - The `mdc` dumper is disabled unless `MDC_GOOGLE_CREDENTIALS` is set. It dumps the newest release at or after `mdc.MIN_RELEASE`, when that is newer than the last uploaded release.
 - A successful dump queues its source's upload.
 - `lookups.ready(name, wait=0)`: true when the collection holds a document. With `wait`, checks every second for up to `wait` seconds; citations and `article_ids` wait 10 s.
@@ -287,7 +294,7 @@ sequenceDiagram
 | catalog_identifier | [`catalog_identifier_lookup.tsv`](catalog_identifier_lookup.tsv) | TSV: `Catalog Name`, `Identifier` | — (this repo) |
 | corrections | GitHub `NIAID-Data-Ecosystem/nde-metadata-corrections`, `collections_corrections_production` and `_staging` | `<name>_records.txt` (record URLs) + `<name>_correction.json` (`sourceOrganization`, `fundingIdentifiers`, `approved`) | — (index kept for a day in cache.db, `corrections_index`) |
 
-- A missing file skips its stage, with a debug log only. A file missing a column the stage reads fails the upload, except `additional_type`'s `Term Name` and `URL`: without them it maps nothing.
+- A missing file skips its stage, with a debug log only. A file missing a column the stage reads fails the upload, except `additional_type`'s `Term Name` and `URL` (without them it maps nothing) and `measurement_technique`'s `URL` (each row keeps its mapped name, with a warning).
 - `DELETE` in `Manually Mapped Term` (measurement_technique) or `Term Name` (additional_type) removes the value.
 - A measurement_technique row with a blank `URL` maps to its `Manually Mapped Term` with no `url` or `identifier`, and logs a warning naming the row.
 
@@ -318,7 +325,35 @@ flowchart TD
     exists -- no --> skipped
 ```
 
+### EXTRACT tagger
+
+The descriptions stage finds species and diseases in a record's text with JensenLab's tagger, the engine and dictionary behind EXTRACT (tagger.jensenlab.org). The hub runs its own copy: the `nde-extract-tagger` Docker container on the hub host, built from [extract-tagger](../../../../extract-tagger/README.md). The dictionary is in the image, so tagging calls no outside service. The extract-tagger README covers building and running the container, and its extra stop list.
+
+- The stage sends one `POST` to `EXTRACT_URL` (default `http://localhost:8020/GetEntities`) for each record whose text has no stored answer: `document` is the text, `entity_types` is `-2` (species), `-26` (diseases) or both, and `format` is `tsv`. An answer for both types is split by type before it is stored.
+- Answers are kept in `extract_species` and `extract_disease`, keyed by the record's `_id` and a digest of its text, and never expire. A record is sent again only when its text changes.
+- A change to the tagger, such as a new dictionary or stop-list entries, reaches only texts that have no stored answer yet. To tag stored records again, delete their rows from both tables while no upload runs, e.g. by `updated` to redo what one version of the tagger answered.
+- When the tagger doesn't answer (it is stopped, or loading its dictionary for about 40 s after it starts), times out (5 s to connect, 60 s to answer) or answers 5xx, the stage tries 4 times, 1, 2 and 4 s apart. Then it skips the record and stores a miss, asked again after an hour. Another HTTP error skips the record at once, the same way.
+- Three records in a row that fail all 4 attempts open a circuit in that worker: its records are skipped, and nothing is stored, for 5 minutes or until its next upload starts. Start the tagger, and wait for `healthy` in `docker ps`, before starting uploads. Don't replace it while uploads run.
+- Two lists remove wrong names. The tagger's `extra_stop.tsv` stops names that EXTRACT itself leaves untagged. The stage's `BASIC_DROP_LIST` and `ADVANCED_DROP_RULES` drop names that both get wrong for NDE's records, such as place names.
+- Each batch logs `EXTRACT: docs=… cache_hits=… api_calls=… circuit_skips=…`. `api_calls` counts requests to the tagger.
+
+```mermaid
+flowchart TD
+    rec["record text, and the types<br/>the record lacks"] --> stored{"answer in extract_species<br/>or extract_disease?"}
+    stored -- yes --> names["drop lists; keep names the text<br/>contains as whole words"]
+    stored -- no --> missed{"miss stored in<br/>the last hour?"}
+    missed -- yes --> skip["record skipped"]
+    missed -- no --> circuit{"circuit open<br/>in this worker?"}
+    circuit -- yes --> skip
+    circuit -- no --> post["POST to EXTRACT_URL<br/>up to 4 attempts"]
+    post -- answer --> keep["store the answer"] --> names
+    post -- "no answer, timeout or 5xx" --> miss["store a miss<br/>3 in a row: circuit open 5 min"] --> skip
+    names --> resolve["match a UniProt taxon<br/>or an ontology term"] --> added["added with fromEXTRACT"]
+```
+
 ### External services
+
+The [EXTRACT tagger](#extract-tagger) runs on the hub host and isn't listed here.
 
 | Service | Endpoint | Used by | Answers kept in | Setting |
 |---|---|---|---|---|
@@ -329,9 +364,8 @@ flowchart TD
 | Crossref funders | `api.crossref.org/funders` | funding, citations | `crossref_funders` | `NDE_CONTACT_EMAIL` as `mailto` and in the User-Agent |
 | ROR | `api.ror.org/v2/organizations` | funding, citations | `crossref_funders`, `ror_funder_ids` | — |
 | NIH RePORTER | `api.reporter.nih.gov/v2/projects/search` | funding | `nih_grants` | — |
-| UniProt taxonomy | `rest.uniprot.org/taxonomy/<id>` | terms, descriptions, citations, dde | `species_details`, `taxon_details`, `pubtator_species_terms` | — |
-| BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects`, `pubtator_rejects` | `NDE_CONTACT_EMAIL` in the User-Agent |
-| EXTRACT's tagger, our own copy ([extract-tagger](../../../../extract-tagger/README.md)) | `GetEntities` | descriptions | `extract_species`, `extract_disease` | `EXTRACT_URL` |
+| UniProt taxonomy | `rest.uniprot.org/taxonomy/<id>` | terms, descriptions, citations, dde | `species_details`, `taxon_details`, `pubtator_species_terms`; dde: in-process only | — |
+| BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects`, `pubtator_rejects`; dde: in-process only | `NDE_CONTACT_EMAIL` in the User-Agent |
 | MyTaxon, through `biothings_client` | taxon client | lineage | `taxon_lineage`, `taxon_parent` | — |
 | ClinicalTrials.gov API v2 | `clinicaltrials.gov/api/v2/studies` | nctid; `clinical_trials` (vivli) | `trial_designs` (nctid only) | — |
 | EBI OLS4 | `www.ebi.ac.uk/ols4/api/terms` | nctid (NCIT names), measurement_technique (term labels), through `common.ols_label` | `ols_labels` | — |
@@ -361,7 +395,7 @@ flowchart TD
 | Setting on the uploader | Effect | Used by |
 |---|---|---|
 | `skip_stages = ("descriptions",)` | the listed stages don't run; an unknown name raises `ValueError` | gxa |
-| `post_process(self, doc)` | runs after stage 9, before the first active of `mdc`, `lineage`, `corrections`; return the record, or `None` to drop it | bei, biosample, covid_radx, pdb |
+| `post_process(self, doc)` | runs after stage 9, before the first active of `mdc`, `lineage`, `corrections`; return the record, or `None` to drop it | bei, biosample, clinepidb, covid_radx, dbgap, pdb |
 | its own `load_data`, decorated `@nde_upload_wrapper` | parses the records before the pipeline | biostudies, dde, figshare, immunespace, ncbi_geo, qiita, vivli, zenodo |
 
 Helpers that uploaders call directly, outside the stages:
@@ -381,16 +415,16 @@ Settings that utils and the lookup sources read from `config` ([config.py](../co
 
 | Setting | Used by | Default |
 |---|---|---|
-| `GEO_EMAIL`, `GEO_API_KEY` | citations, mdc: NCBI E-utilities email and key; Crossref `mailto` | none: set them in `config_local.py`. `mdc` imports them, and `Stage.available()` imports `mdc` at the start of every upload that doesn't skip it, so without them those uploads fail |
-| `token` | corrections: GitHub API token | none: set it in `config_local.py`; corrections imports it |
+| `GEO_EMAIL`, `GEO_API_KEY` | citations, mdc: NCBI E-utilities email and key; Crossref `mailto` | none: set them in `config_local.py`. citations and mdc import them, and `Stage.available()` imports each stage's module at the start of an upload, so without them every upload fails unless it skips both stages |
+| `token` | corrections: GitHub API token | none: set it in `config_local.py`. corrections imports it, so without it every upload fails unless it skips corrections |
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | drive_lookups: service-account key file | `None`: Sheets sync off |
 | `LOOKUP_SPREADSHEETS` | drive_lookups: spreadsheet id per stage, keys `measurement_technique`, `nctid`, `disambiguating_description` | `{}`: Sheets sync off |
 | `MDC_GOOGLE_CREDENTIALS` | `mdc` dumper: service-account key file for BigQuery | `None`: dumper disabled |
 | `DATA_ARCHIVE_ROOT` | every source's dump folders, lookup sources included | `/data/nde-hub/datasources` |
 | `NDE_CONTACT_EMAIL` | `common.USER_AGENT`, sent to Crossref funders and the BioThings ontology APIs, and funding's Crossref `mailto` (polite pool): a project address API operators can write to | `None`: the User-Agent names the project and its URL only, and no `mailto` is sent |
-| `EXTRACT_URL` | descriptions: the `GetEntities` endpoint of our copy of EXTRACT's tagger ([extract-tagger](../../../../extract-tagger/README.md)). tagger.jensenlab.org answers the same requests, but refuses the hub's volume (403s from about 3 requests a second) and texts over about 20 KB | `http://localhost:8020/GetEntities` |
+| `EXTRACT_URL` | descriptions: the `GetEntities` endpoint of the [EXTRACT tagger](#extract-tagger) container. A hub that runs in a container reaches the tagger by its container name instead ([extract-tagger](../../../../extract-tagger/README.md)). tagger.jensenlab.org answers the same requests, but refuses the hub's volume (403s from about 3 requests a second) and texts over about 20 KB | `http://localhost:8020/GetEntities` |
 
-Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`.
+Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`. They are fixed: they don't follow `DATA_FOLDER`. `nctid.CSV_FILE` is under `/nvme`, not `/data`.
 
 ## Module map
 
@@ -454,16 +488,13 @@ flowchart LR
     corrections --> cache
     common --> cache
     mdc --> cache
-    drive_lookups -.-> measurement_technique
-    drive_lookups -.-> nctid
-    drive_lookups -.-> disambiguating_description
     dde --> terms
 ```
 
 ## Adding a stage
 
 1. Write `utils/<name>.py` with an entry point that takes `(docs, source)`, the batch and the source name, and returns or yields the records. The module may also define:
-   - `lookup_file(source)`: the path of its curated file. The stage is skipped for the upload when the file is missing.
+   - `lookup_file(source)`: the path of its curated file. The stage is skipped for the upload when the file is missing. For a file curated in a Google Sheet, add the stage to `drive_lookups._spec`, its required columns to `drive_lookups.REQUIRED_COLUMNS`, and its sheet to `LOOKUP_SPREADSHEETS`.
    - `COLLECTION`: the name of its lookup collection. The stage is skipped for the upload while the collection is empty.
    - `reset_caches()`: clears the module's in-process caches at the start of each upload.
 2. Add a `Stage("<name>", "<entry point>", ...)` to `STAGES` in `pipeline.py`, after the stages whose output it reads and before those that read its output:

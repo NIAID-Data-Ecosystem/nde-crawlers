@@ -3,9 +3,10 @@
 Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
 Descriptions go to EXTRACT's tagger: JensenLab's tagger and dictionary, run by
-us (`extract-tagger/` in the repo, at `EXTRACT_URL`). Its response is cached
-(`cache.Cache`) per record id, so only records seen for the first time cost a
-request. Connection errors, timeouts and 5xx are retried 4 times. A request that
+us in a Docker container on the hub host (`extract-tagger/` in the repo, at
+`EXTRACT_URL`), so no outside service is called. Its response is cached
+(`cache.Cache`) per record id and text, so only new or edited text costs a
+request. Connection errors, timeouts and 5xx get 4 attempts in all. A request that
 still fails is cached briefly, and three of those in a row pause EXTRACT in that
 worker for five minutes, or until the next upload starts: its records are
 skipped meanwhile. The tagged names are then
@@ -307,7 +308,7 @@ def filter_species_by_advanced_rules(species_mapping, species_list):
 # The EXTRACT tagger
 # ---------------------------------------------------------------------------
 def _entity_types_param(entity_types):
-    """Format one or more EXTRACT entity type codes for the API."""
+    """Format one or more EXTRACT entity type codes for the tagger."""
     if isinstance(entity_types, str):
         return entity_types
     return " ".join(entity_types)
