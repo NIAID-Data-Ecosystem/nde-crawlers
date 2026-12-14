@@ -325,7 +325,8 @@ def _instrument_term(value):
     if not (term := _sdrf_term(value)):
         return None
     instrument = {"@type": "DefinedTerm", "name": term["name"]}
-    if str(term.get("identifier") or "").startswith("MS:"):
+    # "url" is missing when the accession has no number ("AC=MS:").
+    if str(term.get("identifier") or "").startswith("MS:") and "url" in term:
         instrument["identifier"] = term["identifier"]
         instrument["url"] = term["url"]
     return instrument
