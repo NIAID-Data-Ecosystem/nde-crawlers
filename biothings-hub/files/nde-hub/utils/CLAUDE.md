@@ -29,9 +29,10 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
 | UniProt | error | the mention is skipped, or the value kept unresolved |
 | BioThings ontology APIs | network error, or no JSON after 7 tries | nothing cached for the mention: descriptions skips it, citations uses the MeSH term, dde keeps the term as given |
-| EXTRACT | a request fails: connection errors, timeouts, 403, 429 and 5xx after 4 attempts (403 and 429 wait 5, 10, 20 s, or `Retry-After`); other HTTP errors at once | record skipped; asked again after 1 hour. A 403 or 429 warning gives `server`, `cf-ray`, `cf-mitigated`, `retry-after` and the start of the body |
+| EXTRACT | 403 or 429 | every worker waits (5, 10, 20 … s, at most 5 minutes at a time, or `Retry-After`) and the request is asked again: `all workers wait`. Each warning gives `server`, `cf-ray`, `cf-mitigated`, `retry-after` and the start of the body |
+| EXTRACT | a request fails: connection errors, timeouts and 5xx after 4 attempts (1, 2, 4 s apart); 403 or 429 after 30 minutes of waiting (`giving up`); other HTTP errors at once | record skipped; asked again after 1 hour |
 | EXTRACT | 3 requests in a row fail that way | circuit open for 5 minutes in that worker: records skipped, nothing stored. Closed again when the next upload starts |
-| EXTRACT | `extract_rate.lock` next to cache.db can't be opened | requests not paced across workers; one warning per worker (`EXTRACT rate limit off`) |
+| EXTRACT | `extract_rate.lock` next to cache.db can't be opened | requests not paced across workers, and a worker's waits after a 403 or 429 hold back only itself; one warning per worker (`EXTRACT rate limit off`) |
 | Crossref funders | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts (honouring `Retry-After`); other HTTP errors at once | funder kept by name, not stored |
 | ROR | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | funder kept with its Crossref Funder ID, as is a Crossref Funder ID the source gave; not stored |
 | NIH RePORTER (funding) | a request fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | the batch's grants not yet answered: cached grants used whatever their age, otherwise left as they are; nothing stored for them |
