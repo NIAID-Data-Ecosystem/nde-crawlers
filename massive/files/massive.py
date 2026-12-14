@@ -40,8 +40,12 @@ UPDATE_KNOWN_PAGE_LIMIT = int(os.getenv("MASSIVE_UPDATE_KNOWN_PAGE_LIMIT", "1"))
 FETCH_HISTORY = os.getenv("MASSIVE_FETCH_HISTORY", "true").casefold() in {"1", "true", "yes", "y"}
 HISTORY_URL = f"{BASE_URL}/MassiveServlet"
 HISTORY_CACHE_PATH = os.getenv("MASSIVE_HISTORY_CACHE", "/cache/massive_history.json")
-# MassIVE answers 429 to bursts, so history requests are paced.
-HISTORY_SLEEP = float(os.getenv("MASSIVE_HISTORY_SLEEP", "1.0"))
+# MassIVE refuses a client for about a minute (429, without a Retry-After) once it has sent some
+# 30 requests in a minute, so history requests are spaced to stay under that.
+HISTORY_SLEEP = float(os.getenv("MASSIVE_HISTORY_SLEEP", "2.0"))
+# A refused history request is asked again after this many seconds, up to this many times.
+HISTORY_REFUSED_WAIT = 65
+HISTORY_REFUSED_RETRIES = 5
 HISTORY_HEADERS = {"Accept": "application/json", "User-Agent": "NDE-MassIVE-crawler/1.0"}
 # Listing fields that change when a dataset is updated: a dataset's cached history is read
 # again only when one of them changes.
@@ -83,8 +87,8 @@ DATASET_TYPE_TOPICS = {
     "lipidomics": ("Lipidomics", "topic_0153"),
 }
 
-# Set when MassIVE still answers 429 after the session's retries: the rest of the
-# run skips dataset-page lookups instead of waiting out the rate limit on each one.
+# Set when MassIVE still answers 429 after the retries: the rest of the run skips
+# those lookups instead of waiting out the rate limit on each one.
 _html_details_paused = False
 _history_paused = False
 # The dates last read from each dataset's history; they stand in when the history can't be read.
@@ -302,13 +306,17 @@ def get_history_dates(item):
     if cached.get("signature") == signature or _history_paused:
         return dates
     try:
-        # No retries: on 429 the session's would wait minutes per dataset.
-        response = requests.get(
-            HISTORY_URL,
-            params={"function": "massivehistory", "massiveid": dataset_id},
-            headers=HISTORY_HEADERS,
-            timeout=30,
-        )
+        for attempt in range(HISTORY_REFUSED_RETRIES + 1):
+            response = requests.get(
+                HISTORY_URL,
+                params={"function": "massivehistory", "massiveid": dataset_id},
+                headers=HISTORY_HEADERS,
+                timeout=30,
+            )
+            if response.status_code != 429 or attempt == HISTORY_REFUSED_RETRIES:
+                break
+            logger.info("MassIVE refused the history of %s, asking again in %s s", dataset_id, HISTORY_REFUSED_WAIT)
+            time.sleep(HISTORY_REFUSED_WAIT)
         response.raise_for_status()
         dates = _history_dates(response.json())
     except (requests.exceptions.RequestException, ValueError) as e:
