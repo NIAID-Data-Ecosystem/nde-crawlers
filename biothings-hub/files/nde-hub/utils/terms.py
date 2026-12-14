@@ -648,6 +648,8 @@ def _apply_resolved_species(doc, resolved):
         doc.pop("species", None)
     if new_infectious_agents:
         doc["infectiousAgent"] = new_infectious_agents
+    else:
+        doc.pop("infectiousAgent", None)
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +747,8 @@ def standardize_doc_terms(doc, hc_dict, species_dict):
         doc.pop("species", None)
     if infectious_agents := _dedupe_by_identifier(infectious_agents):
         doc["infectiousAgent"] = infectious_agents
+    else:
+        doc.pop("infectiousAgent", None)
 
     return doc
 
