@@ -53,6 +53,7 @@ settings on the uploader change the pipeline:
 """
 
 import functools
+import hashlib
 import importlib
 import os
 import time
@@ -208,16 +209,23 @@ def _field_values(doc, field):
 
 
 def _value_key(value):
+    """A 16-byte digest of `value`'s JSON form: equal values get equal keys.
+
+    Not the JSON itself: orjson's result keeps its whole output buffer (4 KB or
+    more with orjson 3.13, whatever the length), and a batch holds a key for
+    every tracked value twice (ncbi_sra: about 500,000, 2 GB per snapshot).
+    """
     try:
-        return orjson.dumps(value, option=_VALUE_KEY_OPTIONS, default=repr)
+        text = orjson.dumps(value, option=_VALUE_KEY_OPTIONS, default=repr)
     except TypeError:  # orjson.JSONEncodeError, e.g. an integer beyond 64 bits
-        return repr(value)
+        return hashlib.blake2b(repr(value).encode(), digest_size=16, person=b"repr").digest()
+    return hashlib.blake2b(text, digest_size=16).digest()
 
 
 def _snapshot_docs(docs, fields, *, keyed):
     """Each document's values for `fields`, by record.
 
-    A keyed snapshot holds every value's JSON form instead of the value: it
+    A keyed snapshot holds a digest of every value's JSON form instead of the value: it
     survives a stage editing the documents in place, and the values can be
     diffed. Unkeyed snapshots are only for batches no stage will touch.
     """
