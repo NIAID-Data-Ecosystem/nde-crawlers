@@ -154,11 +154,17 @@ class LINCS:
                 document.setdefault("measurementTechnique", []).append({"@type": "DefinedTerm", "name": assay_format})
 
             if "size" in document:
-                # One byte count per data-level package, as a string; some are "0" or "00".
-                sizes = [int(size or 0) for size in document.pop("size")]
-                distribution = [
-                    {"@type": "DataDownload", "contentSize": format_size(size)} for size in sizes if size > 0
-                ]
+                # One byte count per data-level package, as a string; some are "0" or "00". A lone value may
+                # stand in for the list, and one that is not a number (null, "") is skipped.
+                sizes = document.pop("size")
+                distribution = []
+                for size in sizes if isinstance(sizes, list) else [sizes]:
+                    try:
+                        size = int(float(size))
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if size > 0:
+                        distribution.append({"@type": "DataDownload", "contentSize": format_size(size)})
                 if distribution:
                     document["distribution"] = distribution if len(distribution) > 1 else distribution[0]
 
