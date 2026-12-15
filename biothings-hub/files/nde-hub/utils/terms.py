@@ -26,7 +26,6 @@ their UniProt lineage.
 import datetime
 import json
 import re
-import time
 from collections import Counter
 from itertools import batched
 from urllib.parse import quote
@@ -35,7 +34,7 @@ import requests
 from config import logger
 
 from .cache import Cache
-from .common import USER_AGENT, _retry_after, as_list, dict_entries, request, request_json
+from .common import USER_AGENT, as_list, dict_entries, request, request_json
 from .taxonomy import classify_from_lineage
 from .term_matching import term_labels
 
@@ -403,38 +402,14 @@ def normalize_taxon_id(identifier):
     return last_part if last_part.isdigit() else None
 
 
-def fetch_taxon(original_name, identifier, classify=classify_from_lineage, max_retries=3):
-    """Build a DefinedTerm for a taxon from its UniProt taxonomy entry.
+def _taxon_term(original_name, taxon_id, species_info, classify=classify_from_lineage):
+    """A DefinedTerm for a taxon from its UniProt taxonomy entry.
 
     Provenance is the caller's to stamp: this sets no `isCurated`, `curatedBy` or
     `fromEXTRACT`, and leaves `classification` unset when UniProt reports no
     lineage. `lineage` is included so callers can filter on it; drop it before
     the term reaches a record.
-
-    Raises ValueError for an identifier that isn't a numeric NCBI taxon id, since
-    UniProt taxonomy would reject it anyway.
     """
-    taxon_id = normalize_taxon_id(identifier)
-    if not taxon_id:
-        raise ValueError(f"Invalid NCBI Taxonomy ID: {identifier}")
-
-    for attempt in range(max_retries):
-        response = _UNIPROT_SESSION.get(f"https://rest.uniprot.org/taxonomy/{taxon_id}", timeout=30)
-        if response.status_code == 429:
-            retry_after = _retry_after(response, 2**attempt)
-            logger.warning("UniProt 429 for %s, retrying in %ss", taxon_id, retry_after)
-            time.sleep(retry_after)
-            continue
-        response.raise_for_status()
-        break
-    else:
-        raise requests.exceptions.HTTPError(f"UniProt rate limit exceeded after {max_retries} retries for {taxon_id}")
-
-    return _taxon_term(original_name, taxon_id, response.json(), classify)
-
-
-def _taxon_term(original_name, taxon_id, species_info, classify=classify_from_lineage):
-    """The DefinedTerm `fetch_taxon` returns, from a UniProt taxonomy entry."""
     standard_dict = {
         "@type": "DefinedTerm",
         "identifier": taxon_id,
@@ -469,10 +444,11 @@ def _uniprot_entries(taxon_ids):
 def taxon_details(taxon_ids, follow_merged=True):
     """({taxon id: UniProt details}, the ids UniProt doesn't have) for `taxon_ids`, from `TAXON_DETAILS` or UniProt.
 
-    The details are the term of `fetch_taxon`, not curated and without an
-    `originalName`. A taxon merged into another has that taxon's details,
-    with its id. The taxa of a request that fails, for instance on a rate
-    limit, are in neither and aren't stored, so the next batch asks again.
+    The details are the term of `_taxon_term`, not curated, without an
+    `originalName`, and an infectiousAgent when UniProt gives no lineage to
+    classify from. A taxon merged into another has that taxon's details, with
+    its id. The taxa of a request that fails, for instance on a rate limit,
+    are in neither and aren't stored, so the next batch asks again.
     """
     taxon_ids = set(taxon_ids)
     absent = TAXON_DETAILS.misses(taxon_ids)
@@ -519,15 +495,25 @@ def taxon_details(taxon_ids, follow_merged=True):
 def get_species_details(original_name, identifier):
     """Standardize a species from UniProt, curated by PubTator.
 
-    Used when a PubTator annotation supplies the taxon id.
+    Used when a PubTator annotation supplies the taxon id. Raises ValueError
+    for an identifier that isn't a numeric NCBI taxon id, and LookupError when
+    UniProt doesn't have the taxon or couldn't be asked.
     """
     logger.debug("Getting details for %s", original_name)
     if should_filter_term(original_name, identifier):
         logger.debug("Skipping %s: filtered by drop list", original_name)
         return None
 
-    term = fetch_taxon(original_name, identifier)
-    term.pop("lineage", None)
+    taxon_id = normalize_taxon_id(identifier)
+    if not taxon_id:
+        raise ValueError(f"Invalid NCBI Taxonomy ID: {identifier}")
+    details, _ = taxon_details([taxon_id])
+    if taxon_id not in details:
+        raise LookupError(f"No UniProt details for taxon {taxon_id}")
+    term = dict(details[taxon_id], originalName=original_name)
+    if not term.pop("lineage", None):
+        # Nothing to classify from: the caller files the term itself.
+        term.pop("classification", None)
     term["isCurated"] = True
     term["curatedBy"] = {
         "@type": "SoftwareApplication",

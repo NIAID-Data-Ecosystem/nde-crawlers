@@ -223,7 +223,7 @@ flowchart LR
 | `pubtator_species_terms` | mention ᴺ | species term | citations | citations, terms | 365 days (`terms` reads every row) |
 | `health_condition_terms` | mention ᴺ or ontology id | condition term | citations, descriptions | citations, terms, descriptions | 365 days (`terms` reads every row) |
 | `species_details` | species name ᴺ | UniProt term with lineage and classification | descriptions; terms until it stored by taxon id, also with text2term's closest match to a name | descriptions, when the term matches the mention; terms, as the taxon a name was resolved to before, kept when its own names bear the name out, and as the details of a taxon | misses no longer read. Answers 365 days |
-| `taxon_details` | taxon id | UniProt details; for a taxon merged into another, that taxon's | `terms.taxon_details` (terms, descriptions) | same | miss: UniProt doesn't have the id; asked again after 90 days. Answers 365 days |
+| `taxon_details` | taxon id | UniProt details; for a taxon merged into another, that taxon's | `terms.taxon_details` (terms, descriptions, citations, dde) | same | miss: UniProt doesn't have the id; asked again after 90 days. Answers 365 days |
 | `taxon_names` | species name ᴺ, single spaces | the id of the taxon the name stands for, and the part of the name that is the taxon's name | terms | terms | miss: the name stands for no taxon, or for several; asked again after 90 days. Answers 365 days |
 | `extract_species`, `extract_disease` | record `_id`, lower-cased, `#` and the first 16 hex digits of the SHA-1 of the text the tagger reads, whitespace collapsed | the [EXTRACT tagger](#extract-tagger)'s TSV response | descriptions | descriptions | miss: failed request; asked again after 1 hour. Answers never expire: edited text gets a new key |
 | `description_species_rejects` | mention + candidate taxon ids | misses only | descriptions | descriptions | asked again after 90 days |
@@ -365,7 +365,7 @@ The [EXTRACT tagger](#extract-tagger) runs on the hub host and isn't listed here
 | Crossref funders | `api.crossref.org/funders` | funding, citations | `crossref_funders` | `NDE_CONTACT_EMAIL` as `mailto` and in the User-Agent |
 | ROR | `api.ror.org/v2/organizations` | funding, citations | `crossref_funders`, `ror_funder_ids` | — |
 | NIH RePORTER | `api.reporter.nih.gov/v2/projects/search` | funding | `nih_grants` | — |
-| UniProt taxonomy | `rest.uniprot.org/taxonomy/taxonIds/<ids>`, 500 taxa a request, through `terms.taxon_details` (terms, descriptions); `rest.uniprot.org/taxonomy/<id>` (citations, dde) | terms, descriptions, citations, dde | `taxon_details`, `species_details`, `pubtator_species_terms`; dde: in-process only | `NDE_CONTACT_EMAIL` in the User-Agent |
+| UniProt taxonomy | `rest.uniprot.org/taxonomy/taxonIds/<ids>`, 500 taxa a request, through `terms.taxon_details` | terms, descriptions, citations, dde | `taxon_details`, `species_details`, `pubtator_species_terms`; dde: in-process only | `NDE_CONTACT_EMAIL` in the User-Agent |
 | BioThings ontology APIs (MONDO, HPO, DOID, NCIT), through `terms.query_condition` | `biothings.transltr.io` | citations, descriptions, dde | `health_condition_terms`, `health_condition_rejects`, `pubtator_rejects`; dde: in-process only | `NDE_CONTACT_EMAIL` in the User-Agent |
 | MyTaxon, through `biothings_client` | taxon client | lineage | `taxon_lineage`, `taxon_parent` | — |
 | MyTaxon query | `t.biothings.io/v1/query` | terms (the taxon NCBI Taxonomy lists under a species name) | `taxon_names` | `NDE_CONTACT_EMAIL` in the User-Agent |

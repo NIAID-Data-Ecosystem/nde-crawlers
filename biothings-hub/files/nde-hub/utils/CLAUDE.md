@@ -27,9 +27,8 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | cache.db | read or write error | logged; read as empty |
 | PubMed EFetch | fails 7 times, 30 s apart | upload fails |
 | MeSH names (E-utilities) | fails 7 times, 5 s apart | the batch's MeSH-only diseases are skipped |
-| UniProt (terms, descriptions) | a request for up to 500 taxa fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | logged; nothing stored for those taxa, which are asked again in the next batch. Until then terms keeps the entry as given, without resolving it by its name, and descriptions skips the mention |
-| UniProt (terms) | UniProt doesn't have a taxon id a record gives, or the taxon is deleted | stored; the entry is resolved by its name instead |
-| UniProt (citations, dde) | error | the mention is skipped, or the value kept unresolved |
+| UniProt | a request for up to 500 taxa fails: connection errors, timeouts, 429 and 5xx after 5 attempts; other HTTP errors at once | logged; nothing stored for those taxa, which are asked again in the next batch. Until then terms keeps the entry as given, without resolving it by its name; descriptions and citations skip the mention; dde keeps the term as given |
+| UniProt | it doesn't have a taxon id, or the taxon is deleted | stored. terms resolves the entry by its name instead; descriptions and citations skip the mention; dde keeps the term as given |
 | BioThings ontology APIs | network error, or no JSON after 7 tries | nothing cached for the mention: descriptions skips it, citations uses the MeSH term, dde keeps the term as given |
 | EXTRACT | a request fails: connection errors (nothing answers at `EXTRACT_URL`: the tagger is down, or loading its dictionary for about 40 s after it starts), timeouts and 5xx after 4 attempts (1, 2, 4 s apart); other HTTP errors at once | record skipped; asked again after 1 hour |
 | EXTRACT | 3 requests in a row fail all 4 attempts (another HTTP error doesn't count) | circuit open for 5 minutes in that worker: records skipped, nothing stored. Closed again when the next upload starts |
