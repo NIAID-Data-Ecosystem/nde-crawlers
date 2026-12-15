@@ -932,10 +932,9 @@ def _load_candidate_taxa(identifiers):
 def _resolve_missing_species(missing_terms, candidate_identifiers=None):
     """Resolve EXTRACT mentions from its candidate taxon ids.
 
-    Description enrichment intentionally does not fall back to text2term. In a
+    Description enrichment deliberately doesn't fall back to text2term: in a
     six-hour production sample, rebuilding text2term's NCBITaxon TF-IDF index
-    Deliberately no text2term fallback: in a production sample it cost ~2.9 hours
-    of index rebuilds for 3 safe mappings out of 6,686 terms. EXTRACT already
+    took ~2.9 hours for 3 safe mappings out of 6,686 terms. EXTRACT already
     supplies candidate taxon ids.
     """
     candidate_identifiers = candidate_identifiers or {}
