@@ -693,7 +693,7 @@ def _filter_species_terms_for_ancestors(species_mapping, species_list, lineage_i
         scientific_name = details["name"].lower()
         for other_species in species_list:
             other_details = species_mapping.get(other_species.lower())
-            if not other_details:
+            if not other_details or other_details["name"].lower() == scientific_name:
                 continue
             if other_species != species and scientific_name in lineage_info.get(other_details["name"].lower(), set()):
                 to_remove.add(scientific_name)
