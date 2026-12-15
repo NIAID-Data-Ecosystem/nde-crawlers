@@ -65,7 +65,14 @@ import orjson
 from config import logger
 
 from .common import as_list, dict_entries, supports_description_enrichment, supports_term_standardization
-from .validate import add_date, add_metadata_score, check_schema, clean_description, drop_placeholder_terms
+from .validate import (
+    TERM_FIELDS,
+    add_date,
+    add_metadata_score,
+    check_schema,
+    clean_description,
+    drop_placeholder_terms,
+)
 
 DEFAULT_BATCH_SIZE = 10_000
 MONGO_DOC_SIZE_LIMIT = 16 * 1024 * 1024
@@ -557,6 +564,9 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
             for doc in batch:
                 # Before the stages: EXTRACT reads, and its cache key hashes, the description as stored.
                 clean_description(doc)
+                # Before terms looks the source's terms up, which would make "not specified" a
+                # condition ("Undifferentiated Sex") and "unknown" a taxon ("unidentified").
+                drop_placeholder_terms(doc, fields=TERM_FIELDS)
             source_state = _snapshot_docs(batch, summary_fields, keyed=True)
             for stage in stages:
                 applied = stage.applies(batch)

@@ -52,7 +52,7 @@ flowchart LR
 1. Picks the active stages. A stage is left out when it is in the uploader's `skip_stages`, or when `Stage.available()` finds its lookup data missing: no lookup file after the [Sheets refresh](#curated-lookup-files), or an empty lookup collection.
 2. Calls each active stage's `reset()`, which clears that module's in-process caches. Caches with no reset (`topic_category.load_topics`, the corrections index, and the term labels measurement_technique fetches, a failed fetch included) last as long as the BioThings worker process, which also runs later uploads.
 3. Inserts the uploader's `post_process` before the first active stage of `mdc`, `lineage` and `corrections`, or at the end when none is active.
-4. Drops records whose `_id` is missing, not a string, or blank (a warning for each of the first 10, then the count). For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored; then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
+4. Drops records whose `_id` is missing, not a string, or blank (a warning for each of the first 10, then the count). For each batch of 10,000 records, runs `validate.clean_description` on each record (joins a list description, strips HTML), so the descriptions stage reads the description as it is stored, and `validate.drop_placeholder_terms` on `species`, `infectiousAgent` and `healthCondition`, so terms' lookups can't make a term of a placeholder ("not specified" was the condition "Undifferentiated Sex", "unknown" the taxon "unidentified"); then runs each active stage whose `applies(batch)` is true: any record in the batch needs it. `terms`, `descriptions` and `mdc` then pass only their eligible records to their module.
 5. Runs `finalize` on each record and yields it.
 6. Logs statistics in a `finally` block, so a failed upload logs them too.
 
@@ -131,7 +131,7 @@ Order rules, from the comment above `STAGES`:
 | `sourceOrganization` | corrections | entries appended, with `correctionApproved` |
 | `includedInDataCatalog` | catalog_identifier | `identifier` overwritten |
 | `date`, `dateModified` | finalize: `add_date` | see [Finalize](#finalize) |
-| term fields, `spatialCoverage` | finalize: `drop_placeholder_terms` | placeholder entries removed; a `spatialCoverage` entry with `geo`, `identifier` or `alternateName` loses only its `name` |
+| term fields, `spatialCoverage` | `drop_placeholder_terms`: on the term fields before the stages, on all in finalize | placeholder entries removed; a `spatialCoverage` entry with `geo`, `identifier` or `alternateName` loses only its `name` |
 | `_meta.completeness`, `_meta.*_fields` | finalize: `add_metadata_score` | set |
 | `description` | `clean_description`, before the stages | lists joined, HTML stripped; `<br>` and a closing block tag (`p`, `div`, `h1`–`h6`, `li`, table cells, …) become line breaks |
 | `_id` | finalize | casefolded |
@@ -384,7 +384,7 @@ The [EXTRACT tagger](#extract-tagger) runs on the hub host and isn't listed here
 `pipeline.finalize(doc)`, on every record, in order:
 
 1. `validate.add_date`: sets `date` to the latest of `date`, `dateCreated`, `dateModified`, `datePublished` and `distribution[].dateModified`, ignoring future dates; removes `date` when there are none. `YYYY` and `YYYY-MM` values stay as they are. Fills a missing `dateModified` from `distribution`.
-2. `validate.drop_placeholder_terms`: removes entries named like `unknown`, `n/a` or `not specified` from `species`, `infectiousAgent`, `healthCondition`, `measurementTechnique` and `spatialCoverage` (a `spatialCoverage` entry with `geo`, `identifier` or `alternateName` loses only its `name`); removes a field left empty.
+2. `validate.drop_placeholder_terms`: removes entries named like `unknown`, `n/a` or `not specified` from `species`, `infectiousAgent`, `healthCondition`, `measurementTechnique` and `spatialCoverage` (a `spatialCoverage` entry with `geo`, `identifier` or `alternateName` loses only its `name`), and `species` and `infectiousAgent` entries for a taxon that names no organism (`taxonomy.PLACEHOLDER_TAXA`: root, cellular organisms, unidentified, unclassified sequences, other sequences), whether the source gave it, a lookup made it from a word such as "biota", or EXTRACT tagged one; removes a field left empty. The same runs on the term fields before the stages.
 3. `validate.add_metadata_score`: writes `_meta.completeness` and the `_meta.*_fields` lists, from the required and recommended fields in [scores.py](../scores.py) for the record's `@type`.
 4. `validate.check_schema`: collects every issue, then raises one `AssertionError`. Checks `_id`, `@type` and `url`; `includedInDataCatalog`, each item with `archivedAt`; the `@type` of nested objects (`author`, `funding`, `citation`, the term fields, …), accepting subtypes; `conditionsOfAccess` and a Sample's `creativeWorkStatus` against their allowed values; no `version`.
 5. Casefolds `_id`.

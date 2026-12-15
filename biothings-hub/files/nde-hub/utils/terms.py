@@ -35,7 +35,7 @@ from config import logger
 
 from .cache import Cache
 from .common import USER_AGENT, as_list, dict_entries, request, request_json
-from .taxonomy import classify_from_lineage
+from .taxonomy import PLACEHOLDER_TAXA, classify_from_lineage
 from .term_matching import term_labels
 
 _TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
@@ -105,9 +105,6 @@ _MYTAXON_CHUNK_SIZE = 1000
 _MYTAXON_HITS = 30
 _MYTAXON_MAX_HITS = 1000
 _MYTAXON_MAX_HITS_CHUNK_SIZE = 50
-# NCBI's entries for records without an organism: root ("all"), cellular organisms, unidentified
-# ("none", "other", "not specified"), unclassified sequences and other sequences.
-_PLACEHOLDER_TAXA = frozenset({"1", "131567", "32644", "12908", "28384"})
 _MYTAXON_SESSION = requests.Session()
 _MYTAXON_SESSION.headers["User-Agent"] = USER_AGENT
 
@@ -718,7 +715,7 @@ def _ask_mytaxon(texts, fields, whole, hits=_MYTAXON_HITS):
         if row.get("notfound"):
             continue
         counts[text] += 1
-        if (taxon_id := str(row["_id"])) in _PLACEHOLDER_TAXA:
+        if (taxon_id := str(row["_id"])) in PLACEHOLDER_TAXA:
             continue
         for field, rank in fields.items():
             if any(_is_name(label, text) for label in as_list(row.get(field))):
