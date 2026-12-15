@@ -152,9 +152,11 @@ def record_generator():
         if description:
             _record_dict["description"] = description
 
-        if technique := _record_dict["attributes"].pop("type"):
+        # newcategory, else type: type is transcript_expression for RNA-seq, ChIP-seq and microarray datasets alike
+        newcategory = _record_dict["attributes"].pop("newcategory")
+        if technique := newcategory or _record_dict["attributes"].pop("type"):
             _record_dict["measurementTechnique"] = {"@type": "DefinedTerm", "name": technique}
-        if newcategory := _record_dict["attributes"].pop("newcategory"):
+        if newcategory:
             _record_dict["keywords"] = [newcategory]
 
         if short_name := _strip_tags(_record_dict["attributes"].pop("short_display_name") or ""):
