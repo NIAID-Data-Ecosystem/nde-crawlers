@@ -10,13 +10,17 @@ is resolved in this order:
      as the name counts as one,
   3. for a name without a usable id, the one taxon NCBI Taxonomy lists under
      it (`TAXON_NAMES`, asked of MyTaxon): under the whole name, the name
-     without a trailing qualifier, or the organism name it starts with.
+     without a trailing qualifier, or the organism name it starts with. The
+     taxon the name was resolved to before (`SPECIES_DETAILS`) stays where
+     its own names bear the name out and NCBI lists no other taxon under as
+     long a part of it. An influenza label that isn't NCBI's is resolved to
+     NCBI's name for its subtype or type.
 
 The taxon's details come from UniProt taxonomy (`taxon_details`), asked for 500
-taxa a request. A name NCBI lists under no taxon, or under several, stays as
-the source gave it and is remembered as a miss, so runs in the next 90 days
-don't ask again. Species are split into `species` (hosts) and
-`infectiousAgent` from their UniProt lineage.
+taxa a request. A name that stands for no taxon, or for several, stays as the
+source gave it and is remembered as a miss, so runs in the next 90 days don't
+ask again. Species are split into `species` (hosts) and `infectiousAgent` from
+their UniProt lineage.
 """
 
 import datetime
@@ -33,6 +37,7 @@ from config import logger
 from .cache import Cache
 from .common import USER_AGENT, _retry_after, as_list, dict_entries, request, request_json
 from .taxonomy import classify_from_lineage
+from .term_matching import term_labels
 
 _TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
 _SPECIES_FIELDS = ("species", "infectiousAgent")
@@ -77,8 +82,19 @@ _OTHER_THING = frozenset(
     }
 )
 _VIRUS_WORD = re.compile(r"(?:virus|viruses|phage|phages)$")
-_MIXTURE = re.compile(r"[;,&|]|(?:^|\s)[+/x×](?:\s|$)")
+# A separator of two names, or the sign of a cross: ";" and "," where they end a word, "x" before another name.
+_MIXTURE = re.compile(r"[&|]|[;,](?=\s|$)|(?:^|\s)[+/×](?:\s|$)|(?:^|\s)x(?:\s+[^\W\d]+\b|\s*$)")
 _TOKEN = re.compile(r"[^\W_]+")
+# The author citation after a name NCBI lists only with one:
+# "Agrobacterium rhizogenes (Riker et al. 1930) Conn 1942 (Approved Lists 1980)".
+_AUTHORITY = re.compile(r"^[(\[]?[A-Z][^/]*[a-z][^/]*[\s,](?:1[6-9]|20)\d\d\)?(?: \(Approved Lists 1980\))?$")
+# An influenza A subtype ("Influenza A H3N2", "A/Puerto Rico/8/1934 (H1N1)"), and the type in a label
+# ("Influenza B") or at the start of a strain designation ("B/Brisbane/60/2008").
+_FLU_SUBTYPE = re.compile(r"\bh\d{1,2}n\d{1,2}\b")
+_FLU_TYPE = re.compile(
+    r"\binfluenza (?:virus )?(?:\w+-)?([abcd])\b|^(?:\w+-)?([abcd])/[^/]+(?:/[^/]+)*/\d+/\d{2,4}(?!\d)"
+)
+_FLU_MIXED = re.compile(r"[;,&|+]|\b(?:and|or|with)\b")
 
 MYTAXON_QUERY_URL = "https://t.biothings.io/v1/query"
 # {field: rank of its names}. The fields with one name per taxon are matched whole, ignoring case.
@@ -604,13 +620,28 @@ def _name_key(name):
     return " ".join(str(name).lower().split())
 
 
+def _influenza_names(name):
+    """NCBI's names for the influenza subtype or type in a label that isn't one of its names."""
+    if _FLU_MIXED.search(name):
+        return []
+    subtypes = set(_FLU_SUBTYPE.findall(name))
+    if len(subtypes) == 1:
+        return [f"{subtypes.pop()} subtype", "influenza a virus"]
+    if not subtypes and (match := _FLU_TYPE.search(name)):
+        return [f"influenza {match.group(1) or match.group(2)} virus"]
+    return []
+
+
 def _name_candidates(name):
-    """[(text NCBI may list a taxon under, the words after it in the name)], in the order tried.
+    """[(text a taxon may be listed under, the words of the name beside it, whether NCBI is asked)], in the order tried.
 
     The name as given; then without quotes around it, with underscores as
     spaces and without a taxon id before a "|"; then without the qualifiers
     after it ("Homo sapiens (human)", "Bos taurus|9913"); then the name it
-    starts with, longest first ("Klebsiella pneumoniae ARLG-3530").
+    starts with, longest first ("Klebsiella pneumoniae ARLG-3530"); then the
+    name it ends with, which only the taxon cached for the name is tried
+    under ("avirulent line of rice blast fungus"); then NCBI's name for an
+    influenza subtype or type ("Influenza A H3N2" is "H3N2 subtype").
     """
     given = _name_key(name)
     plain = _name_key(_LEADING_ID.sub("", _QUOTED.sub(r"\2", given).replace("_", " ").strip()))
@@ -618,19 +649,51 @@ def _name_candidates(name):
     while (shorter := _TRAILING_QUALIFIER.sub("", whole[-1])) != whole[-1]:
         whole.append(shorter)
     words = plain.split()
-    candidates = [(text, []) for text in dict.fromkeys(whole)]
-    for size in range(min(len(words) - 1, _MAX_LEADING_WORDS), 1, -1):
-        candidates.append((" ".join(words[:size]), words[size:]))
-    return [(text, rest) for text, rest in candidates if text and len(text) <= _MAX_NAME_LENGTH]
+    sizes = range(min(len(words) - 1, _MAX_LEADING_WORDS), 1, -1)
+    candidates = [(text, [], True) for text in dict.fromkeys(whole)]
+    candidates += [(" ".join(words[:size]), words[size:], True) for size in sizes]
+    candidates += [(" ".join(words[-size:]), words[:-size], False) for size in sizes]
+    candidates += [(text, [], True) for text in _influenza_names(plain)]
+    return [candidate for candidate in candidates if candidate[0] and len(candidate[0]) <= _MAX_NAME_LENGTH]
 
 
 def _only_qualify(words):
-    """True when the words after an organism name only qualify it: a strain, an isolate, a sample label."""
+    """True when the words beside an organism name only qualify it: a strain, an isolate, a sample label."""
     text = " ".join(words)
     if _MIXTURE.search(text):
         return False
     tokens = _TOKEN.findall(text)
     return not _OTHER_THING.intersection(tokens) and not any(_VIRUS_WORD.search(token) for token in tokens)
+
+
+def _is_name(label, text):
+    """True when an NCBI name is `text`, or `text` with the author citation NCBI keeps it under."""
+    label = " ".join(str(label).split())
+    lowered = label.lower()
+    return lowered == text or (lowered.startswith(text + " ") and bool(_AUTHORITY.match(label[len(text) + 1 :])))
+
+
+def _compact(text):
+    """`text` as compared with the names of the taxon cached for a name: its letters and digits."""
+    return "".join(_TOKEN.findall(str(text).lower()))
+
+
+def _own_names(row, name):
+    """The names of the taxon in a `SPECIES_DETAILS` row, compacted, each also without its trailing qualifiers.
+
+    Left out is a name that only repeats `name`: all the row of a deleted
+    taxon has, and NCBI would list a real one.
+    """
+    names = set()
+    for label in term_labels(row):
+        label = " ".join(str(label).split())
+        while label.lower() != name:
+            names.add(_compact(label))
+            if (shorter := _TRAILING_QUALIFIER.sub("", label)) == label:
+                break
+            label = shorter
+    names.discard("")
+    return names
 
 
 def _ask_mytaxon(texts, fields, whole, hits=_MYTAXON_HITS):
@@ -672,7 +735,7 @@ def _ask_mytaxon(texts, fields, whole, hits=_MYTAXON_HITS):
         if (taxon_id := str(row["_id"])) in _PLACEHOLDER_TAXA:
             continue
         for field, rank in fields.items():
-            if any(_name_key(label) == text for label in as_list(row.get(field))):
+            if any(_is_name(label, text) for label in as_list(row.get(field))):
                 taxa.setdefault(taxon_id, rank)
                 break
 
@@ -710,42 +773,55 @@ def _taxa_named(texts):
     return listed
 
 
-def _named_taxon(name, listed):
-    """The taxon `name` stands for, as {"identifier", "matched"}; None when NCBI lists none, or several.
+def _named_taxon(name, listed, row=None):
+    """The taxon `name` stands for, as {"identifier", "matched"}; None when no taxon, or more than one.
 
-    The first candidate text NCBI lists under any taxon decides. It names a
+    The first candidate text a taxon is listed under decides. It names a
     taxon when it is one taxon's scientific name; or else one taxon's common
     name; or else one taxon's other name. A name that only starts with it must
     go on with nothing but qualifiers (`_only_qualify`).
 
+    `row` is the `SPECIES_DETAILS` row of the name, the taxon it was resolved
+    to before. That taxon stands where NCBI lists nothing under a text and the
+    text is one of the taxon's own names, punctuation aside, and where NCBI
+    lists several taxa under a text and it is one of them. So a match made
+    before is kept when the taxon's names bear it out, and replaced when a
+    longer part of the name, or the same part, is another taxon's name.
+
     Raises LookupError when MyTaxon didn't answer for a text the decision needs.
     """
-    for text, rest in _name_candidates(name):
-        taxa = listed[text]
+    before = str(row.get("identifier")) if row else None
+    own_names = _own_names(row, name) if row else ()
+    for text, beside, asked in _name_candidates(name):
+        taxa = listed[text] if asked else {}
+        if not taxa and _compact(text) in own_names:
+            taxa = {before: 3}
         if not taxa:
             continue
         best = min(taxa.values())
         ranked_first = [taxon_id for taxon_id, rank in taxa.items() if rank == best]
-        if len(ranked_first) == 1 and _only_qualify(rest):
-            return {"identifier": ranked_first[0], "matched": text}
+        taxon_id = ranked_first[0] if len(ranked_first) == 1 else before if before in ranked_first else None
+        if taxon_id and _only_qualify(beside):
+            return {"identifier": taxon_id, "matched": text}
         return None
     return None
 
 
-def _taxa_by_name(names):
-    """({name: taxon id} for the `names` NCBI lists one taxon under, how many of them MyTaxon was asked).
+def _taxa_by_name(names, rows):
+    """({name: taxon id} for the `names` that stand for one taxon, how many of them MyTaxon was asked).
 
-    From `TAXON_NAMES`, or MyTaxon for the names not in it. A name MyTaxon
-    didn't answer for isn't stored, so the next batch asks again.
+    From `TAXON_NAMES`, or MyTaxon for the names not in it; `rows` are the
+    names' `SPECIES_DETAILS` rows (`_named_taxon`). A name MyTaxon didn't
+    answer for isn't stored, so the next batch asks again.
     """
     named = TAXON_NAMES.get_many(names)
     asked = names - named.keys() - TAXON_NAMES.misses(names)
     if asked:
-        listed = _taxa_named({text for name in asked for text, _ in _name_candidates(name)})
+        listed = _taxa_named({text for name in asked for text, _, ask in _name_candidates(name) if ask})
         found, unlisted = {}, []
         for name in asked:
             try:
-                taxon = _named_taxon(name, listed)
+                taxon = _named_taxon(name, listed, rows.get(name))
             except LookupError:
                 continue
             if taxon:
@@ -795,7 +871,8 @@ def _resolve_species(unstandardized):
     by_id = len(resolved)
 
     names = {entry: _name_key(unstandardized[entry]) for entry in unstandardized if not entry[1] or entry in absent}
-    named, asked = _taxa_by_name(set(names.values()))
+    rows = {name: name_rows[entry[0]] for entry, name in names.items() if entry[0] in name_rows}
+    named, asked = _taxa_by_name(set(names.values()), rows)
     _add_details({entry: named[name] for entry, name in names.items() if name in named}, name_rows, resolved)
 
     logger.info(
