@@ -32,8 +32,9 @@ INVALID_VALUES = {
 SEGMENT_FIELDS = ["HA", "NA", "NP", "NS", "PA", "PB1", "PB2", "MP"]
 
 # Host names that name no organism. The hub's PubTator lookup reads "Other" as the
-# "unidentified" taxon, and files it as an infectious agent.
-HOST_SKIP_VALUES = {"other"}
+# "unidentified" taxon, and files it as an infectious agent. "Environment" marks an
+# environmental sample (strain A/ENVIRONMENT/...).
+HOST_SKIP_VALUES = {"environment", "other"}
 
 # influenza_type also names the other viruses CEIRR holds ("hCoV-19", "MERS-CoV camel"),
 # whose subtype is a lineage ("XBB.2.3.2"). NCBI taxon ids for them.
