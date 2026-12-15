@@ -18,7 +18,6 @@ accepted terms are marked `fromEXTRACT`.
 import hashlib
 import json
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import batched
 
 import config
@@ -27,7 +26,6 @@ from config import logger
 
 from .cache import Cache
 from .common import as_list, supports_description_enrichment
-from .taxonomy import classify_from_lineage
 from .term_matching import (
     compact_term_text,
     is_ambiguous_short_mention,
@@ -37,13 +35,12 @@ from .term_matching import (
     term_labels,
     term_matches_mention,
 )
-from .terms import HEALTH_CONDITION_TERMS, SPECIES_DETAILS, fetch_taxon, normalize_taxon_id, query_condition
+from .terms import HEALTH_CONDITION_TERMS, SPECIES_DETAILS, normalize_taxon_id, query_condition, taxon_details
 
 # Include a version in rejection keys so a future matching-rule change can
 # invalidate old rejections without a data migration.
 _SPECIES_REJECTION_CACHE_VERSION = "v1"
 _DISEASE_IDENTIFIER_CACHE_VERSION = "v1"
-_UNIPROT_WORKERS = 10
 
 # These acronym/candidate pairs were confirmed to be meaning collisions in
 # Figshare. Keep a match only when the resolved label is also written out in
@@ -253,8 +250,6 @@ EXTRACT_RESPONSES = {
     _SPECIES_TYPE: Cache("extract_species", normalize=False, max_age=None, miss_age=3600),
     _DISEASE_TYPE: Cache("extract_disease", normalize=False, max_age=None, miss_age=3600),
 }
-# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure.
-TAXON_DETAILS = Cache("taxon_details", normalize=False)
 # Rejected species mention/candidate keys and disease lookup keys, as misses.
 REJECTED_SPECIES = Cache("description_species_rejects", normalize=False)
 REJECTED_DISEASES = Cache("health_condition_rejects")
@@ -648,16 +643,6 @@ def _extract_entities(doc_list):
 # ---------------------------------------------------------------------------
 # UniProt taxonomy for extracted species
 # ---------------------------------------------------------------------------
-def get_species_details(original_name, identifier):
-    """Standardize an extracted species name from its UniProt taxonomy entry."""
-    term = fetch_taxon(original_name, identifier, classify=classify_from_lineage)
-    # Nothing to classify from means we cannot call it a host.
-    term.setdefault("classification", "infectiousAgent")
-    term["isCurated"] = False
-    term["fromEXTRACT"] = True
-    return term
-
-
 def _species_candidate_matches_mention(term, mention):
     """True when a taxon label safely supports an EXTRACT mention.
 
@@ -911,11 +896,6 @@ def _species_rejection_key(original_name, identifiers):
     )
 
 
-def _cacheable_taxon_details(details):
-    """Strip mention-specific provenance before caching a taxon by identifier."""
-    return {key: value for key, value in details.items() if key not in {"originalName", "fromEXTRACT"}}
-
-
 def _taxon_details_for_mention(details, original_name):
     """Stamp cached identifier-level details for one EXTRACT mention."""
     candidate = dict(details)
@@ -925,74 +905,24 @@ def _taxon_details_for_mention(details, original_name):
     return candidate
 
 
-def _permanent_taxon_failure(error):
-    """True when retrying the same identifier cannot reasonably help."""
-    if isinstance(error, ValueError):
-        return True
-    if isinstance(error, requests.HTTPError) and error.response is not None:
-        return error.response.status_code in {400, 404, 410}
-    return False
-
-
-def _fetch_candidate_taxon(identifier):
-    """Fetch identifier-level taxonomy details for concurrent resolution."""
-    try:
-        details = get_species_details(identifier, identifier)
-    except Exception as error:
-        return identifier, None, _permanent_taxon_failure(error), error
-    if not details:
-        return identifier, None, True, ValueError("empty UniProt taxonomy response")
-    return identifier, _cacheable_taxon_details(details), False, None
-
-
 def _load_candidate_taxa(identifiers):
-    """Load candidate taxa by id, fetching uncached ids concurrently.
+    """Candidate taxa by id, from the cache or UniProt.
 
-    Returns ``(details_by_id, transient_failure_ids)``. Permanent failures are
-    cached separately, while transient failures deliberately remain retryable.
+    Returns ``(details_by_id, transient_failure_ids)``. An id UniProt doesn't
+    have is remembered; one whose lookup failed stays retryable.
     """
-    identifiers = list(dict.fromkeys(identifiers))
+    identifiers = set(identifiers)
     if not identifiers:
         return {}, set()
 
     started = time.monotonic()
-    failed_ids = TAXON_DETAILS.misses(identifiers)
-    details_by_id = TAXON_DETAILS.get_many(set(identifiers) - failed_ids)
-    missing = [
-        identifier for identifier in identifiers if identifier not in failed_ids and identifier not in details_by_id
-    ]
-    cache_hits = len(details_by_id)
-    negative_hits = len(failed_ids)
-
-    permanent_failures = []
-    transient_failures = set()
-    fetched_details = {}
-    if missing:
-        with ThreadPoolExecutor(max_workers=min(_UNIPROT_WORKERS, len(missing))) as executor:
-            futures = {executor.submit(_fetch_candidate_taxon, identifier): identifier for identifier in missing}
-            for future in as_completed(futures):
-                identifier, details, permanent, error = future.result()
-                if details:
-                    details_by_id[identifier] = details
-                    fetched_details[identifier] = details
-                elif permanent:
-                    permanent_failures.append(identifier)
-                    logger.debug("Permanent UniProt taxonomy failure for %s: %s", identifier, error)
-                else:
-                    transient_failures.add(identifier)
-                    logger.warning("Transient UniProt taxonomy failure for %s: %s", identifier, error)
-
-    TAXON_DETAILS.put_many(fetched_details)
-    TAXON_DETAILS.miss_many(permanent_failures)
-
+    details_by_id, absent = taxon_details(identifiers)
+    transient_failures = identifiers - details_by_id.keys() - absent
     logger.info(
-        "Species candidate taxonomy: ids=%s cache_hits=%s negative_hits=%s api_calls=%s "
-        "permanent_failures=%s transient_failures=%s total_seconds=%.1fs",
+        "Species candidate taxonomy: ids=%s found=%s not_in_uniprot=%s transient_failures=%s total_seconds=%.1fs",
         len(identifiers),
-        cache_hits,
-        negative_hits,
-        len(missing),
-        len(permanent_failures),
+        len(identifiers & details_by_id.keys()),
+        len(identifiers & absent),
         len(transient_failures),
         time.monotonic() - started,
     )
