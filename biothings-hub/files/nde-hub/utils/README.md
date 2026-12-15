@@ -434,7 +434,7 @@ Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `
 |---|---|
 | Pipeline | [`__init__`](__init__.py) (exports `nde_upload_wrapper`, `run_pipeline`, `finalize`, `STAGE_NAMES`, `iter_ndjson`, `retry`, `as_list`), [`pipeline`](pipeline.py), [`common`](common.py) |
 | Stages | `citations`, `funding`, `terms`, `descriptions`, `measurement_technique`, `nctid`, `additional_type`, `topic_category`, `disambiguating_description`, `mdc`, `lineage`, `corrections`, `catalog_identifier` |
-| Stage helpers | [`term_matching`](term_matching.py): whole-word mention matching for citations and descriptions. [`taxonomy`](taxonomy.py): host or infectious agent, from a UniProt lineage |
+| Stage helpers | [`term_matching`](term_matching.py): whole-word mention matching for citations and descriptions. [`taxonomy`](taxonomy.py): host or infectious agent, from a UniProt lineage, and `PLACEHOLDER_TAXA`, the taxa that name no organism, shared by terms and `validate.drop_placeholder_terms` |
 | Data access | [`cache`](cache.py): cache.db. [`lookups`](lookups.py): Mongo lookup collections. [`article_ids`](article_ids.py): DOI and PMCID to PMID. [`drive_lookups`](drive_lookups.py): Sheets sync |
 | Finalize | [`validate`](validate.py), [`schema_types`](schema_types.py), [`../scores.py`](../scores.py) |
 | Called by uploaders | [`dde`](dde.py), [`clinical_trials`](clinical_trials.py), [`sex`](sex.py) |
