@@ -22,7 +22,8 @@ RUN pip wheel -r requirements.txt
 
 FROM python:${PYTHON_VERSION}-slim
 # git: required by BioThings Hub.
-# libgomp1: required by sparse_dot_topn (via text2term); not in python:slim.
+# libgomp1: sparse_dot_topn (via text2term) has no aarch64 wheel, so on ARM it is
+# built from source and links the system libgomp; not in python:slim. x86_64 wheels bundle it.
 RUN apt-get -y -qq update && \
     apt-get install -y --no-install-recommends git wget libgomp1 && \
     apt-get clean -y && apt-get autoclean -y && apt-get autoremove -y && \
