@@ -111,13 +111,13 @@ _LENGTH_RE = re.compile(
 
 
 def _parse_quantitative_length(val, name):
-    """Parse 'X[-Y] unit' into a QuantitativeValue-shaped dict, else None."""
+    """Parse 'X[-Y] unit' into a QuantitativeValue, else None."""
     if val is None:
         return None
     m = _LENGTH_RE.match(str(val))
     if not m:
         return None
-    entry = {"@type": "CreativeWork", "name": name}
+    entry = {"@type": "QuantitativeValue", "name": name}
     mn = float(m.group("min"))
     if mx := m.group("max"):
         entry["minValue"] = mn
