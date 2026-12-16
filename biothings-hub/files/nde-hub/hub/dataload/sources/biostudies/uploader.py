@@ -27,14 +27,10 @@ class Biostudies_Uploader(uploader.ParallelizedSourceUploader):
     def parse_files_with_timeout(self, input_file):
         return list(parse_files(input_file))
 
+    # a timed-out job raises, so the upload fails instead of losing the file's studies
     @nde_upload_wrapper
     def load_data(self, input_file):
-        try:
-            yield from self.parse_files_with_timeout(input_file)
-        except TimeoutError:
-            self.logger.info("Job timed out, TimeoutError in %s", input_file)
-            # return an empty list as BasicStorage expects an iterable
-            return []
+        yield from self.parse_files_with_timeout(input_file)
 
     @classmethod
     def get_mapping(cls):

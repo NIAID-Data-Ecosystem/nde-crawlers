@@ -4,6 +4,7 @@ from urllib.parse import quote
 
 import dateutil
 import requests
+from utils.common import request
 from utils.sex import extract_sex
 
 try:
@@ -519,23 +520,23 @@ def parse_file(doc, accno):
 
 def parse_files(input_file):
     logger.info("Making requests and parsing from Biostudies file: %s", input_file)
-    missing_attributes = {}
-    missing_subattributes = {}
+    missing_attributes.clear()
+    missing_subattributes.clear()
 
-    with open(input_file, "r") as f:
-        logger.info(f"Reading file: {input_file}")
+    with open(input_file, "r") as f, requests.Session() as session:
         for line in f:
-            accno = line.strip()
+            if not (accno := line.strip()):
+                continue
             url = f"https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
             try:
-                response = requests.get(url)
-                response.raise_for_status()  # Raise an HTTPError for bad responses
-                data = response.json()  # This will raise a JSONDecodeError if the response is not valid JSON
-                yield parse_file(data, accno)
-            except requests.exceptions.RequestException as e:
-                logger.error(f"Request error for URL {url}: {e}")
-            except ValueError as e:
-                logger.error(f"JSON decode error for URL {url}: {e}")
+                data = request("GET", url, session).json()
+            except requests.HTTPError as e:
+                # a study made private or withdrawn since the dump
+                if e.response is not None and e.response.status_code == 404:
+                    logger.warning("%s returned 404, skipped", url)
+                    continue
+                raise
+            yield parse_file(data, accno)
 
     logger.info(f"Missing attributes: {missing_attributes}")
     logger.info(f"Missing subattributes: {missing_subattributes}")
