@@ -10,6 +10,8 @@ from Bio import Entrez
 from config import GEO_API_KEY, GEO_EMAIL
 from utils import retry
 
+from .parser import record_path
+
 biothings.config_for_app(config)
 
 
@@ -82,17 +84,6 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
             self.logger.info(f"Preparing to dump families to {self.new_data_folder}, start at {retstart}")
             self.to_dump.append({"remote": [retstart, retmax], "local": self.new_data_folder})
 
-    def create_subdir(self, localfile, acc):
-        # Extract prefix (GSE/GSM) and numeric part
-        prefix = acc[:3]
-        num = acc[3:]
-        # Pad numeric part to at least 3 digits for nnn, or 6 for full
-        padded = num.zfill(6)
-        subdir = prefix + padded[:3] + "nnn"
-        subdir_path = os.path.join(localfile, subdir)
-        os.makedirs(subdir_path, exist_ok=True)
-        return subdir_path
-
     def split_family(self, text):
         """
         Split a SOFT family stream into its records, yielding (accession, record_text).
@@ -130,12 +121,6 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
 
     def download(self, remoteurl, localfile):
         retstart, retmax = remoteurl
-        dirs = {
-            "GSE": os.path.join(localfile, "gse"),
-            "GSM": os.path.join(localfile, "gsm"),
-            "GPL": os.path.join(localfile, "gpl"),
-        }
-
         for acc in self.query_acc(retstart, retmax):
             self.logger.info(f"Downloading SOFT family for: {acc}")
             try:
@@ -145,15 +130,15 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
                 continue
             for rec_acc, rec_text in self.split_family(family):
                 # skip the DATABASE record in the family
-                base = dirs.get(rec_acc[:3])
-                if not base:
+                if rec_acc[:3] not in ("GSE", "GSM", "GPL"):
                     continue
                 if rec_acc.startswith("GPL"):
                     # A PLATFORM record lists every sample and series on the platform; drop those lists.
                     lines = rec_text.splitlines(keepends=True)
                     rec_text = "".join(line for line in lines if not line.startswith(self.PLATFORM_ID_LISTS))
-                subdir = self.create_subdir(base, rec_acc)
+                path = record_path(localfile, rec_acc)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
                 try:
-                    self.write_record(os.path.join(subdir, f"{rec_acc}.txt"), rec_text)
+                    self.write_record(path, rec_text)
                 except Exception as e:
                     self.logger.error(f"Error writing {rec_acc} from {acc}: {e}")
