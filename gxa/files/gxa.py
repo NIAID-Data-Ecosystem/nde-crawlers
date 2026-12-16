@@ -70,10 +70,13 @@ HEALTH_CONDITION_SKIP_VALUES = {
 INFECTIOUS_AGENT_SKIP_VALUES = {
     "control",
     "late control",
+    "microinjection with extracts of healthy plants",
+    "microinjection with extracts of nonviruliferous planthoppers",
     "mock",
     "mock infected",
     "mock infection",
     "mock inoculated",
+    "mock retroviral transduction",
     "none",
     "normal",
     "not applicable",
@@ -82,8 +85,11 @@ INFECTIOUS_AGENT_SKIP_VALUES = {
     "sham infection",
     "uninfected",
     "uninfected control",
+    "uninjected",
     "untreated",
     "vehicle",
+    # The control in comparisons such as "Fusarium pseudograminearum" vs "water".
+    "water",
 }
 
 # NCBI taxon ids for infection labels whose design file links no taxon, matched
