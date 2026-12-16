@@ -123,6 +123,9 @@ INFECTIOUS_AGENT_TAXA = [
         (r"m marinum-infected$", "1781"),
         (r"herpes simplex virus g207$", "10298"),
         (r"glv-1h153$", "10245"),
+        (r"microinjection with (?:insect|plant)-derived rice stripe virus$", "12331"),
+        # A synthetic construct of a bat SARS-like coronavirus: that virus.
+        (r"synthetic recombinant bat sars-like coronavirus$", "1508227"),
     )
 ]
 
