@@ -68,6 +68,7 @@ SAMPLE_FIELDS = {
     "modeltype": "sampleType",
 }
 SEX_KEYS = {"sex", "patientsex"}
+EBI_TERMS_OF_USE = "https://www.ebi.ac.uk/about/terms-of-use/"
 # link Type -> URL of the linked record
 LINK_URLS = {
     "geo": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={}",
@@ -522,6 +523,8 @@ def parse_file(doc, accno):
                         else:
                             if type not in missing_subattributes:
                                 missing_subattributes[type] = f"https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
+        # BioStudies data without a licence of their own fall under EMBL-EBI's terms of use
+        output.setdefault("license", EBI_TERMS_OF_USE)
         return output
     except Exception as e:
         logger.error(f"Error parsing file url: https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}")
