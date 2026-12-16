@@ -67,6 +67,18 @@ SAMPLE_FIELDS = {
     "modeltype": "sampleType",
 }
 SEX_KEYS = {"sex", "patientsex"}
+# link Type -> URL of the linked record
+LINK_URLS = {
+    "geo": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={}",
+    "ena": "https://www.ebi.ac.uk/ena/browser/view/{}",
+    "biostudies": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "arrayexpress": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "arrayexpress files": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "gxa": "https://www.ebi.ac.uk/gxa/experiments/{}",
+    "epirr": "https://www.ebi.ac.uk/epirr/epigenomes/{}",
+    "biomodels.db": "https://www.ebi.ac.uk/biomodels/{}",
+    "doi": "https://doi.org/{}",
+}
 DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 # Disease (ArrayExpress), Histology (CancerModels.org), Cancer type (EurocanPlatform)
 CONDITION_KEYS = {"disease", "histology", "cancertype"}
@@ -170,6 +182,59 @@ def parse_publication(sub_accno, attributes, links, output):
         output.setdefault("citation", []).append(citation)
 
 
+def parse_links(links, accno, collection, output):
+    """Study links: related records get a URL from their Type; PubMed links go to pmids, taxonomy links to species."""
+    for link in _items(links):
+        if not isinstance(value := link.get("url"), str) or not (value := value.strip()):
+            continue
+        link_type = _link_type(link)
+        name = next(
+            (
+                attribute.get("value")
+                for attribute in link.get("attributes") or []
+                if (attribute.get("name") or "").casefold() in ("description", "title") and attribute.get("value")
+            ),
+            None,
+        )
+        if link_type in ("pubmed", "pmid"):
+            if value.isdigit():
+                _add_pmid(output, value)
+            continue
+        if link_type == "taxonomy":
+            if value.isdigit():
+                named = {term.get("name", "").casefold(): term for term in output.get("species", [])}
+                species = named.get((name or "").casefold())
+                if not species:
+                    species = {"@type": "DefinedTerm", **({"name": name} if name else {})}
+                    output.setdefault("species", []).append(species)
+                species["identifier"] = value
+            continue
+        # ArrayExpress studies link to their own Expression Atlas experiment
+        if value == accno and link_type != "gxa":
+            continue
+
+        related = {"@type": "CreativeWork"}
+        if re.match(r"(https?|ftp)://", value, re.IGNORECASE):
+            related["url"] = value
+        else:
+            related["identifier"] = value
+            if link_type == "ega":
+                ega_path = "studies" if value.startswith("EGAS") else "datasets"
+                related["url"] = f"https://ega-archive.org/{ega_path}/{value}"
+            elif template := LINK_URLS.get(link_type):
+                related["url"] = template.format(value)
+            elif value.startswith("10."):
+                related["url"] = f"https://doi.org/{value}"
+            elif collection == "biomodels":
+                # ontology annotations of the model (CHEBI, SBO, PR, GO, ...), not related records
+                continue
+        if name:
+            related["name"] = name
+        if any(entry.get("url") == related.get("url") for entry in output.get("isRelatedTo", []) if related.get("url")):
+            continue
+        output.setdefault("isRelatedTo", []).append(related)
+
+
 def parse_nested(section, accno, output):
     """Files, experimental factors and sample characteristics at any depth of the study section."""
     element = {}
@@ -233,6 +298,7 @@ def parse_file(doc, accno):
         accno = doc.get("accno")
 
     accno = (accno or "").strip()
+    collection = None
     if accno.upper().startswith("E-"):
         landing_url = f"https://www.ebi.ac.uk/biostudies/arrayexpress/studies/{accno}"
     else:
@@ -352,29 +418,7 @@ def parse_file(doc, accno):
                             f"This attribute has something other than name/value pair. name: {key}, url: https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
                         )
             if links := doc["section"].pop("links", None):
-                if isinstance(links[0], list):
-                    links = links[0]
-                for link in links:
-                    if isinstance(link, list):
-                        continue
-                    irt = {"@type": "CreativeWork"}
-                    if url := link.get("url"):
-                        irt["url"] = url
-                    if link.get("attributes"):
-                        for attribute in link.get("attributes"):
-                            att_name = attribute.get("name").casefold()
-                            if att_name == "description" or att_name == "title":
-                                irt["name"] = attribute.get("value")
-                            elif attribute.get("name").casefold() == "type":
-                                pass
-                            else:
-                                logger.info(
-                                    f"Links has more than just description as an attribute https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
-                                )
-                    if output.get("isRelatedTo"):
-                        output["isRelatedTo"].append(irt)
-                    else:
-                        output["isRelatedTo"] = [irt]
+                parse_links(links, accno, collection, output)
 
             if subsections := doc["section"].pop("subsections", None):
                 # tables (nested lists) hold Protocols, and CancerModels.org Publications
