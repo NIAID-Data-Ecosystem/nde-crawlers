@@ -33,7 +33,9 @@ import copy
 import datetime as dt
 import json
 import logging
+import os
 import re
+import sqlite3
 import sys
 import time
 import urllib.parse
@@ -1454,6 +1456,26 @@ class BvBrc(NDEDatabase):
         super().__init__()
         self._version = ""
 
+    def _expire_cache(self):
+        """Date the cache as expired, so that the next run downloads everything again."""
+        con = sqlite3.connect(os.path.join(self.path, self.SQL_DB))
+        try:
+            con.execute("UPDATE metadata SET date = '1970-01-01' WHERE name = 'date_created'")
+            con.commit()
+        except sqlite3.Error as error:
+            logger.warning("Could not expire the BV-BRC cache: %s", error)
+        finally:
+            con.close()
+
+    def upload(self):
+        """As NDEDatabase.upload. A download that fails leaves a cache dated today
+        with nothing in it, which the next run would parse as a crawl of no records."""
+        try:
+            return super().upload()
+        except Exception:
+            self._expire_cache()
+            raise
+
     def load_cache(self):
         """Download BV-BRC genome data via FTP bulk files, count the other record
         types with the data API and yield (_id, json_str) tuples."""
@@ -1484,8 +1506,7 @@ class BvBrc(NDEDatabase):
             taxon_groups, influenza_groups,
         )
         if not meta_agg:
-            logger.error("No genome records found in FTP genome_metadata file.")
-            return
+            raise RuntimeError("No genome records found in FTP genome_metadata file.")
 
         # Step 3 — Download and aggregate genome_summary for date_modified
         logger.info("Step 3/4: Downloading genome_summary from FTP...")
@@ -1641,3 +1662,7 @@ class BvBrc(NDEDatabase):
             "Left out %s collections of fewer than %s records",
             too_small, MIN_COLLECTION_SIZE,
         )
+        if not count:
+            # Raising discards this crawl's file, and the hub keeps the last one.
+            self._expire_cache()
+            raise RuntimeError("No BV-BRC record was parsed")
