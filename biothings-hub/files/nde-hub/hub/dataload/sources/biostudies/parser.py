@@ -131,6 +131,16 @@ def _add_term(output, field, name):
     output.setdefault(field, []).append({"@type": "DefinedTerm", "name": name})
 
 
+def _fix_encoding(value):
+    """UTF-8 text that was read as Latin-1 ("Lars DÃ¶lken" -> "Lars Dölken"); other text as it is."""
+    if "Ã" not in value and "Â" not in value:
+        return value
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
 def _add_pmid(output, pmid):
     pmids = output["pmids"].split(",") if output.get("pmids") else []
     if pmid not in pmids:
@@ -376,7 +386,7 @@ def parse_file(doc, accno):
                         or key == "funding statement"
                     ):
                         output["description"] = (
-                            output.get("description") + value if output.get("description") else value
+                            output["description"] + "\n\n" + value if output.get("description") else value
                         )
                     elif key == "keywords" or key == "keyword":
                         if output.get("keywords"):
@@ -439,11 +449,11 @@ def parse_file(doc, accno):
                                     if not (value := attribute.pop("value", None)):
                                         continue
                                     if key == "name":
-                                        author["name"] = value
+                                        author["name"] = _fix_encoding(value)
                                     elif key == "orcid":
                                         author["identifier"] = value
                                     elif key == "affiliation":
-                                        author["affiliation"] = {"@type": "Organization", "name": value}
+                                        author["affiliation"] = {"@type": "Organization", "name": _fix_encoding(value)}
                                 if output.get("author"):
                                     output["author"].append(author)
                                 else:
@@ -457,7 +467,7 @@ def parse_file(doc, accno):
                                                 key = attribute.get("name").casefold()
                                                 value = attribute.get("value")
                                                 if key == "name":
-                                                    author["affiliation"]["name"] = value
+                                                    author["affiliation"]["name"] = _fix_encoding(value)
                                                 elif key == "rorid":
                                                     author["affiliation"]["identifier"] = value
                         elif type == "funding":
