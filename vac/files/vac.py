@@ -210,7 +210,7 @@ PHASES = {
 }
 
 # VAC disease area (pathogen.name / clinicalPathogen.name) -> grouping
-# healthCondition (name, url).
+# healthCondition (name, url). "Other" names no disease.
 DISEASE_AREAS = {
     "Allergy": ("allergic disease", "http://purl.obolibrary.org/obo/MONDO_0005271"),
     "Autoimmunity": ("autoimmune disease", "http://purl.obolibrary.org/obo/MONDO_0007179"),
@@ -220,7 +220,6 @@ DISEASE_AREAS = {
     "Virus": ("viral infectious disease", "http://purl.obolibrary.org/obo/MONDO_0005108"),
     "Eukaryotic Pathogens": ("parasitic infectious disease", "http://purl.obolibrary.org/obo/MONDO_0005135"),
     "Haptens": ("exposure to hapten", "http://purl.obolibrary.org/obo/ECTO_9001900"),
-    "Other": ("other disease", "http://purl.obolibrary.org/obo/MONDO_0000001"),
 }
 GROUPING_TERMS = {name.casefold(): (name, url) for name, url in DISEASE_AREAS.values()}
 
