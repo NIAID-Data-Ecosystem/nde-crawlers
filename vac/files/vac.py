@@ -12,10 +12,6 @@ logger = logging.getLogger("nde-logger")
 
 VAC_URL = "https://vac.niaid.nih.gov"
 
-# Cap on distinct values kept per output key. Values reported by the most
-# adjuvants are kept.
-MAX_VALUES = 100
-
 # Longest keyword kept.
 MAX_KEYWORD_LENGTH = 100
 
@@ -88,10 +84,6 @@ TAXON_IDS = {
     for name, taxon_id in (*HOST_SPECIES.values(), *(species for _, species in PRIMATE_SPECIES), PRIMATES)
 }
 
-# Hosts whose notes name lab strains (sample.aggregateElement.associatedGenotype).
-# Human notes give ages and cell lines.
-STRAIN_HOSTS = frozenset(HOST_SPECIES) - {"Human"}
-
 # preclinicalHostSpecies.name -> description wording.
 HOST_DESCRIPTIONS = {"NHP": "non-human primate"}
 
@@ -120,7 +112,7 @@ PHASES = {
 }
 
 # VAC disease area (pathogen.name / clinicalPathogen.name) -> grouping
-# healthCondition (name, url). One DataCollection per area.
+# healthCondition (name, url).
 DISEASE_AREAS = {
     "Allergy": ("allergic disease", "http://purl.obolibrary.org/obo/MONDO_0005271"),
     "Autoimmunity": ("autoimmune disease", "http://purl.obolibrary.org/obo/MONDO_0007179"),
@@ -172,10 +164,6 @@ NCT_ID = re.compile(r"NCT\d{8}")
 # Non-NCT trial registrations, e.g. ACTRN12620001177943.
 REGISTRY_ID = re.compile(r"[A-Z]{3,}\d{6,}")
 
-# clinicalAgeCategories names: "18-50 yrs", "> 65 yrs", "0-12 mo".
-AGE_BAND = re.compile(r"(?:(\d+)\s*-\s*(\d+)|>\s*(\d+))\s*(yrs|mo)")
-AGE_UNITS = {"yrs": "years", "mo": "months"}
-
 LIST_SEPARATORS = r",|;|\s+and\s+"
 ROUTE_SEPARATORS = r",|;|/|\s+and\s+"
 READOUT_SEPARATORS = r",|;"
@@ -186,36 +174,12 @@ PARENTHETICAL = re.compile(r"\([^()]*\)")
 # Static blocks
 # ---------------------------------------------------------------------------
 
-IS_BASED_ON = {
-    "@type": "Action",
-    "name": "DataCollection Generation Process in the NIAID Data Ecosystem",
-    "disambiguatingDescription": (
-        "How this VAC ChemicalSubstance DataCollection record was generated for the NIAID Data Ecosystem."
-    ),
-    "description": (
-        "This record aggregated VAC ChemicalSubstance records into a single collection, grouped by VAC disease "
-        "area. Collection size and dates are derived from the underlying records; descriptive fields such as topic "
-        "categories, conditions of access and usage information are manually curated."
-    ),
-    "actionProcess": {
-        "@type": "HowTo",
-        "step": [
-            "1. Page through https://vac.niaid.nih.gov/api/adjuvant/search?clinicalTrial=-1&page={n}&pageSize=100 "
-            "to list every adjuvant id.",
-            "2. Fetch each record from https://vac.niaid.nih.gov/api/adjuvant/get?id={id} and keep those with "
-            "status 'Published' and isActive true, and their active preclinical and clinical entries.",
-            "3. Group the adjuvants by the disease area (pathogen) of their preclinical and clinical entries, as "
-            "VAC's browse filter does (https://vac.niaid.nih.gov/browse?pathogenIds={id}); an adjuvant with entries "
-            "in several areas is in each. The search's count with pathogenIds={id} gives collectionSize.",
-            "4. For each area, aggregate and de-duplicate the mapped fields across its adjuvants and their entries "
-            "in that area (organisms, host species, trial age bands, readouts, antigens, routes, receptors, points "
-            "of contact, PubMed IDs, NCT IDs), keeping the 100 values of each field reported by the most adjuvants.",
-            "5. Take the earliest createdDate and the latest lastUpdated across each area's adjuvants for "
-            "dateCreated and dateModified.",
-            "6. Create one DataCollection record per disease area with the templated description and one hasPart "
-            "entry per adjuvant.",
-        ],
-    },
+SAMPLE_TYPE = {
+    "@type": "DefinedTerm",
+    "name": "vaccine adjuvant",
+    "identifier": "NCIT_C2554",
+    "inDefinedTermSet": "NCIT",
+    "url": "http://purl.obolibrary.org/obo/NCIT_C2554",
 }
 
 # EDAM topics: Vaccinology, Immunology, Preclinical and clinical studies.
@@ -258,55 +222,6 @@ CREDIT_TEXT = (
     "to cite the Vaccine Ontology ID (VO-ID) of each adjuvant in publications."
 )
 
-# nde.py types `about` as {@type, description, displayName, name, url}: no
-# identifier or inDefinedTermSet.
-ABOUT = {
-    "@type": "DefinedTerm",
-    "name": "ChemicalSubstance",
-    "displayName": "Chemical Substance",
-    "url": "http://purl.obolibrary.org/obo/NCIT_C103205",
-    "description": "For schema, consider https://schema.org/ChemicalSubstance",
-}
-
-# nde.py's exampleOfWork.encodingFormat has no displayName.
-EXAMPLE_OF_WORK = {
-    "@type": "CreativeWork",
-    "about": {
-        "@type": "DefinedTerm",
-        "name": "vaccine adjuvant",
-        "displayName": "Vaccine Adjuvant",
-        "url": "http://purl.obolibrary.org/obo/NCIT_C2554",
-        "description": "Substances used in vaccines to enhance the ability of antigens to elicit an immune response.",
-        "identifier": "NCIT_C2554",
-        "inDefinedTermSet": "NCIT",
-    },
-    # Record API, search export and per-adjuvant product sheet.
-    "encodingFormat": [
-        {
-            "@type": "DefinedTerm",
-            "name": "JSON",
-            "url": "http://edamontology.org/format_3464",
-            "identifier": "format_3464",
-            "inDefinedTermSet": "EDAM",
-        },
-        {
-            "@type": "DefinedTerm",
-            "name": "xlsx",
-            "url": "http://edamontology.org/format_3620",
-            "identifier": "format_3620",
-            "inDefinedTermSet": "EDAM",
-        },
-        {
-            "@type": "DefinedTerm",
-            "name": "PDF",
-            "url": "http://edamontology.org/format_3508",
-            "identifier": "format_3508",
-            "inDefinedTermSet": "EDAM",
-        },
-    ],
-    "schemaVersion": "https://www.niaid.nih.gov/research/vaccine-adjuvant-compendium-vac",
-}
-
 # nde.py's author has no alternateName or parentOrganization: the acronym is
 # folded into the name and the parent becomes an affiliation.
 BASE_AUTHOR = {
@@ -326,21 +241,6 @@ NIAID_GRANT = {
     },
 }
 
-
-def insert_value(d, key, value, extend=False):
-    """ Insert a value into a dictionary, promoting to a list on repeats and dropping duplicates.
-    """
-
-    if extend:
-        d[key] = (d[key] + " " + value).strip() if d.get(key) else value
-        return
-
-    was_list = isinstance(d.get(key), list)
-    merged = list(d[key]) if was_list else ([d[key]] if key in d else [])
-    for item in value if isinstance(value, list) else [value]:
-        if item not in merged:
-            merged.append(item)
-    d[key] = merged if was_list or isinstance(value, list) or len(merged) > 1 else merged[0]
 
 def _to_iso_date(val):
     if val is None:
@@ -369,17 +269,6 @@ def iter_vac_records():
             print(f"Fetching record {record['id']}...")
             record = requests.get(f"https://vac.niaid.nih.gov/api/adjuvant/get?id={record['id']}")
             yield record.json()
-
-
-def get_collection_size(pathogen_id):
-    """The count field of the adjuvant search, filtered to one disease area."""
-    resp = requests.get(
-        f"{VAC_URL}/api/adjuvant/search",
-        params={"clinicalTrial": -1, "pathogenIds": pathogen_id, "page": 1, "pageSize": 1},
-        timeout=120,
-    )
-    resp.raise_for_status()
-    return resp.json()["count"]
 
 
 # ---------------------------------------------------------------------------
@@ -443,45 +332,32 @@ def split_list(text, separators):
 
 
 class Tally:
-    """Distinct values of one output key, counted by adjuvant.
+    """Distinct values of one output key, merged case-insensitively under their most frequent spelling."""
 
-    Values merge case-insensitively under their most frequent spelling.
-    """
-
-    def __init__(self):
-        self.adjuvants = {}
+    def __init__(self, values=()):
         self.mentions = Counter()
         self.spellings = {}
+        for value in values:
+            self.add(value)
 
-    def add(self, adjuvant_id, value):
+    def add(self, value):
         value = _clean(value)
         if not value:
             return
         key = value.casefold()
-        self.adjuvants.setdefault(key, set()).add(adjuvant_id)
         self.mentions[key] += 1
         self.spellings.setdefault(key, Counter())[value] += 1
 
     def __len__(self):
-        return len(self.adjuvants)
+        return len(self.mentions)
 
     def ranked(self):
-        """Every value, by number of adjuvants, then mentions, then first appearance."""
-        keys = sorted(self.adjuvants, key=lambda key: (-len(self.adjuvants[key]), -self.mentions[key]))
-        return [self.spellings[key].most_common(1)[0][0] for key in keys]
+        """Every value, by mentions, then first appearance."""
+        return [self.spellings[key].most_common(1)[0][0] for key, _ in self.mentions.most_common()]
 
-    def top(self, limit=MAX_VALUES):
-        """The `limit` highest-ranked values, alphabetically."""
-        return sorted(self.ranked()[:limit], key=str.casefold)
-
-
-def tally(records, values):
-    """Tally values(record) over every adjuvant."""
-    counts = Tally()
-    for record in records:
-        for value in values(record):
-            counts.add(record["id"], value)
-    return counts
+    def sorted(self):
+        """Every value, alphabetically."""
+        return sorted(self.ranked(), key=str.casefold)
 
 
 def is_published(record):
@@ -499,37 +375,7 @@ def clinicals(record):
 
 
 # ---------------------------------------------------------------------------
-# Disease areas
-# ---------------------------------------------------------------------------
-
-
-def area_slug(area):
-    """'Eukaryotic Pathogens' -> 'eukaryotic_pathogens'."""
-    return re.sub(r"\W+", "_", area.casefold()).strip("_")
-
-
-def area_pathogen_ids(records):
-    """Disease area -> VAC pathogen id, as used by /browse?pathogenIds=."""
-    ids = {}
-    for record in records:
-        areas = [entry.get("pathogen") for entry in preclinicals(record)]
-        areas += [entry.get("clinicalPathogen") for entry in clinicals(record)]
-        for area in areas:
-            if isinstance(area, dict) and (name := _clean(area.get("name"))):
-                ids.setdefault(name, area.get("id"))
-    return ids
-
-
-def in_area(record, area):
-    """record with only its active entries in one disease area, or None when it has none."""
-    subset = dict(record)
-    subset["preclinicals"] = [e for e in preclinicals(record) if _clean(_get(e, "pathogen", "name")) == area]
-    subset["clinicals"] = [e for e in clinicals(record) if _clean(_get(e, "clinicalPathogen", "name")) == area]
-    return subset if subset["preclinicals"] or subset["clinicals"] else None
-
-
-# ---------------------------------------------------------------------------
-# Field values, per adjuvant
+# Field values
 # ---------------------------------------------------------------------------
 
 
@@ -552,7 +398,7 @@ def named_hosts(text):
 
 
 def host_terms(entry):
-    """(species names, strains) for a preclinical entry's host."""
+    """Species names for a preclinical entry's host."""
     host = entry.get("preclinicalHostSpecies") or {}
     name = _clean(host.get("name"))
     note = _clean(host.get("note"))
@@ -560,16 +406,9 @@ def host_terms(entry):
         note = None
 
     if name == "NHP":
-        return [species for species, _ in primates(note or "") or [PRIMATES]], []
+        return [species for species, _ in primates(note or "") or [PRIMATES]]
     if name in HOST_SPECIES:
-        strains = []
-        if note and name in STRAIN_HOSTS:
-            strains = [
-                piece
-                for piece in split_list(note, LIST_SEPARATORS)
-                if not (NON_SUBJECT.fullmatch(piece) or is_uninformative(piece))
-            ]
-        return [HOST_SPECIES[name][0]], strains
+        return [HOST_SPECIES[name][0]]
 
     species = [name] if name and name != "Other" else []
     for piece in split_list(note, LIST_SEPARATORS) if note else []:
@@ -577,20 +416,15 @@ def host_terms(entry):
             continue
         named = [scientific_name for scientific_name, _ in named_hosts(piece)]
         species.extend(named or [_clean(PARENTHETICAL.sub("", piece))])
-    return [s for s in species if s], []
+    return [s for s in species if s]
 
 
 def host_species(record):
     """species: preclinical hosts, plus Homo sapiens for each clinical entry."""
     for entry in preclinicals(record):
-        yield from host_terms(entry)[0]
+        yield from host_terms(entry)
     for _ in clinicals(record):
         yield HUMAN[0]
-
-
-def strains(record):
-    for entry in preclinicals(record):
-        yield from host_terms(entry)[1]
 
 
 def disease_areas(record):
@@ -669,6 +503,28 @@ def routes(entry):
         yield from (ROUTES[abbreviation] for abbreviation in abbreviations) if abbreviations else [piece]
 
 
+def chemical_natures(record):
+    """adjuvantChemicalNature names; its note in place of "Other"."""
+    nature = record.get("adjuvantChemicalNature") or {}
+    for name in _names(nature.get("values")):
+        if name == "Other":
+            note = _clean(nature.get("note"))
+            if note and not is_uninformative(note):
+                yield note
+        elif not is_uninformative(name):
+            yield name
+
+
+def receptors(record):
+    """adjuvantReceptors names; a receptor's note in place of "Other"."""
+    for receptor in record.get("adjuvantReceptors") or []:
+        name = _clean(receptor.get("name"))
+        if name == "Other":
+            name = _clean(receptor.get("note"))
+        if name and not is_uninformative(name):
+            yield name
+
+
 def keyword_candidates(record):
     """Every keyword source, for one adjuvant and its entries."""
     for field in (
@@ -710,11 +566,6 @@ def keywords(record):
             yield value
 
 
-def age_bands(record):
-    for entry in clinicals(record):
-        yield from _names(entry.get("clinicalAgeCategories"))
-
-
 def trial_ids(record):
     """clinicalTrialGovId.note without whitespace; NCT IDs upper-cased."""
     for entry in clinicals(record):
@@ -740,43 +591,16 @@ def pubmed_ids(record):
 # ---------------------------------------------------------------------------
 
 
-def build_authors(records):
-    """author: DAIT, then one Person per point of contact."""
-    people = {}
-    for record in records:
-        name = _clean(record.get("pocName"))
-        if not name:
-            continue
-        person = people.setdefault(name.casefold(), {"@type": "Person", "name": name, "role": "Point of contact"})
-        if title := _clean(record.get("pocTitle")):
-            insert_value(person, "title", title)
+def build_authors(record):
+    """author: DAIT, then the point of contact."""
+    authors = [dict(BASE_AUTHOR)]
+    if name := _clean(record.get("pocName")):
+        person = {"@type": "Person", "name": name, "role": "Point of contact"}
         if institute := _clean(_get(record, "pocInstitute", "name")):
             institute = INSTITUTE_ALIASES.get(institute, institute)
-            insert_value(person, "affiliation", {"@type": "Organization", "name": institute})
-
-    names = tally(records, lambda record: [record.get("pocName")])
-    authors = [dict(BASE_AUTHOR)]
-    for name in names.top(MAX_VALUES - 1):
-        person = people[name.casefold()]
-        person["name"] = name
+            person["affiliation"] = {"@type": "Organization", "name": institute}
         authors.append(person)
     return authors
-
-
-def build_has_part(records):
-    """hasPart: one CreativeWork per adjuvant, by id."""
-    parts = []
-    for record in sorted(records, key=lambda record: record["id"])[:MAX_VALUES]:
-        part = {
-            "@type": "CreativeWork",
-            "identifier": str(record["id"]),
-            "name": _clean(record.get("adjuvantName")),
-            "url": f"{VAC_URL}/view?id={record['id']}",
-        }
-        if vo_id := _clean(record.get("voId")):
-            part["sameAs"] = f"http://purl.obolibrary.org/obo/{vo_id}"
-        parts.append({key: value for key, value in part.items() if value})
-    return parts
 
 
 def defined_term(name):
@@ -797,83 +621,56 @@ def defined_term(name):
     return {"@type": "DefinedTerm", "name": name}
 
 
-def age_band(name):
-    """QuantitativeValue for a clinicalAgeCategories name."""
-    stage = {"@type": "QuantitativeValue", "name": name}
-    match = AGE_BAND.fullmatch(name)
-    if not match:
-        logger.warning(f"Unrecognized age category: {name!r}")
-        return stage
-    low, high, above, unit = match.groups()
-    stage["minValue"] = int(low or above)
-    if high:
-        stage["maxValue"] = int(high)
-    stage["unitText"] = AGE_UNITS[unit]
-    return stage
-
-
-def build_sample(records):
-    """sample: trial age bands and lab strains, as one aggregate Sample."""
-    element = {"@type": "Sample"}
-    stages = [age_band(name) for name in tally(records, age_bands).top()]
-    stages.sort(key=lambda stage: (stage.get("unitText") != "months", stage.get("minValue", 0)))
-    if stages:
-        element["developmentalStage"] = stages
-    if genotypes := tally(records, strains).top():
-        element["associatedGenotype"] = genotypes
-    if len(element) == 1:
-        return None
-    return {"@type": "SampleCollection", "aggregateElement": element}
-
-
-def build_trials(records):
-    """(nctid, isRelatedTo) from the clinical entries' registry IDs."""
-    nct_ids, registrations = [], []
-    for trial_id in tally(records, trial_ids).ranked():
+def build_trials(record):
+    """isRelatedTo: the clinical entries' trial registrations."""
+    related = []
+    for trial_id in Tally(trial_ids(record)).sorted():
         if NCT_ID.fullmatch(trial_id):
-            nct_ids.append(trial_id)
+            related.append(
+                {
+                    "@type": "CreativeWork",
+                    "identifier": trial_id,
+                    "url": f"https://clinicaltrials.gov/study/{trial_id}",
+                    "relationship": "clinical trial registration",
+                }
+            )
         elif REGISTRY_ID.fullmatch(trial_id) and not trial_id.startswith("NCT"):
-            registrations.append(trial_id)
+            related.append(
+                {"@type": "CreativeWork", "identifier": trial_id, "relationship": "clinical trial registration"}
+            )
         else:
-            logger.warning(f"Skipping malformed trial ID {trial_id!r}")
-    related = [
-        {"@type": "CreativeWork", "identifier": trial_id, "relationship": "clinical trial registration"}
-        for trial_id in sorted(registrations[:MAX_VALUES])
-    ]
-    return sorted(nct_ids[:MAX_VALUES]), related
+            logger.warning(f"Skipping malformed trial ID {trial_id!r} on adjuvant {record['id']}")
+    return related
 
 
-def build_description(records, collection_size, agents, condition):
-    """The templated description for one disease area."""
+def build_description(record, name, agents):
+    """The templated description of one adjuvant."""
+    sentences = [f"{name} is a vaccine adjuvant in the NIAID Vaccine Adjuvant Compendium (VAC)."]
+    if natures := list(dict.fromkeys(chemical_natures(record))):
+        sentences.append(f"Chemical nature: {_join(natures)}.")
+    if targets := list(dict.fromkeys(receptors(record))):
+        sentences.append(f"{'Receptor' if len(targets) == 1 else 'Receptors'}: {_join(targets)}.")
+    if mechanism := _clean(record.get("mechanismofAction")):
+        sentences.append(f"Mechanism of action: {mechanism.rstrip('.')}.")
+
     hosts = Counter()
-    for record in records:
-        for entry in preclinicals(record):
-            host = _clean(_get(entry, "preclinicalHostSpecies", "name"))
-            if host and host != "Other":
-                hosts[HOST_DESCRIPTIONS.get(host, host.lower())] += 1
-    preclinical_count = sum(len(preclinicals(record)) for record in records)
-    clinical_count = sum(len(clinicals(record)) for record in records)
-    clinical_adjuvants = sum(1 for record in records if clinicals(record))
-
-    evaluated = "has" if collection_size == 1 else "have"
-    in_hosts = f" in {_join(host for host, _ in hosts.most_common())}" if hosts else ""
-    clinical = (
-        f", and {clinical_adjuvants} of them in {_plural(clinical_count, 'clinical study', 'clinical studies')}"
-        if clinical_count
-        else ""
-    )
-    against = (
-        f", against {_plural(len(agents), 'pathogen', 'pathogens')} including {_join(agents.ranked()[:5])}"
-        if len(agents)
-        else ""
-    )
-    return (
-        f"Vaccine adjuvant records for {condition} available through the NIAID Vaccine Adjuvant Compendium (VAC). "
-        f"{_plural(collection_size, 'adjuvant', 'adjuvants')} {evaluated} been evaluated in "
-        f"{_plural(preclinical_count, 'preclinical study', 'preclinical studies')}{in_hosts}{clinical}{against}. "
-        "Each VAC record describes the adjuvant's receptor targets, immune profile, formulation and product grade, "
-        "lists supporting publications, and names a point of contact at the intellectual property holder."
-    )
+    for entry in preclinicals(record):
+        host = _clean(_get(entry, "preclinicalHostSpecies", "name"))
+        if host and host != "Other":
+            hosts[HOST_DESCRIPTIONS.get(host, host.lower())] += 1
+    studies = []
+    if preclinical_count := len(preclinicals(record)):
+        in_hosts = f" in {_join(host for host, _ in hosts.most_common())}" if hosts else ""
+        studies.append(f"{_plural(preclinical_count, 'preclinical study', 'preclinical studies')}{in_hosts}")
+    if clinical_count := len(clinicals(record)):
+        studies.append(_plural(clinical_count, "clinical study", "clinical studies"))
+    if studies:
+        if len(agents) > 5:
+            against = f", against {len(agents)} pathogens including {_join(agents.ranked()[:5])}"
+        else:
+            against = f", against {_join(agents.ranked())}" if len(agents) else ""
+        sentences.append(f"VAC lists {', and '.join(studies)}{against}.")
+    return " ".join(sentences)
 
 
 # ---------------------------------------------------------------------------
@@ -881,14 +678,15 @@ def build_description(records, collection_size, agents, condition):
 # ---------------------------------------------------------------------------
 
 
-def build_record(records, area, pathogen_id, collection_size):
-    """Build the DataCollection record for one VAC disease area from its adjuvants."""
-    condition = DISEASE_AREAS[area][0]
-    url = f"{VAC_URL}/browse?pathogenIds={pathogen_id}"
+def build_record(record):
+    """Build the Sample record for one VAC adjuvant."""
+    url = f"{VAC_URL}/view?id={record['id']}"
     output = {
         "@context": "http://schema.org/",
-        "@type": "DataCollection",
-        "_id": f"vac_{area_slug(area)}",
+        "@type": "Sample",
+        "additionalType": "BioSample",
+        "_id": f"vac_{record['id']}",
+        "identifier": str(record["id"]),
         "url": url,
         "includedInDataCatalog": {
             "@type": "DataCatalog",
@@ -897,74 +695,56 @@ def build_record(records, area, pathogen_id, collection_size):
             "versionDate": datetime.date.today().isoformat(),
             "archivedAt": url,
         },
-        "name": f"Vaccine adjuvant records for {condition} at the Vaccine Adjuvant Compendium",
-        # minValue, as in pathoplexus.
-        "collectionSize": {"@type": "QuantitativeValue", "minValue": collection_size, "unitText": "adjuvants"},
+        "sampleType": SAMPLE_TYPE,
         "conditionsOfAccess": "Open",
         "usageInfo": USAGE_INFO,
         "creditText": CREDIT_TEXT,
-        "about": ABOUT,
-        "exampleOfWork": EXAMPLE_OF_WORK,
         "topicCategory": TOPIC_CATEGORIES,
-        "isBasedOn": [IS_BASED_ON],
+        "author": build_authors(record),
     }
 
-    agents = tally(records, infectious_agents)
-    insert_value(output, "description", build_description(records, collection_size, agents, condition), extend=True)
+    name = _clean(record.get("adjuvantName"))
+    if name:
+        output["name"] = name
+    if vo_id := _clean(record.get("voId")):
+        output["sameAs"] = f"http://purl.obolibrary.org/obo/{vo_id}"
 
-    created = [_to_iso_date(record["createdDate"]) for record in records if record.get("createdDate")]
-    modified = [_to_iso_date(record["lastUpdated"]) for record in records if record.get("lastUpdated")]
-    if created := [date for date in created if date]:
-        insert_value(output, "dateCreated", min(created))
-    if modified := [date for date in modified if date]:
-        insert_value(output, "dateModified", max(modified))
+    agents = Tally(infectious_agents(record))
+    output["description"] = build_description(record, name or f"VAC adjuvant {record['id']}", agents)
 
-    insert_value(output, "author", build_authors(records))
-    if parts := build_has_part(records):
-        insert_value(output, "hasPart", parts)
+    if created := _to_iso_date(record.get("createdDate")):
+        output["dateCreated"] = created
+    if modified := _to_iso_date(record.get("lastUpdated")):
+        output["dateModified"] = modified
 
     for key, values in (
-        ("species", tally(records, host_species)),
+        ("species", Tally(host_species(record))),
         ("infectiousAgent", agents),
-        ("healthCondition", tally(records, health_conditions)),
+        ("healthCondition", Tally(health_conditions(record))),
     ):
-        if names := values.top():
-            insert_value(output, key, [defined_term(name) for name in names])
+        if terms := values.sorted():
+            output[key] = [defined_term(term) for term in terms]
 
-    if techniques := tally(records, measurement_techniques).top():
-        insert_value(output, "measurementTechnique", [{"@type": "DefinedTerm", "name": name} for name in techniques])
-    if words := tally(records, keywords).top():
-        insert_value(output, "keywords", words)
+    if techniques := Tally(measurement_techniques(record)).sorted():
+        output["measurementTechnique"] = [{"@type": "DefinedTerm", "name": term} for term in techniques]
+    if words := Tally(keywords(record)).sorted():
+        output["keywords"] = words
 
-    if sample := build_sample(records):
-        insert_value(output, "sample", sample)
-
-    nct_ids, registrations = build_trials(records)
-    if nct_ids:
-        insert_value(output, "nctid", nct_ids)
-    if registrations:
-        insert_value(output, "isRelatedTo", registrations)
+    if registrations := build_trials(record):
+        output["isRelatedTo"] = registrations
 
     # The hub's citations stage reads pmids as one comma-separated string.
-    if pmids := tally(records, pubmed_ids).top():
-        insert_value(output, "pmids", ", ".join(sorted(pmids, key=int)))
+    if pmids := Tally(pubmed_ids(record)).sorted():
+        output["pmids"] = ", ".join(sorted(pmids, key=int))
 
-    if any(_get(record, "supportedByNiad", "value") for record in records):
-        insert_value(output, "funding", [NIAID_GRANT])
+    if _get(record, "supportedByNiad", "value"):
+        output["funding"] = [NIAID_GRANT]
 
     return output
 
 
 def parse():
-    """Yield one DataCollection record per VAC disease area."""
-    records = [record for record in iter_vac_records() if is_published(record)]
-    pathogen_ids = area_pathogen_ids(records)
-    for area in sorted(pathogen_ids.keys() - DISEASE_AREAS.keys()):
-        logger.warning(f"Skipping VAC disease area {area!r}: not in the grouping-term table")
-    for area in DISEASE_AREAS:
-        members = [subset for subset in (in_area(record, area) for record in records) if subset]
-        if not members:
-            logger.warning(f"No published adjuvants in VAC disease area {area!r}")
-            continue
-        logger.info(f"Building the {area} DataCollection from {len(members)} adjuvants")
-        yield build_record(members, area, pathogen_ids[area], get_collection_size(pathogen_ids[area]))
+    """Yield one Sample record per published VAC adjuvant."""
+    for record in iter_vac_records():
+        if is_published(record):
+            yield build_record(record)
