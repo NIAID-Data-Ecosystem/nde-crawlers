@@ -1,5 +1,5 @@
-from hub.dataload.nde import NDESourceSampleUploader
+from hub.dataload.nde import NDESourceUploader
 
 
-class BacdiveUploader(NDESourceSampleUploader):
+class BacdiveUploader(NDESourceUploader):
     name = "bacdive"

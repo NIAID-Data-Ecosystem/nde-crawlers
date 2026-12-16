@@ -5,11 +5,6 @@ import time
 
 import dateutil.parser
 import requests
-from atcc_crawler import get_atcc_data
-from ccug_crawler import get_ccug_data
-from jcm_crawler import get_jcm_data
-from kctc_crawler import get_kctc_data
-from ucccb_crawler import get_ucccb_data
 
 import bacdive
 
@@ -139,378 +134,6 @@ def _to_iso_date(val):
     return first.date().isoformat()
 
 
-def _extract_collection_number(ccn, prefix):
-    """Extract the collection-specific identifier from a culture collection string.
-
-    Handles forms like 'ATCC 123', 'ATCC-123', and 'ATCC123'.
-    Returns None when no identifier can be extracted.
-    """
-    raw = str(ccn or "").strip()
-    if not raw:
-        return None
-
-    match = re.match(rf"(?i)^{re.escape(prefix)}(?:[\s\-_:]+)?(.+)$", raw)
-    if match and (identifier := match.group(1).strip()):
-        return identifier
-
-    parts = raw.split(None, 1)
-    if len(parts) > 1 and parts[1].strip():
-        return parts[1].strip()
-
-    return None
-
-
-_TEMPERATURE_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(\S.*)?$")
-
-
-def parse_temperature(value, minimum=None, maximum=None):
-    """Parse temperature string(s) into a normalized QuantitativeValue dict.
-
-    ``value`` is the main/optimal temperature; optional ``minimum``/``maximum`` add
-    minValue/maxValue (UCCCB exposes the three separately). Sources differ in
-    spacing and degree glyph ('30°C', '30 ℃', '28ºC'), so the number is pulled out
-    with a regex and the unit is normalized to '°C'. Returns {} if nothing parses.
-    """
-    result = {}
-    for key, raw in (("value", value), ("minValue", minimum), ("maxValue", maximum)):
-        if raw and (m := _TEMPERATURE_RE.match(str(raw))):
-            result[key] = float(m.group(1))
-    if not result:
-        return {}
-    return {"@type": "QuantitativeValue", "unitText": "°C", **result}
-
-
-def get_sample_state(dsm_number):
-    """Return the DSMZ catalogue delivery forms for a DSM number, e.g.
-    ['Freeze Dried', 'Active culture on request', 'DNA']. Returns [] if unavailable.
-
-    The delivery forms are not exposed via the strains JSON API (its supplyForms field is
-    empty); they live in a static per-strain price fragment on the DSMZ website.
-    """
-    url = (
-        "https://www.dsmz.de/fileadmin/cataloguepriceinformation/"
-        f"priceinformation_DSM_{dsm_number}.html"
-    )
-    try:
-        resp = requests.get(url, timeout=20)
-    except requests.RequestException as e:
-        logger.warning(f"Could not fetch delivery forms for DSM {dsm_number}: {e}")
-        return []
-    if resp.status_code != 200:
-        return []
-    m = re.search(r"delivery forms and prices are:(.*?)Price Category", resp.text, re.S)
-    block = m.group(1) if m else resp.text
-    rows = re.findall(r'<td>([^<]+?)</td>\s*<td[^>]*>&nbsp;</td>\s*<td align="right">', block)
-    return [n.strip() for n in rows if n.strip().lower() != "delivery form"]
-
-
-def parse_dsm(ccn, output):
-    """Parse DSMZ catalogue data for a culture collection number (e.g. 'DSM 1234') and insert into the output dict.
-        Example:  https://www.dsmz.de/collection/catalogue/details/culture/DSM-14760
-                  https://api.strains.dsmz.de/dsm/14760
-                  https://api.bacdive.dsmz.de/v2/fetch/100
-    """
-    dsm_number = _extract_collection_number(ccn, "DSM")
-    if not dsm_number:
-        logger.warning(f"Could not parse DSM number from culture collection value: {ccn}")
-        return
-
-    request_url = f"https://api.strains.dsmz.de/dsm/{dsm_number}"
-    try:
-        resp = requests.get(request_url, timeout=20)
-    except requests.RequestException as e:
-        logger.warning(f"Could not fetch DSMZ strains data for {ccn}: {e}")
-        return
-    if resp.status_code != 200:
-        return
-    data = resp.json()
-    if not _as_list(data.get("collections")):
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "Leibniz-Institute DSMZ",
-        "url": "https://www.dsmz.de/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://www.dsmz.de/collection/catalogue/details/culture/DSM-{dsm_number}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "Germany",
-        "administrativeType": "country",
-        "locationType": "item location",
-    }
-    insert_value(output, "spatialCoverage", item_location)
-    if sample_state := get_sample_state(dsm_number):
-        insert_value(output, "sampleState", sample_state)
-        for state in _as_list(output["sampleState"]):
-            if "on request" in state.lower():
-                insert_value(output, "creativeWorkStatus", ["Available", "Bespoke"])
-                break
-
-    sample_storage = {}
-
-    if growth_temp := _as_list(data.get("growthConditions")):
-        if growth_temp[0].get("optimalTemperature") and growth_temp[0].get("minimalTemperature") and growth_temp[0].get("maximalTemperature"):
-            sample_storage["@type"] = "QuantitativeValue"
-            sample_storage["value"] = growth_temp[0].get("optimalTemperature")
-            sample_storage["minValue"] = growth_temp[0].get("minimalTemperature")
-            sample_storage["maxValue"] = growth_temp[0].get("maximalTemperature")
-            sample_storage["unitText"] = "°C"
-        elif test_temp := _as_list(growth_temp[0].get("testsTemperature")):
-            sample_storage["@type"] = "QuantitativeValue"
-            sample_storage["minValue"] = test_temp[0].get("minimal")
-            sample_storage["maxValue"] = test_temp[0].get("maximal")
-            sample_storage["unitText"] = "°C"
-
-    if sample_storage:
-        insert_value(output, "sampleStorageTemperature", sample_storage)
-
-    insert_value(
-        output,
-        "usageInfo",
-        {"@type": "CreativeWork", "description": "Nagoya Protocol Restrictions"},
-    )
-
-    if date := _as_list(data.get("origin")):
-        if date[0].get("sampleDate"):
-            insert_value(output, "dateCollected", _to_iso_date(date[0].get("sampleDate")))
-
-    output["sampleAvailability"] = True
-
-def parse_kctc(ccn, output):
-    kctc_number = _extract_collection_number(ccn, "KCTC")
-    if not kctc_number:
-        logger.warning(f"Could not parse KCTC number from culture collection value: {ccn}")
-        return
-
-    data = get_kctc_data(kctc_number)
-    if not data:
-        logger.warning(f"Could not fetch KCTC data for {ccn}")
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "Korean Collection for Type Cultures (KCTC)",
-        "url": "https://kctc.kribb.re.kr/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://kctc.kribb.re.kr/collections/view?sn={kctc_number}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "South Korea",
-        "administrativeType": "country",
-        "locationType": "item location",
-    }
-    insert_value(output, "spatialCoverage", item_location)
-
-    insert_value(output, "sampleState", data.get("Price"))
-
-    if sample_storage := parse_temperature(data.get("Temperature")):
-        insert_value(output, "sampleStorageTemperature", sample_storage)
-
-    output["sampleAvailability"] = True
-
-    if mta := data.get("MTA Restrictions"):
-        insert_value(output, "usageInfo", {"@type": "CreativeWork", "description": mta})
-    if data.get("Price"):
-        insert_value(output, "creativeWorkStatus", ["Available"])
-
-def parse_jcm(ccn, output):
-    jcm_number = _extract_collection_number(ccn, "JCM")
-    if not jcm_number:
-        logger.warning(f"Could not parse JCM number from culture collection value: {ccn}")
-        return
-
-    data = get_jcm_data(jcm_number)
-    if not data:
-        logger.warning(f"Could not fetch JCM data for {ccn}")
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "Japan Collection of Microorganisms (JCM)",
-        "url": "https://www.jcm.riken.jp/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://www.jcm.riken.jp/cgi-bin/jcm/jcm_number?JCM={jcm_number}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "Japan",
-        "administrativeType": "country",
-        "locationType": "item location",
-    }
-    insert_value(output, "spatialCoverage", item_location)
-
-    if sample_storage := parse_temperature(data.get("Temperature")):
-        insert_value(output, "sampleStorageTemperature", sample_storage)
-
-    delivery = []
-    if d := data.get("Domestic"):
-        delivery.append(f"Domestic: {d}")
-    if o := data.get("Overseas"):
-        delivery.append(f"Overseas: {o}")
-    if delivery:
-        insert_value(output, "sampleState", " ".join(delivery))
-
-    insert_value(output, "sampleAvailability", True)
-
-    if data.get("Domestic") or data.get("Overseas"):
-        insert_value(output, "creativeWorkStatus", "Available")
-    if "culture on request" in data.get("Domestic", "").lower() or "culture on request" in data.get("Overseas", "").lower():
-        insert_value(output, "creativeWorkStatus", "Bespoke")
-
-    # JCM's "Source" is the isolation source ("Soil", "Feces of a pig [13187]"), not a place:
-    # a sample type, as BacDive's own isolation "sample type" is. Drop JCM's reference number.
-    if source := re.sub(r"\s*\[\d+\]\s*$", "", data.get("Source") or "").strip():
-        insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": source})
-
-def parse_ccug(ccn, output):
-    ccug_number = _extract_collection_number(ccn, "CCUG")
-    if not ccug_number:
-        logger.warning(f"Could not parse CCUG number from culture collection value: {ccn}")
-        return
-
-    data = get_ccug_data(ccug_number)
-    if not data:
-        logger.warning(f"Could not fetch CCUG data for {ccn}")
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "Culture Collection University of Gothenburg (CCUG)",
-        "url": "https://www.ccug.se/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://www.ccug.se/strain?id={ccug_number}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "Sweden",
-        "administrativeType": "country",
-        "locationType": "item location",
-    }
-    insert_value(output, "spatialCoverage", item_location)
-
-    insert_value(output, "sampleState", "freeze-dried (lyophilized) biomass in sealed glass ampoules")
-
-    sample_storage = {
-        "@type": "QuantitativeValue",
-        "minValue": 4,
-        "maxValue": 8,
-        "unitText": "°C",
-    }
-    insert_value(output, "sampleStorageTemperature", sample_storage)
-    insert_value(output, "sampleAvailability", True)
-    insert_value(output, "creativeWorkStatus", "Available")
-    if spatial_coverage := data.get("Sample Origin"):
-        insert_value(
-            output,
-            "spatialCoverage",
-            {"@type": "AdministrativeArea", "name": spatial_coverage, "locationType": "collection"},
-        )
-
-
-def parse_atcc(ccn, output):
-    atcc_number = _extract_collection_number(ccn, "ATCC")
-    if not atcc_number:
-        logger.warning(f"Could not parse ATCC number from culture collection value: {ccn}")
-        return
-
-    data = get_atcc_data(atcc_number)
-    if not data:
-        logger.warning(f"Could not fetch ATCC data for {ccn}")
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "American Type Culture Collection (ATCC)",
-        "url": "https://www.atcc.org/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://www.atcc.org/products/{atcc_number}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "Worldwide",
-        "locationType": "item location",
-    }
-
-    insert_value(output, "spatialCoverage", item_location)
-    if sample_state := data.get("Product Format"):
-        insert_value(output, "sampleState", sample_state)
-
-    if sample_storage := parse_temperature(data.get("Temperature")):
-        insert_value(output, "sampleStorageTemperature", sample_storage)
-
-    insert_value(output, "sampleAvailability", True)
-
-    # Permits & Restrictions (list of {title, text}) -> single usageInfo description
-    permits = data.get("Permits & Restrictions") or []
-    if usage := " ".join(
-        ": ".join(part for part in (p.get("title"), p.get("text")) if part)
-        for p in permits
-    ):
-        insert_value(output, "usageInfo", {"@type": "CreativeWork", "description": usage})
-
-    insert_value(output, "creativeWorkStatus", "Available")
-
-    if spatial_coverage := data.get("Geographical isolation"):
-        insert_value(
-            output,
-            "spatialCoverage",
-            {"@type": "AdministrativeArea", "name": spatial_coverage, "locationType": "collection"},
-        )
-
-def parse_ucccb(ccn, output):
-    data = get_ucccb_data(ccn)
-    if not data:
-        logger.warning(f"Could not fetch UCCCB data for {ccn}")
-        return
-    included_in_data_catalog = {
-        "@type": "DataCatalog",
-        "name": "University of Coimbra Bacteria Culture Collection (UCCCB)",
-        "url": "https://ucccb.uc.pt/",
-        "versionDate": datetime.date.today().isoformat(),
-        "archivedAt": f"https://ucccb.uc.pt/strain-details/?detail={ccn}",
-    }
-    insert_value(output, "includedInDataCatalog", included_in_data_catalog)
-
-    item_location = {
-        "@type": "AdministrativeArea",
-        "name": "Portugal",
-        "administrativeType": "country",
-        "locationType": "item location",
-    }
-    insert_value(output, "spatialCoverage", item_location)
-
-    if sample_storage := parse_temperature(
-        data.get("Optimal Temperature(s)"),
-        data.get("Minimum Temperature"),
-        data.get("Maximum Temperature"),
-    ):
-        if name := data.get("Preservation Procedures Used"):
-            sample_storage["name"] = name
-        insert_value(output, "sampleStorageTemperature", sample_storage)
-
-    insert_value(output, "sampleAvailability", True)
-    insert_value(output, "creativeWorkStatus", "Available")
-    if spatial_coverage := data.get("Country"):
-        insert_value(
-            output,
-            "spatialCoverage",
-            {
-                "@type": "AdministrativeArea",
-                "name": spatial_coverage,
-                "administrativeType": "country",
-                "locationType": "collection",
-            },
-        )
-    if date := data.get("Date of isolation"):
-        insert_value(output, "dateCollected", _to_iso_date(date))
-
-
 def parse():
     for bid, record in iter_bacdive_records():
         general = record.get("General") or {}
@@ -528,7 +151,7 @@ def parse():
 
         output = {
             "@context": "http://schema.org/",
-            "@type": "Sample",
+            "@type": "Dataset",
             "_id": f"bacdive_{_id}",
             "identifier": str(_id),
             "url": url,
@@ -544,6 +167,8 @@ def parse():
             "license": "https://creativecommons.org/licenses/by/4.0/",
             "isAccessibleForFree": False
         }
+        # The strain
+        sample = {"@type": "Sample"}
 
         if desc := general.get("description"):
             insert_value(output, "description", desc, extend=True)
@@ -570,57 +195,30 @@ def parse():
             if name := syn.get("synonym"):
                 insert_value(output, "infectiousAgent", {"@type": "DefinedTerm", "name": name})
 
-        # Culture-collection numbers → alternateIdentifier; DSM rows → sameAs URL
+        # Culture-collection numbers and strain designations → sample.identifier
         ccns = []
         if ccn_str := literature.get("culture collection no."):
             ccns.extend(c.strip() for c in str(ccn_str).split(",") if c.strip())
         if dsm := general.get("DSM-Number"):
             if f"DSM {dsm}" not in ccns:
                 ccns.append(f"DSM {dsm}")
+        designations = [d.strip() for d in str(natc.get("strain designation") or "").split(",") if d.strip()]
+        strain_ids = list(dict.fromkeys(ccns + designations))
 
         # Matches the BacDive page name: species (first 3 of culture collection nos. + strain designations)
         if species := (natc.get("LPSN") or {}).get("species") or natc.get("species"):
-            designations = [d.strip() for d in str(natc.get("strain designation") or "").split(",") if d.strip()]
-            strain_ids = list(dict.fromkeys(ccns + designations))[:3]
-            output["name"] = f"{species} ({', '.join(strain_ids)})" if strain_ids else species
+            output["name"] = f"{species} ({', '.join(strain_ids[:3])})" if strain_ids else species
 
-        for ccn in dict.fromkeys(ccns):
-            insert_value(output, "alternateIdentifier", ccn)
-            if ccn.upper().startswith("DSM "):
-                num = ccn.split(" ", 1)[1].strip()
-                insert_value(
-                    output,
-                    "sameAs",
-                    f"https://www.dsmz.de/collection/catalogue/details/culture/DSM-{num}",
-                )
-
-            if ccn.upper().startswith("DSM"):
-                logger.debug(f"Parsing DSMZ data for {ccn}...")
-                parse_dsm(ccn, output)
-            if ccn.upper().startswith("KCTC"):
-                logger.debug(f"Parsing KCTC data for {ccn}...")
-                parse_kctc(ccn, output)
-            if ccn.upper().startswith("JCM"):
-                logger.debug(f"Parsing JCM data for {ccn}...")
-                parse_jcm(ccn, output)
-            if ccn.upper().startswith("CCUG"):
-                logger.debug(f"Parsing CCUG data for {ccn}...")
-                parse_ccug(ccn, output)
-            if ccn.upper().startswith("ATCC"):
-                logger.debug(f"Parsing ATCC data for {ccn}...")
-                parse_atcc(ccn, output)
-            if ccn.upper().startswith("UCCCB"):
-                logger.debug(f"Parsing UCCCB data for {ccn}...")
-                parse_ucccb(ccn, output)
+        for strain_id in strain_ids:
+            insert_value(sample, "identifier", strain_id)
 
         # Isolation entries (single dict or list)
+        dates = {}
         for iso in _as_list(isolation_root.get("isolation")):
             if st := iso.get("sample type"):
-                insert_value(output, "sampleType", {"@type": "DefinedTerm", "name": st})
+                insert_value(sample, "sampleType", {"@type": "DefinedTerm", "name": st})
 
-            # Where the strain was isolated. The NDE schema (2026-11-18) dropped
-            # locationOfOrigin and itemLocation: both are spatialCoverage places now,
-            # told apart by locationType (the collections' own places above are "item location").
+            # Where the strain was isolated
             loc = {"@type": "AdministrativeArea", "locationType": "collection"}
             if country := iso.get("country"):
                 loc["name"] = country
@@ -654,19 +252,26 @@ def parse():
                 )
             if host := iso.get("host species"):
                 insert_value(output, "species", {"@type": "DefinedTerm", "name": host})
-            if d := _to_iso_date(iso.get("isolation date")):
-                output.setdefault("dateProcessed", d)
-            if d := _to_iso_date(iso.get("sampling date")):
-                output.setdefault("dateCollected", d)
+            for key in ("sampling date", "isolation date"):
+                if d := _to_iso_date(iso.get(key)):
+                    dates.setdefault(key, d)
             for key in ("enrichment culture composition", "isolation procedure"):
                 if val := iso.get(key):
-                    insert_value(output, "collectionMethod", val)
+                    insert_value(sample, "collectionMethod", val)
 
-        # Isolation source categories → environmentalSystem
+        # A Dataset's sample record has no date properties
+        for key, d in dates.items():
+            insert_value(
+                output,
+                "temporalCoverage",
+                {"@type": "TemporalInterval", "name": key, "temporalType": "collection", "startDate": d, "endDate": d},
+            )
+
+        # Isolation source categories ("#Host", "#Mammals") → keywords; a Dataset has no environmentalSystem
         for cat in _as_list(isolation_root.get("isolation source categories")):
             for _, v in cat.items():
-                if v:
-                    insert_value(output, "environmentalSystem", {"@type": "DefinedTerm", "name": v})
+                if v and (v := v.lstrip("#").strip()):
+                    insert_value(output, "keywords", v)
 
         # Sequence information → isBasisFor (Genome + 16S accessions)
         for key in ("Genome sequences", "16S sequences"):
@@ -726,23 +331,23 @@ def parse():
         for cell in _as_list(morphology.get("cell morphology")):
             gs = cell.get("gram stain")
             if gs in ("positive", "negative"):
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": f"gram {gs}"})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": f"gram {gs}"})
             if shape := cell.get("cell shape"):
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": shape})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": shape})
             mot = cell.get("motility")
             if mot == "yes":
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": "motile"})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": "motile"})
             elif mot == "no":
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": "non-motile"})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": "non-motile"})
             if length := _parse_quantitative_length(cell.get("cell length"), "cell length"):
-                insert_value(output, "associatedPhenotype", length)
+                insert_value(sample, "associatedPhenotype", length)
         for mc in _as_list(morphology.get("multicellular morphology")):
             if name := mc.get("complex name"):
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": name})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": name})
             if color := mc.get("complex color"):
-                insert_value(output, "associatedPhenotype", {"@type": "DefinedTerm", "name": color})
+                insert_value(sample, "associatedPhenotype", {"@type": "DefinedTerm", "name": color})
 
-        if isinstance(output.get("includedInDataCatalog"), list):
-            output["additionalType"] = "BioSample"
+        if len(sample) > 1:
+            output["sample"] = sample
 
         yield output
