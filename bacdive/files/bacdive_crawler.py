@@ -156,6 +156,7 @@ def _to_iso_date(val):
 
 
 def parse():
+    count = 0
     for bid, record in iter_bacdive_records():
         general = record.get("General") or {}
         natc = record.get("Name and taxonomic classification") or {}
@@ -383,4 +384,9 @@ def parse():
         if len(sample) > 1:
             output["sample"] = sample
 
+        count += 1
         yield output
+
+    # ndjson.py saves whatever parse() yielded
+    if not count:
+        raise RuntimeError("BacDive gave no records")
