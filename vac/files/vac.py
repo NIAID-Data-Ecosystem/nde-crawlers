@@ -368,22 +368,24 @@ def _to_iso_date(val):
     return dt
 
 
-def iter_vac_records():
-    page = 1
-    pageSize = 100
-    url = f"https://vac.niaid.nih.gov/api/adjuvant/search?clinicalTrial=-1&page={page}&pageSize={pageSize}"
+def _vac_json(endpoint, **params):
+    """The JSON of an adjuvant API request; raises on an HTTP error."""
+    response = requests.get(f"{VAC_URL}/api/adjuvant/{endpoint}", params=params, timeout=120)
+    response.raise_for_status()
+    return response.json()
 
-    data = requests.get(url).json()
-    total_records = data["count"]
-    total_pages = math.ceil(total_records / pageSize)
+
+def iter_vac_records():
+    """Every adjuvant record: the search's ids, each fetched with /get."""
+    page_size = 100
+    data = _vac_json("search", clinicalTrial=-1, page=1, pageSize=page_size)
+    total_pages = math.ceil(data["count"] / page_size)
     for page in range(1, total_pages + 1):
-        print(f"Fetching page {page} of {total_pages}...")
-        url = f"https://vac.niaid.nih.gov/api/adjuvant/search?clinicalTrial=-1&page={page}&pageSize={pageSize}"
-        data = requests.get(url).json()
-        for record in data["records"]:
-            print(f"Fetching record {record['id']}...")
-            record = requests.get(f"https://vac.niaid.nih.gov/api/adjuvant/get?id={record['id']}")
-            yield record.json()
+        logger.info(f"Fetching search page {page} of {total_pages}")
+        if page > 1:
+            data = _vac_json("search", clinicalTrial=-1, page=page, pageSize=page_size)
+        for item in data["records"]:
+            yield _vac_json("get", id=item["id"])
 
 
 # ---------------------------------------------------------------------------
@@ -884,6 +886,10 @@ def build_record(record):
 
 def parse():
     """Yield one Sample record per published VAC adjuvant."""
+    count = 0
     for record in iter_vac_records():
         if is_published(record):
+            count += 1
             yield build_record(record)
+    if not count:
+        raise RuntimeError("VAC returned no published adjuvants")
