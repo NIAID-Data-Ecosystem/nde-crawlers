@@ -37,6 +37,7 @@ PLACEHOLDER_TERMS = frozenset(
         "unknown",
         "normal",
         "disease",
+        "(placeholder)",
     }
 )
 
