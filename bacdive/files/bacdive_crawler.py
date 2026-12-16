@@ -1,4 +1,5 @@
 import datetime
+import html
 import logging
 import re
 import time
@@ -85,6 +86,14 @@ def _as_list(v):
         return [v]
     return v
 
+
+# Markup tags such as <I>, </i>, <sub>; not a "<" or ">" in text.
+_TAG_RE = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>")
+
+
+def _strip_tags(text):
+    """`text` without markup tags or entities, whitespace collapsed."""
+    return " ".join(html.unescape(_TAG_RE.sub("", str(text))).split())
 
 
 _LENGTH_RE = re.compile(
@@ -221,7 +230,7 @@ def parse():
         # Isolation entries (single dict or list)
         dates = {}
         for iso in _as_list(isolation_root.get("isolation")):
-            if st := iso.get("sample type"):
+            if st := _strip_tags(iso.get("sample type") or ""):
                 insert_value(sample, "sampleType", {"@type": "DefinedTerm", "name": st})
 
             # Where the strain was isolated
@@ -300,7 +309,7 @@ def parse():
                 entry["pmid"] = str(pmid)
             if d := lit.get("DOI"):
                 entry["doi"] = d
-            if title := lit.get("title"):
+            if title := _strip_tags(lit.get("title") or ""):
                 entry["name"] = title
             if journal := lit.get("journal"):
                 entry["journalName"] = journal
