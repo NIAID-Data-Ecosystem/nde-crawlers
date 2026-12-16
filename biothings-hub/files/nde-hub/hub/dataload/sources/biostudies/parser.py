@@ -106,11 +106,8 @@ def parse_file(doc, accno):
                     continue
 
                 if key == "attachto":
-                    attachto_clean = value.casefold().replace(" ", "").strip().rstrip("/")
-                    if attachto_clean.startswith("http://") or attachto_clean.startswith("https://"):
-                        attachto_url = f"{attachto_clean}/studies/{accno}"
-                    else:
-                        attachto_url = f"https://www.ebi.ac.uk/{attachto_clean}/studies/{accno}"
+                    collection = value.casefold().replace(" ", "").strip().strip("/")
+                    attachto_url = f"https://www.ebi.ac.uk/biostudies/{collection}/studies/{accno}"
 
                     output["url"] = attachto_url
                     output["includedInDataCatalog"]["archivedAt"] = attachto_url
