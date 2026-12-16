@@ -182,6 +182,10 @@ TAXON_IDS = {
     )
 }
 
+# Hosts whose notes name lab strains (additionalProperty "Animal model").
+# Human notes give ages and cell lines.
+STRAIN_HOSTS = frozenset(HOST_SPECIES) - {"Human"}
+
 # preclinicalHostSpecies.name -> description wording.
 HOST_DESCRIPTIONS = {"NHP": "non-human primate"}
 
@@ -544,6 +548,20 @@ def host_species(record):
         yield HUMAN[0]
 
 
+def strains(record):
+    """Lab strains named in the host notes of the STRAIN_HOSTS entries."""
+    for entry in preclinicals(record):
+        host = entry.get("preclinicalHostSpecies") or {}
+        note = _clean(host.get("note"))
+        if _clean(host.get("name")) not in STRAIN_HOSTS or not note:
+            continue
+        if NON_SUBJECT.fullmatch(note) or is_uninformative(note):
+            continue
+        for piece in split_list(note, LIST_SEPARATORS):
+            if not (NON_SUBJECT.fullmatch(piece) or is_uninformative(piece)):
+                yield piece
+
+
 def disease_areas(record):
     """pathogen.name / clinicalPathogen.name of each entry."""
     for entry in preclinicals(record):
@@ -657,6 +675,9 @@ def property_values(record):
     for label, field in PROPERTY_FLAGS:
         if _get(record, field, "value") is True:
             yield label, "Yes"
+    # The schema types a PropertyValue's value as a string.
+    if animal_models := Tally(strains(record)).sorted():
+        yield "Animal model", "; ".join(animal_models)
     for label, field in (("Storage", "storage"), ("Stability", "stability")):
         if (text := _clean(record.get(field))) and not is_uninformative(text):
             yield label, text
