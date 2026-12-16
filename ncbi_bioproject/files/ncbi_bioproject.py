@@ -54,6 +54,26 @@ def _date(value):
     return value if DATE.fullmatch(value) else None
 
 
+def _compared(text):
+    """A project's title or name as the two are compared: lower case, no punctuation, single spaces."""
+    return " ".join(re.sub(r"[^\w\s]", "", text.casefold()).split())
+
+
+def _project_name(title, name):
+    """A record name from a project's Title and Name, which often repeat each other (#335)."""
+    title_words, name_words = _compared(title), _compared(name)
+    if not name_words or title_words == name_words:
+        return title or name
+    if not title_words:
+        return name
+    # One that holds the other as whole words says everything the other does.
+    if f" {name_words} " in f" {title_words} ":
+        return title
+    if f" {title_words} " in f" {name_words} ":
+        return name
+    return f"{title.rstrip('.')}. {name}"
+
+
 def _project_reference(accession):
     """Another BioProject, in the shape SRA and GEO records use to point at BioProjects."""
     return {
@@ -193,13 +213,10 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
         output["url"] = PROJECT_URL.format(accession)
         output["includedInDataCatalog"]["archivedAt"] = output["url"]
 
-    # Extract title and name. Many projects repeat their title as their name (#335).
     title = (project_elem.findtext(".//ProjectDescr/Title") or "").strip()
     name = (project_elem.findtext(".//ProjectDescr/Name") or "").strip()
-    if title and name and " ".join(title.split()).casefold() != " ".join(name.split()).casefold():
-        output["name"] = f"{title}. {name}"
-    elif title or name:
-        output["name"] = title or name
+    if project_name := _project_name(title, name):
+        output["name"] = project_name
 
     # Extract description
     if desc := project_elem.findtext(".//ProjectDescr/Description"):
