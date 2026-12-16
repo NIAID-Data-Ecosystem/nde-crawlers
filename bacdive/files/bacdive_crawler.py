@@ -355,7 +355,7 @@ def parse():
                 entry["author"] = [{"@type": author_type, "name": authors}]
             if name := ref.get("title") or ref.get("catalogue"):
                 entry["name"] = name
-            if u := ref.get("doi/url"):
+            if u := str(ref.get("doi/url") or "").strip():
                 entry["url"] = f"https://doi.org/{u}" if str(u).startswith("10.") else u
             if entry:
                 entry["@type"] = "CreativeWork"
