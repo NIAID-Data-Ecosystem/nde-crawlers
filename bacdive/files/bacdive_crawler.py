@@ -155,7 +155,13 @@ def parse():
             "_id": f"bacdive_{_id}",
             "identifier": str(_id),
             "url": url,
-            "distribution": [{"@type": "DataDownload", "contentUrl": url}],
+            "distribution": [
+                {
+                    "@type": "DataDownload",
+                    "contentUrl": f"https://api.bacdive.dsmz.de/v2/fetch/{_id}",
+                    "encodingFormat": "application/json",
+                }
+            ],
             "includedInDataCatalog": {
                 "@type": "DataCatalog",
                 "name": "Bacterial Diversity Metadatabase (BacDive)",
