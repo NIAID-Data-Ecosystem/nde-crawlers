@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-BV-BRC Genomes DataCollection crawler for the NIAID Data Ecosystem.
+BV-BRC DataCollection crawler for the NIAID Data Ecosystem.
 
 Groups Bacterial and Viral Bioinformatics Resource Center genome records
 by species-level NCBI Taxonomy ID and generates one DataCollection record
-per organism.
+per organism. Influenza A genomes are grouped by subtype instead. An
+organism's surveillance, serology, sequence feature and antimicrobial
+resistance phenotype records each make a DataCollection of their own.
 
 Data source
 -----------
@@ -17,6 +19,14 @@ Bulk genome metadata is downloaded from the BV-BRC FTPS server:
     ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/genome_lineage
 
 Taxon names and species-level roll-ups are resolved from genome_lineage.
+
+The other record types are counted per taxon by the BV-BRC data API, one
+request for each type. The release files have none of them but the AMR
+phenotypes measured in a laboratory (bacteria/PATRIC_genomes_AMR.txt):
+    https://www.bv-brc.org/api/surveillance/
+    https://www.bv-brc.org/api/serology/
+    https://www.bv-brc.org/api/sequence_feature/
+    https://www.bv-brc.org/api/genome_amr/
 """
 
 import copy
@@ -24,7 +34,9 @@ import datetime as dt
 import json
 import logging
 import re
+import sys
 import time
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from ftplib import FTP, FTP_TLS
@@ -72,7 +84,9 @@ GENOME_LINEAGE_PATHS = tuple(
 )
 
 # genome_metadata column indices (0-based)
+META_GENOME_ID = 0
 META_TAXON_ID = 3
+META_SEROVAR = 6
 META_COMPLETION_DATE = 13
 META_COLLECTION_DATE = 37
 META_ISOLATION_COUNTRY = 38
@@ -80,6 +94,7 @@ META_HOST_NAME = 45
 META_DISEASE = 63
 
 # genome_summary column indices (0-based)
+SUMMARY_GENOME_ID = 0
 SUMMARY_TAXON_ID = 2
 SUMMARY_DATE_MODIFIED = 19
 
@@ -188,13 +203,18 @@ HOWTO_STEPS = [
         "ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/). Stream and "
         "aggregate three tab-separated files: 'genome_metadata' for per-taxon "
         "genome counts, isolation countries, host organisms, diseases, "
-        "collection dates, and earliest completion dates; "
+        "collection dates, earliest completion dates, and the subtype "
+        "('serovar') of influenza A genomes; "
         "'genome_summary' for the latest date_modified per taxon; and "
         "'genome_lineage' for species names and species-level taxon grouping."
     ),
     (
         "Step 2: Parse the aggregated records to generate an organism-"
-        "specific DataCollection per species-level NCBI Taxonomy ID. Use "
+        "specific DataCollection per species-level NCBI Taxonomy ID. "
+        "Influenza A genomes are grouped by subtype, such as H1N1, instead; "
+        "those without one subtype stay in the species-level "
+        "DataCollection. A group of fewer than 5 genomes gets no "
+        "DataCollection. Use "
         "the latest "
         "'date_modified' from genome_summary for 'dateModified' and "
         "the earliest 'completion_date' from genome_metadata for "
@@ -203,7 +223,9 @@ HOWTO_STEPS = [
         "Use the count of genome records for 'collectionSize'. Generate "
         "the values for 'species', 'infectiousAgent', 'url', 'name', "
         "and 'description' properties based on the information "
-        "retrieved for the NCBI taxonomy code and any templated text."
+        "retrieved for the NCBI taxonomy code and any templated text. "
+        "Leave the hosts of a bacteriophage, which are bacteria, out of "
+        "'species'."
     ),
     (
         "Step 3. Fill in manually curated fields from the BV-BRC "
@@ -213,8 +235,180 @@ HOWTO_STEPS = [
     ),
 ]
 
+# The same for the record types the data API counts; {data_type} is filled
+# in for each type.
+API_HOWTO_STEPS = [
+    (
+        "Step 1: Ask the BV-BRC data API "
+        "(https://www.bv-brc.org/api/{data_type}/) for the number of records "
+        "per NCBI Taxonomy ID, with their earliest 'date_inserted' and "
+        "latest 'date_modified' and, where the records have them, their "
+        "hosts, collection countries and collection dates."
+    ),
+    (
+        "Step 2: Generate a DataCollection per organism from these counts: "
+        "the species-level NCBI Taxonomy ID of the BV-BRC genome "
+        "collections or, for sequence features, the virus BV-BRC defines "
+        "them for. A group of fewer than 5 records gets no DataCollection. "
+        "Use the latest 'date_modified' for 'dateModified', the earliest "
+        "'date_inserted' for 'dateCreated' and the count of records for "
+        "'collectionSize'. Generate the values for 'species', "
+        "'infectiousAgent', 'spatialCoverage', 'temporalCoverage', 'url', "
+        "'name', and 'description' properties based on the information "
+        "retrieved for the NCBI taxonomy code and any templated text."
+    ),
+    (
+        "Step 3. Fill in manually curated fields from the BV-BRC "
+        "resource catalog record such as 'conditionsOfAccess', 'usageInfo'."
+    ),
+]
+
+# `about` terms for the other record types, as NDE's resource catalogs
+# carry them.
+SAMPLE_TERM = {
+    "@type": "DefinedTerm",
+    "description": "Not distinct from Specimen as a schema",
+    "displayName": "Sample",
+    "name": "Sample",
+    "url": "http://www.w3.org/ns/sosa/Sample",
+}
+
+GENE_VARIANT_TERM = {
+    "@type": "DefinedTerm",
+    "description": "Subclass of Gene",
+    "displayName": "Gene Variant",
+    "name": "GeneVariant",
+    "url": "http://purl.obolibrary.org/obo/NCIT_C97927",
+}
+
+PHENOTYPE_TERM = {
+    "@type": "DefinedTerm",
+    "description": (
+        "For the schema, consider https://bioschemas.org/types/Phenotype"
+    ),
+    "displayName": "Phenotype",
+    "name": "Phenotype",
+    "url": "http://purl.obolibrary.org/obo/NCIT_C16977",
+}
+
+# What sets the kinds of collection apart: the wording, the view on
+# bv-brc.org and, for the kinds the data API counts, what its request reads.
+# `query` selects a taxon's records in the API, `values` are the fields
+# whose values a collection lists.
+COLLECTION_TYPES = {
+    "genome": {
+        "label": "genomes",
+        "unit": "Genomes",
+        "about": ABOUT_DEFINED_TERM,
+        "url": BVBRC_VIEW_URL_TEMPLATE,
+    },
+    # A surveillance or serology record lists its taxon's whole lineage.
+    "surveillance": {
+        "label": "surveillance records",
+        "unit": "Surveillance Records",
+        "about": SAMPLE_TERM,
+        "url": (
+            "https://www.bv-brc.org/view/SurveillanceList/"
+            "?eq(taxon_lineage_ids,{code})"
+        ),
+        "data_type": "surveillance",
+        "query": "eq(taxon_lineage_ids,{code})",
+        "taxon_field": "taxon_lineage_ids",
+        "values": {
+            "hosts": "host_species",
+            "countries": "collection_country",
+        },
+        "date_field": "collection_date",
+    },
+    # The curators asked for the program behind the serology records, which
+    # is part of the contributing institution's name (issue #352).
+    "serology": {
+        "label": "serology records",
+        "unit": "Serology Records",
+        "about": SAMPLE_TERM,
+        "url": (
+            "https://www.bv-brc.org/view/SerologyList/"
+            "?eq(taxon_lineage_ids,{code})"
+        ),
+        "data_type": "serology",
+        "query": "eq(taxon_lineage_ids,{code})",
+        "taxon_field": "taxon_lineage_ids",
+        "values": {
+            "hosts": "host_species",
+            "countries": "collection_country",
+            "organizations": "contributing_institution",
+        },
+        "date_field": "collection_date",
+    },
+    # BV-BRC defines sequence features for a few viruses, each at the taxon
+    # it chose (a genus for Ebola), so these keep that taxon and its name.
+    "sfvt": {
+        "label": "sequence feature variant types",
+        "unit": "Sequence Features",
+        "about": GENE_VARIANT_TERM,
+        "url": "https://www.bv-brc.org/view/Taxonomy/{code}#view_tab=sfvt",
+        "data_type": "sequence_feature",
+        "query": "eq(taxon_id,{code})",
+        "taxon_field": "taxon_id",
+        "own_taxa": True,
+    },
+    # bv-brc.org has the AMR tab on a bacterium's page only, and a few
+    # phenotypes belong to genomes filed under a phage.
+    "amr": {
+        "label": "antimicrobial resistance phenotypes",
+        "unit": "AMR Phenotypes",
+        "about": PHENOTYPE_TERM,
+        "url": "https://www.bv-brc.org/view/Taxonomy/{code}#view_tab=amr",
+        "data_type": "genome_amr",
+        "query": "eq(genome_id,*)&genome(eq(taxon_lineage_ids,{code}))",
+        "taxon_field": "taxon_id",
+        "within": "Bacteria",
+    },
+}
+
 MAX_RETRIES = 3
 RETRY_BACKOFF = 10  # seconds, doubled each retry
+
+# Curator rules for the collections (issue #352).
+# A collection of fewer records than this is left out.
+MIN_COLLECTION_SIZE = 5
+# A description names its countries or hosts only up to this many of them.
+MAX_NAMES_IN_DESCRIPTION = 3
+# A taxon with one of these in its lineage is a bacteriophage, like one with
+# "phage" in its name. Only where the word ends there: Treponema phagedenis
+# is a bacterium.
+PHAGE_LINEAGE_NAMES = frozenset({
+    "Caudoviricetes",
+    "Microviridae",
+    "Inoviridae",
+    "Leviviricetes",
+    "Cystoviridae",
+    "Tectiviridae",
+    "Corticoviridae",
+})
+PHAGE_NAME = re.compile(r"phages?(?![a-z])", re.IGNORECASE)
+# Influenza A genomes are grouped by subtype. genome_metadata gives it in the
+# serovar column, also as "H1N1pdm09" or "H3N2v"; the lineage goes through
+# NCBI's taxon for the subtype ("H1N1 subtype") for fewer than half of them.
+INFLUENZA_A_GENUS = "Alphainfluenzavirus"
+INFLUENZA_SUBTYPE = re.compile(r"H(\d+)N(\d+)(?:pdm09|v)?", re.IGNORECASE)
+SUBTYPE_TAXON_SUFFIX = " subtype"
+# What surveillance and serology records give for no country or no host; ENV
+# is an environmental sample.
+PLACEHOLDER_VALUES = frozenset({"none", "unknown", "u", "env"})
+# The program a contributing institution of the serology records is tagged
+# with, as in "St. Jude Children's Research Hospital-CEIRS2"; the digit is
+# the contract period.
+PROGRAM_TAG = re.compile(r"-(CEIRS)\d*\b")
+PROGRAMS = {
+    "CEIRS": {
+        "@type": "Organization",
+        "name": "CEIRS",
+        "alternateName": [
+            "Centers of Excellence for Influenza Research and Surveillance",
+        ],
+    },
+}
 
 
 # ---------------------------------------------------------------------------
@@ -222,15 +416,27 @@ RETRY_BACKOFF = 10  # seconds, doubled each retry
 # ---------------------------------------------------------------------------
 
 
-def _fetch_json(url: str, timeout: int = 120, retries: int = MAX_RETRIES) -> Any:
-    """Fetch a URL and return parsed JSON, with retry on timeout."""
+def _fetch_json(
+    url: str,
+    timeout: int = 120,
+    retries: int = MAX_RETRIES,
+    form: Optional[dict[str, str]] = None,
+) -> Any:
+    """Fetch a URL and return parsed JSON, with retry on timeout.
+
+    `form` is posted as a Solr query, which the data API answers in Solr's
+    JSON: its RQL queries can't give a date range per taxon.
+    """
+    headers = {"User-Agent": "nde-bvbrc-crawler/0.1"}
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        headers["Accept"] = "application/solr+json"
+        headers["Content-Type"] = "application/solrquery+x-www-form-urlencoded"
     last_exc: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "nde-bvbrc-crawler/0.1"},
-            )
+            req = urllib.request.Request(url, data=data, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read())
         except Exception as exc:
@@ -268,8 +474,23 @@ def _iso_date(value: Optional[dt.datetime]) -> Optional[str]:
     return value.date().isoformat()
 
 
-def _make_record_id(code: str) -> str:
-    return f"bvbrc_genome_{code}"
+def _make_record_id(
+    code: str,
+    kind: str = "genome",
+    subtype: Optional[str] = None,
+) -> str:
+    record_id = f"bvbrc_{kind}_{code}"
+    if subtype:
+        record_id += f"_{subtype.lower()}"
+    return record_id
+
+
+def _influenza_subtype(value: str) -> Optional[str]:
+    """Return the influenza A subtype `value` stands for, such as "H1N1"."""
+    match = INFLUENZA_SUBTYPE.fullmatch(value.strip())
+    if not match:
+        return None
+    return f"H{int(match.group(1))}N{int(match.group(2))}"
 
 
 def _fetch_api_version() -> str:
@@ -345,9 +566,10 @@ def _species_group_from_lineage(
     species_name: str,
     lineage_ids_raw: str,
     lineage_names_raw: str,
-) -> tuple[str, str]:
+) -> tuple[str, str, bool]:
     """
-    Return the species-level taxon_id and display name for a lineage row.
+    Return the species-level taxon_id and display name for a lineage row,
+    and whether that taxon is the species entry of the lineage.
 
     BV-BRC virus genomes often use strain/subtype taxon IDs in genome_metadata,
     while the genome_lineage file carries the species name and aligned lineage
@@ -361,18 +583,46 @@ def _species_group_from_lineage(
     if species_name and len(lineage_ids) == len(lineage_names):
         for idx in range(len(lineage_names) - 1, -1, -1):
             if lineage_names[idx] == species_name:
-                return lineage_ids[idx], species_name
+                return lineage_ids[idx], species_name, True
 
     if species_name:
-        return taxon_id, species_name
+        return taxon_id, species_name, False
 
     if lineage_ids and lineage_names and len(lineage_ids) == len(lineage_names):
-        return lineage_ids[-1], lineage_names[-1]
+        return lineage_ids[-1], lineage_names[-1], False
 
-    return taxon_id, f"Organism {taxon_id}"
+    return taxon_id, f"Organism {taxon_id}", False
 
 
-def _extract_taxon_groups_ftp() -> tuple[dict[str, str], dict[str, str]]:
+def _subtype_taxon_from_lineage(
+    lineage_ids_raw: str,
+    lineage_names_raw: str,
+) -> Optional[tuple[str, str, str]]:
+    """
+    Return the influenza A subtype a lineage row goes through, with the
+    taxon_id and name of NCBI's taxon for it ("H1N1 subtype").
+    """
+    if SUBTYPE_TAXON_SUFFIX not in lineage_names_raw:
+        return None
+    lineage_ids = _split_lineage_field(lineage_ids_raw)
+    lineage_names = _split_lineage_field(lineage_names_raw)
+    if len(lineage_ids) != len(lineage_names):
+        return None
+    for lineage_id, name in zip(lineage_ids, lineage_names):
+        if name.endswith(SUBTYPE_TAXON_SUFFIX):
+            subtype = _influenza_subtype(name[: -len(SUBTYPE_TAXON_SUFFIX)])
+            if subtype:
+                return subtype, lineage_id, name
+    return None
+
+
+def _extract_taxon_groups_ftp() -> tuple[
+    dict[str, str],
+    dict[str, str],
+    dict[str, str],
+    set[str],
+    dict[str, list[str]],
+]:
     """
     Stream genome_lineage files and infer species-level grouping.
 
@@ -380,9 +630,19 @@ def _extract_taxon_groups_ftp() -> tuple[dict[str, str], dict[str, str]]:
         taxon_groups: source taxon_id -> species-level taxon_id for source
             taxon IDs that should be rolled up.
         group_names: species-level taxon_id -> species/display name.
+        group_lineages: species-level taxon_id -> the lineage names of its
+            first row, as the file gives them.
+        species_ids: the species-level taxon_ids that are the species entry
+            of a lineage. The others stand in for one: the genus or family
+            of a genome without a species, or a genome's own taxon.
+        subtype_taxa: influenza A subtype -> [taxon_id, name] of NCBI's
+            taxon for it.
     """
     taxon_groups: dict[str, str] = {}
     group_names: dict[str, str] = {}
+    group_lineages: dict[str, str] = {}
+    species_ids: set[str] = set()
+    subtype_taxa: dict[str, list[str]] = {}
     line_count = 0
     group_count = 0
     start_time = time.time()
@@ -411,7 +671,7 @@ def _extract_taxon_groups_ftp() -> tuple[dict[str, str], dict[str, str]]:
                     line_count += 1
                     continue
 
-                group_id, group_name = _species_group_from_lineage(
+                group_id, group_name, is_species = _species_group_from_lineage(
                     taxon_id,
                     fields[LINEAGE_SPECIES],
                     fields[LINEAGE_LINEAGE_IDS],
@@ -423,6 +683,22 @@ def _extract_taxon_groups_ftp() -> tuple[dict[str, str], dict[str, str]]:
 
                 if group_name:
                     group_names.setdefault(group_id, group_name)
+
+                if is_species:
+                    species_ids.add(group_id)
+
+                group_lineages.setdefault(
+                    group_id, fields[LINEAGE_LINEAGE_NAMES],
+                )
+
+                subtype_taxon = _subtype_taxon_from_lineage(
+                    fields[LINEAGE_LINEAGE_IDS],
+                    fields[LINEAGE_LINEAGE_NAMES],
+                )
+                if subtype_taxon:
+                    subtype_taxa.setdefault(
+                        subtype_taxon[0], list(subtype_taxon[1:]),
+                    )
 
                 group_count += 1
                 file_line_count += 1
@@ -454,7 +730,7 @@ def _extract_taxon_groups_ftp() -> tuple[dict[str, str], dict[str, str]]:
         "%d roll-up taxa, %d group names in %.0fs",
         line_count, group_count, len(taxon_groups), len(group_names), elapsed,
     )
-    return taxon_groups, group_names
+    return taxon_groups, group_names, group_lineages, species_ids, subtype_taxa
 
 
 def _group_taxon_id(taxon_id: str, taxon_groups: dict[str, str]) -> str:
@@ -463,14 +739,22 @@ def _group_taxon_id(taxon_id: str, taxon_groups: dict[str, str]) -> str:
 
 def _aggregate_genome_metadata(
     taxon_groups: dict[str, str],
-) -> dict[str, dict[str, Any]]:
+    influenza_groups: set[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     """
     Stream genome_metadata from FTP and aggregate per species-level taxon_id.
 
-    Returns dict of taxon_id -> {
-        genome_count, countries, hosts, diseases,
-        collection_years, earliest_completion
-    }
+    A genome of a taxon in `influenza_groups` that has a subtype is
+    aggregated under "<taxon_id>_<subtype>" instead.
+
+    Returns:
+        taxa: dict of taxon_id -> {
+            genome_count, countries, hosts, diseases,
+            collection_years, earliest_completion
+        }
+        genome_groups: genome_id -> "<taxon_id>_<subtype>" of the genomes
+            aggregated by subtype. genome_summary has no serovar column to
+            tell them by.
     """
     taxa: dict[str, dict[str, Any]] = defaultdict(lambda: {
         "genome_count": 0,
@@ -480,6 +764,7 @@ def _aggregate_genome_metadata(
         "collection_years": set(),
         "earliest_completion": None,
     })
+    genome_groups: dict[str, str] = {}
 
     line_count = 0
     start_time = time.time()
@@ -509,6 +794,12 @@ def _aggregate_genome_metadata(
                     continue
 
                 taxon_id = _group_taxon_id(source_taxon_id, taxon_groups)
+                if taxon_id in influenza_groups:
+                    subtype = _influenza_subtype(fields[META_SEROVAR])
+                    if subtype:
+                        # Interned: a million genomes share these few keys.
+                        taxon_id = sys.intern(f"{taxon_id}_{subtype}")
+                        genome_groups[fields[META_GENOME_ID].strip()] = taxon_id
                 entry = taxa[taxon_id]
                 entry["genome_count"] += 1
 
@@ -566,13 +857,17 @@ def _aggregate_genome_metadata(
         "genome_metadata complete: %d lines, %d unique taxa in %.0fs",
         line_count, len(taxa), elapsed,
     )
-    return dict(taxa)
+    return dict(taxa), genome_groups
 
 
-def _aggregate_genome_summary(taxon_groups: dict[str, str]) -> dict[str, str]:
+def _aggregate_genome_summary(
+    taxon_groups: dict[str, str],
+    genome_groups: dict[str, str],
+) -> dict[str, str]:
     """
     Stream genome_summary from FTP and return the latest date_modified
-    per species-level taxon_id.
+    per species-level taxon_id, or per subtype for the genomes in
+    `genome_groups`.
     """
     latest_modified: dict[str, str] = {}
 
@@ -598,7 +893,9 @@ def _aggregate_genome_summary(taxon_groups: dict[str, str]) -> dict[str, str]:
                     continue
 
                 source_taxon_id = fields[SUMMARY_TAXON_ID].strip()
-                taxon_id = _group_taxon_id(source_taxon_id, taxon_groups)
+                taxon_id = genome_groups.get(
+                    fields[SUMMARY_GENOME_ID].strip()
+                ) or _group_taxon_id(source_taxon_id, taxon_groups)
                 date_mod = fields[SUMMARY_DATE_MODIFIED].strip()
 
                 if taxon_id and date_mod:
@@ -631,6 +928,140 @@ def _aggregate_genome_summary(taxon_groups: dict[str, str]) -> dict[str, str]:
         line_count, len(latest_modified), elapsed,
     )
     return latest_modified
+
+
+# ---------------------------------------------------------------------------
+# Data API aggregation
+# ---------------------------------------------------------------------------
+
+
+def _fetch_taxon_names(taxon_ids: list[str]) -> dict[str, str]:
+    """Return the names BV-BRC's taxonomy has for taxon IDs."""
+    taxa = _fetch_json(
+        f"{API_BASE}/taxonomy/?in(taxon_id,({','.join(taxon_ids)}))"
+        f"&select(taxon_id,taxon_name)&limit({len(taxon_ids)})"
+        "&http_accept=application/json"
+    )
+    return {str(taxon["taxon_id"]): taxon["taxon_name"] for taxon in taxa}
+
+
+def _aggregate_api_records(
+    kind: str,
+    taxon_groups: dict[str, str],
+    group_names: dict[str, str],
+    group_lineages: dict[str, str],
+    species_ids: set[str],
+) -> dict[str, dict[str, Any]]:
+    """
+    Count one of the data API's record types per taxon and aggregate it per
+    species-level taxon_id, like the genome records.
+
+    One request facets the records by taxon, with the values and date
+    ranges of each taxon's records.
+
+    Returns dict of taxon_id -> {
+        taxon_name, record_count, countries, hosts, organizations,
+        collection_years, earliest_inserted, latest_modified
+    }
+    """
+    collection = COLLECTION_TYPES[kind]
+    values = collection.get("values", {})
+    facet: dict[str, Any] = {
+        "inserted": "min(date_inserted)",
+        "modified": "max(date_modified)",
+    }
+    for key, field in values.items():
+        facet[key] = {"type": "terms", "field": field, "limit": -1}
+    if "date_field" in collection:
+        facet["collected_first"] = f"min({collection['date_field']})"
+        facet["collected_last"] = f"max({collection['date_field']})"
+    answer = _fetch_json(
+        f"{API_BASE}/{collection['data_type']}/",
+        form={
+            "q": "*:*",
+            "rows": "0",
+            "json.facet": json.dumps({
+                "taxa": {
+                    "type": "terms",
+                    "field": collection["taxon_field"],
+                    "limit": -1,
+                    "facet": facet,
+                },
+            }),
+        },
+    )
+    buckets = answer["facets"]["taxa"]["buckets"]
+
+    own_taxa = collection.get("own_taxa")
+    names = group_names
+    if own_taxa:
+        names = _fetch_taxon_names([str(bucket["val"]) for bucket in buckets])
+
+    taxa: dict[str, dict[str, Any]] = {}
+    for bucket in buckets:
+        taxon_id = str(bucket["val"])
+        if not own_taxa:
+            # A record that lists its lineage is already counted under its
+            # species. One that names its own taxon is added to the species.
+            if collection["taxon_field"] != "taxon_lineage_ids":
+                taxon_id = _group_taxon_id(taxon_id, taxon_groups)
+            # Only a species makes a group here. A genus or family standing
+            # in for one repeats the records of its species where lineages
+            # are listed, and its view on bv-brc.org shows them all.
+            if taxon_id not in species_ids:
+                continue
+        if taxon_id not in names:
+            continue
+        if "within" in collection and collection["within"] not in (
+            _split_lineage_field(group_lineages.get(taxon_id, ""))
+        ):
+            continue
+        entry = taxa.setdefault(taxon_id, {
+            "taxon_name": names[taxon_id],
+            "record_count": 0,
+            "countries": set(),
+            "hosts": set(),
+            "organizations": set(),
+            "collection_years": set(),
+            "earliest_inserted": None,
+            "latest_modified": None,
+        })
+        entry["record_count"] += bucket["count"]
+
+        for key in values:
+            for value in bucket.get(key, {}).get("buckets", []):
+                name = str(value["val"]).strip()
+                if name and name.lower() not in PLACEHOLDER_VALUES:
+                    entry[key].add(name)
+
+        for key in ("collected_first", "collected_last"):
+            try:
+                year = int(str(bucket.get(key, ""))[:4])
+                if 1000 <= year <= 2100:
+                    entry["collection_years"].add(year)
+            except ValueError:
+                pass
+
+        inserted = str(bucket.get("inserted", ""))[:10]
+        if inserted:
+            cur = entry["earliest_inserted"]
+            if cur is None or inserted < cur:
+                entry["earliest_inserted"] = inserted
+
+        modified = str(bucket.get("modified", ""))[:10]
+        if modified:
+            cur = entry["latest_modified"]
+            if cur is None or modified > cur:
+                entry["latest_modified"] = modified
+
+    logger.info(
+        "%s complete: %d of %d records in %d taxa",
+        collection["data_type"],
+        sum(entry["record_count"] for entry in taxa.values()),
+        answer["response"]["numFound"],
+        len(taxa),
+    )
+    return taxa
 
 
 # ---------------------------------------------------------------------------
@@ -700,7 +1131,13 @@ def _build_temporal_coverage(
     }
 
 
-def _build_example_of_work(code: str) -> dict[str, Any]:
+def _build_example_of_work(
+    code: str,
+    subtype: Optional[str] = None,
+) -> dict[str, Any]:
+    query = f"eq(taxon_lineage_ids,{code})"
+    if subtype:
+        query += f"&eq(subtype,{subtype})"
     return {
         "@type": "CreativeWork",
         "about": {
@@ -718,7 +1155,7 @@ def _build_example_of_work(code: str) -> dict[str, Any]:
             "name": "Use API call for an example record",
             "target": (
                 f"{API_BASE}/genome/"
-                f"?eq(taxon_lineage_ids,{code})"
+                f"?{query}"
                 "&select(genome_id,genome_name,taxon_id,taxon_lineage_ids,"
                 "isolation_country,"
                 "host_common_name,host_name,host_scientific_name,"
@@ -729,27 +1166,65 @@ def _build_example_of_work(code: str) -> dict[str, Any]:
     }
 
 
-def _build_is_based_on(about_name: str) -> list[dict[str, Any]]:
+def _build_api_example_of_work(kind: str, code: str) -> dict[str, Any]:
+    collection = COLLECTION_TYPES[kind]
+    data_type = collection["data_type"]
+    return {
+        "@type": "CreativeWork",
+        "about": copy.deepcopy(collection["about"]),
+        "encodingFormat": copy.deepcopy(ENCODING_FORMAT),
+        "schemaVersion": f"{API_BASE}/doc/{data_type}",
+        "potentialAction": {
+            "@type": "Action",
+            "name": "Use API call for an example record",
+            "target": (
+                f"{API_BASE}/{data_type}/"
+                f"?{collection['query'].format(code=code)}"
+                "&http_accept=application/json&limit(1,0)"
+            ),
+        },
+    }
+
+
+def _build_is_based_on(kind: str) -> list[dict[str, Any]]:
+    collection = COLLECTION_TYPES[kind]
+    if kind == "genome":
+        description = (
+            "This record aggregated BV-BRC genome data into a single "
+            "collection, grouped by species-level NCBI Taxonomy ID, or by "
+            "subtype for influenza A. "
+            "Collection size, temporal coverage, and dates are derived from "
+            "the underlying genome records; descriptive fields such as "
+            "measurement technique and conditions of access are manually "
+            "curated."
+        )
+        steps = copy.deepcopy(HOWTO_STEPS)
+    else:
+        description = (
+            f"This record aggregated the BV-BRC {collection['label']} of "
+            "one organism into a single collection. "
+            "Collection size, temporal coverage, and dates are derived from "
+            "the underlying records; descriptive fields such as conditions "
+            "of access are manually curated."
+        )
+        steps = [
+            step.format(data_type=collection["data_type"])
+            for step in API_HOWTO_STEPS
+        ]
     action_obj = {
         "@type": "Action",
         "name": (
             "DataCollection Generation Process in the NIAID Data Ecosystem"
         ),
         "disambiguatingDescription": (
-            f"How this BV-BRC {about_name} DataCollection Record was "
+            f"How this BV-BRC {collection['about']['displayName']} "
+            "DataCollection Record was "
             "generated for the NIAID Data Ecosystem."
         ),
-        "description": (
-            "This record aggregated BV-BRC genome data into a single "
-            "collection, grouped by species-level NCBI Taxonomy ID. "
-            "Collection size, temporal coverage, and dates are derived from "
-            "the underlying genome records; descriptive fields such as "
-            "measurement technique and conditions of access are manually "
-            "curated."
-        ),
+        "description": description,
         "actionProcess": {
             "@type": "HowTo",
-            "step": copy.deepcopy(HOWTO_STEPS),
+            "step": steps,
         },
     }
 
@@ -763,34 +1238,47 @@ def _build_is_based_on(about_name: str) -> list[dict[str, Any]]:
 
 
 def _build_description(
-    taxon_name: str,
+    kind: str,
+    subject: str,
     url: str,
     version: str,
     countries: set[str],
     hosts: set[tuple[str, str]],
 ) -> str:
+    collection = COLLECTION_TYPES[kind]
+    label = collection["label"]
+    from_api = "data_type" in collection
     parts = []
     parts.append(
-        f"{taxon_name} genomes publicly available from the BV-BRC"
+        f"{subject} publicly available from the BV-BRC"
     )
     if version:
         parts[-1] += f" API version {version}"
-    parts[-1] += " and/or FTP."
+    parts[-1] += "." if from_api else " and/or FTP."
 
-    if countries:
-        country_list = ", ".join(sorted(countries))
-        parts.append(
-            f"These genomes were collected from {country_list}"
-            " and undisclosed locations."
-        )
-    else:
-        parts.append(
-            "These genomes were collected from undisclosed locations."
-        )
+    # Sequence feature and AMR phenotype records have no place of collection.
+    if not from_api or "countries" in collection.get("values", {}):
+        if len(countries) > MAX_NAMES_IN_DESCRIPTION:
+            parts.append(
+                f"These {label} were collected from multiple locations"
+                " across the world and undisclosed locations."
+            )
+        elif countries:
+            country_list = ", ".join(sorted(countries))
+            parts.append(
+                f"These {label} were collected from {country_list}"
+                " and undisclosed locations."
+            )
+        else:
+            parts.append(
+                f"These {label} were collected from undisclosed locations."
+            )
 
     if hosts:
         host_names = sorted(set(h[0] for h in hosts if h[0]))
-        if host_names:
+        if len(host_names) > MAX_NAMES_IN_DESCRIPTION:
+            parts.append("from multiple host species")
+        elif host_names:
             host_list = ", ".join(host_names)
             parts.append(
                 f"from various host organisms including: {host_list}"
@@ -800,14 +1288,31 @@ def _build_description(
     return " ".join(parts)
 
 
+def _is_phage(taxon_name: str, lineage_names: list[str]) -> bool:
+    return (
+        bool(PHAGE_NAME.search(taxon_name))
+        or not PHAGE_LINEAGE_NAMES.isdisjoint(lineage_names)
+    )
+
+
 def _build_data_collection(
     code: str,
     taxon_name: str,
-    genome_count: int,
+    record_count: int,
     group_data: dict[str, Any],
     version: str,
 ) -> dict[str, Any]:
-    url = BVBRC_VIEW_URL_TEMPLATE.format(code=code)
+    kind = group_data["kind"]
+    collection = COLLECTION_TYPES[kind]
+    subtype = group_data["subtype"]
+    url = collection["url"].format(code=code)
+    # What the collection holds, for its name and description.
+    subject = f"{taxon_name} {collection['label']}"
+    if subtype:
+        url += f"&filter=eq(subtype,{subtype})"
+        subject = f"{taxon_name} {subtype} {collection['label']}"
+    elif group_data["unsubtyped"]:
+        subject += " of mixed, partial or unknown subtype"
 
     earliest = group_data["earliest_inserted"]
     latest = group_data["latest_modified"]
@@ -815,15 +1320,21 @@ def _build_data_collection(
     hosts = group_data["hosts"]
     collection_years = group_data["collection_years"]
 
-    name = f"BV-BRC {taxon_name} genomes"
+    # The host BV-BRC gives for a phage is the bacterium it infects. The hub
+    # files bacteria under infectiousAgent, which made that host a second
+    # pathogen of the collection.
+    if _is_phage(taxon_name, group_data["lineage_names"]):
+        hosts = set()
+
+    name = f"BV-BRC {subject}"
     description = _build_description(
-        taxon_name, url, version, countries, hosts,
+        kind, subject, url, version, countries, hosts,
     )
 
     record: dict[str, Any] = {
-        "_id": _make_record_id(code),
+        "_id": _make_record_id(code, kind, subtype),
         "@type": "DataCollection",
-        "about": copy.deepcopy(ABOUT_DEFINED_TERM),
+        "about": copy.deepcopy(collection["about"]),
         "includedInDataCatalog": [
             {
                 "@type": "DataCatalog",
@@ -837,8 +1348,8 @@ def _build_data_collection(
         "url": url,
         "description": description,
         "collectionSize": {
-            "minValue": genome_count,
-            "unitText": "Genomes",
+            "minValue": record_count,
+            "unitText": collection["unit"],
             "@type": "QuantitativeValue",
         },
         "date": _iso_date(latest) or _iso_date(earliest),
@@ -861,15 +1372,21 @@ def _build_data_collection(
             "see https://www.bv-brc.org/citation for how to cite "
             "this resource"
         ),
-        "measurementTechnique": copy.deepcopy(MEASUREMENT_TECHNIQUE),
-        "variableMeasured": copy.deepcopy(VARIABLE_MEASURED),
-        "topicCategory": copy.deepcopy(TOPIC_CATEGORY),
-        "exampleOfWork": _build_example_of_work(code),
-        "isBasedOn": _build_is_based_on(ABOUT_DEFINED_TERM["name"]),
     }
+    if kind == "genome":
+        # These terms were curated for genome records; the other record
+        # types have none yet.
+        record["measurementTechnique"] = copy.deepcopy(MEASUREMENT_TECHNIQUE)
+        record["variableMeasured"] = copy.deepcopy(VARIABLE_MEASURED)
+        record["topicCategory"] = copy.deepcopy(TOPIC_CATEGORY)
+        record["exampleOfWork"] = _build_example_of_work(code, subtype)
+    else:
+        record["exampleOfWork"] = _build_api_example_of_work(kind, code)
+    record["isBasedOn"] = _build_is_based_on(kind)
 
-    # Infectious agent (the organism itself)
-    record["infectiousAgent"] = _build_organism_term(code, taxon_name)
+    # Infectious agent (the organism itself, or NCBI's taxon of its subtype)
+    agent_code, agent_name = group_data["subtype_taxon"] or (code, taxon_name)
+    record["infectiousAgent"] = _build_organism_term(agent_code, agent_name)
 
     # Species (hosts)
     host_list = _build_species_list(hosts)
@@ -909,6 +1426,18 @@ def _build_data_collection(
         }
     ]
 
+    # The program behind the records, which tags their contributing
+    # institutions. The institutions themselves are not kept.
+    programs = sorted({
+        match.group(1)
+        for organization in group_data["organizations"]
+        if (match := PROGRAM_TAG.search(organization))
+    })
+    if programs:
+        record["sourceOrganization"] = [
+            copy.deepcopy(PROGRAMS[program]) for program in programs
+        ]
+
     return record
 
 
@@ -926,7 +1455,8 @@ class BvBrc(NDEDatabase):
         self._version = ""
 
     def load_cache(self):
-        """Download BV-BRC genome data via FTP bulk files and yield (_id, json_str) tuples."""
+        """Download BV-BRC genome data via FTP bulk files, count the other record
+        types with the data API and yield (_id, json_str) tuples."""
         overall_start = time.time()
 
         # Fetch the API version
@@ -936,22 +1466,42 @@ class BvBrc(NDEDatabase):
 
         # Step 1 — Download genome_lineage for species-level grouping
         logger.info(
-            "Step 1/3: Downloading genome_lineage from FTP for taxon grouping..."
+            "Step 1/4: Downloading genome_lineage from FTP for taxon grouping..."
         )
-        taxon_groups, taxon_names = _extract_taxon_groups_ftp()
+        (
+            taxon_groups, taxon_names, group_lineages, species_ids, subtype_taxa,
+        ) = _extract_taxon_groups_ftp()
+        influenza_groups = {
+            taxon_id for taxon_id, lineage in group_lineages.items()
+            if INFLUENZA_A_GENUS in _split_lineage_field(lineage)
+        }
 
         # Step 2 — Download and aggregate genome_metadata from FTP
         logger.info(
-            "Step 2/3: Downloading genome_metadata from FTP (%s)...", FTP_HOST
+            "Step 2/4: Downloading genome_metadata from FTP (%s)...", FTP_HOST
         )
-        meta_agg = _aggregate_genome_metadata(taxon_groups)
+        meta_agg, genome_groups = _aggregate_genome_metadata(
+            taxon_groups, influenza_groups,
+        )
         if not meta_agg:
             logger.error("No genome records found in FTP genome_metadata file.")
             return
 
         # Step 3 — Download and aggregate genome_summary for date_modified
-        logger.info("Step 3/3: Downloading genome_summary from FTP...")
-        date_mods = _aggregate_genome_summary(taxon_groups)
+        logger.info("Step 3/4: Downloading genome_summary from FTP...")
+        date_mods = _aggregate_genome_summary(taxon_groups, genome_groups)
+
+        # Step 4 — Count the other record types with the data API. Before the
+        # first entry is cached: a request that fails must not leave a cache
+        # of genome collections only.
+        logger.info("Step 4/4: Counting the other record types with the data API...")
+        api_aggs = {
+            kind: _aggregate_api_records(
+                kind, taxon_groups, taxon_names, group_lineages, species_ids,
+            )
+            for kind, collection in COLLECTION_TYPES.items()
+            if "data_type" in collection
+        }
 
         # Build and yield cache entries
         taxon_ids = sorted(meta_agg.keys())
@@ -959,7 +1509,9 @@ class BvBrc(NDEDatabase):
         count = 0
         for taxon_id in taxon_ids:
             agg = meta_agg[taxon_id]
-            taxon_name = taxon_names.get(taxon_id, f"Organism {taxon_id}")
+            # An influenza A subtype is aggregated under "<taxon_id>_<subtype>".
+            code, _, subtype = taxon_id.partition("_")
+            taxon_name = taxon_names.get(code, f"Organism {code}")
 
             earliest = agg["earliest_completion"]
             if earliest:
@@ -972,7 +1524,7 @@ class BvBrc(NDEDatabase):
                 latest = _iso_date(parsed)
 
             cache_entry = {
-                "code": taxon_id,
+                "code": code,
                 "taxon_name": taxon_name,
                 "genome_count": agg["genome_count"],
                 "version": self._version,
@@ -983,14 +1535,46 @@ class BvBrc(NDEDatabase):
                 "collection_years": sorted(agg["collection_years"]),
                 "diseases": sorted(agg["diseases"]),
                 "record_count": agg["genome_count"],
+                "lineage_names": _split_lineage_field(
+                    group_lineages.get(code, "")
+                ),
             }
+            if subtype:
+                cache_entry["subtype"] = subtype
+                cache_entry["subtype_taxon"] = subtype_taxa.get(subtype)
+            elif code in influenza_groups:
+                cache_entry["unsubtyped"] = True
 
-            cache_id = _make_record_id(taxon_id)
+            cache_id = _make_record_id(code, subtype=subtype)
             yield (cache_id, json.dumps(cache_entry))
             count += 1
 
             if count % 5000 == 0:
                 logger.info("Built %d / %d cache entries", count, total_taxa)
+
+        for kind, api_agg in api_aggs.items():
+            for taxon_id in sorted(api_agg):
+                agg = api_agg[taxon_id]
+                cache_entry = {
+                    "kind": kind,
+                    "code": taxon_id,
+                    "taxon_name": agg["taxon_name"],
+                    "version": self._version,
+                    "earliest_inserted": agg["earliest_inserted"],
+                    "latest_modified": agg["latest_modified"],
+                    "countries": sorted(agg["countries"]),
+                    "hosts": sorted([[h, h] for h in agg["hosts"]]),
+                    "collection_years": sorted(agg["collection_years"]),
+                    "organizations": sorted(agg["organizations"]),
+                    "record_count": agg["record_count"],
+                    "lineage_names": _split_lineage_field(
+                        group_lineages.get(taxon_id, "")
+                    ),
+                }
+
+                cache_id = _make_record_id(taxon_id, kind)
+                yield (cache_id, json.dumps(cache_entry))
+                count += 1
 
         elapsed = time.time() - overall_start
         logger.info(
@@ -1002,10 +1586,15 @@ class BvBrc(NDEDatabase):
         """Parse cached records into NDE-schema DataCollection documents."""
         count = 0
         errors = 0
+        too_small = 0
         for record in records:
             cache_id = record[0]
             try:
                 data = json.loads(record[1])
+
+                if data["record_count"] < MIN_COLLECTION_SIZE:
+                    too_small += 1
+                    continue
 
                 # Reconstruct the group_data dict from cached JSON
                 group_data = {
@@ -1022,12 +1611,18 @@ class BvBrc(NDEDatabase):
                     "collection_years": data.get("collection_years", []),
                     "diseases": set(data.get("diseases", [])),
                     "record_count": data.get("record_count", 0),
+                    "kind": data.get("kind", "genome"),
+                    "subtype": data.get("subtype"),
+                    "subtype_taxon": data.get("subtype_taxon"),
+                    "unsubtyped": data.get("unsubtyped", False),
+                    "lineage_names": data.get("lineage_names", []),
+                    "organizations": data.get("organizations", []),
                 }
 
                 result = _build_data_collection(
                     data["code"],
                     data["taxon_name"],
-                    data["genome_count"],
+                    data["record_count"],
                     group_data,
                     data.get("version", ""),
                 )
@@ -1042,3 +1637,7 @@ class BvBrc(NDEDatabase):
                 continue
 
         logger.info("Finished parsing. Total records: %s, Errors: %s", count, errors)
+        logger.info(
+            "Left out %s collections of fewer than %s records",
+            too_small, MIN_COLLECTION_SIZE,
+        )
