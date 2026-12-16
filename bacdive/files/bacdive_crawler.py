@@ -120,6 +120,9 @@ def _parse_quantitative_length(val, name):
     return entry
 
 
+_DOI_VERSION_DATE_RE = re.compile(r"\.(\d{4})(\d{2})(\d{2})\.\d+$")
+
+
 # Two parse defaults that differ in year, month and day: a part dateutil took from the default
 # comes out different between the two parses.
 DATE_DEFAULTS = (datetime.datetime(2000, 1, 1), datetime.datetime(2001, 2, 2))
@@ -205,6 +208,12 @@ def parse():
 
         if doi := general.get("doi"):
             insert_value(output, "doi", doi)
+            # The DOI names the record's version by its release date: 10.13145/bacdive24493.20260601.11
+            if m := _DOI_VERSION_DATE_RE.search(doi):
+                try:
+                    output["dateModified"] = datetime.date(*map(int, m.groups())).isoformat()
+                except ValueError:
+                    logger.warning(f"No date in DOI {doi}")
 
         for syn in _as_list((natc.get("LPSN") or {}).get("synonyms")):
             if name := syn.get("synonym"):
