@@ -165,7 +165,7 @@ def parse():
             },
             "conditionsOfAccess": "Open",
             "license": "https://creativecommons.org/licenses/by/4.0/",
-            "isAccessibleForFree": False
+            "isAccessibleForFree": True,
         }
         # The strain
         sample = {"@type": "Sample"}
