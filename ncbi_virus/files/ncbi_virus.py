@@ -3,8 +3,9 @@
 NCBI Virus DataCollection crawler for the NIAID Data Ecosystem.
 
 The crawler reads NCBI Datasets Virus data reports and emits tab-specific
-DataCollections per exact viral NCBI Taxonomy ID for the Nucleotide, Protein,
-and NCBI Virus Assembly result tabs.
+DataCollections per viral species for the Nucleotide, Protein, and NCBI Virus
+Assembly result tabs. Reports of the taxa below a species (strains, serotypes,
+isolates) count toward that species.
 
 Data source
 -----------
@@ -14,6 +15,10 @@ Virus reports are retrieved from:
 The all-virus root taxon can be too large for a single report query, so the
 default production path discovers the immediate child taxa under Viruses
 (taxon 10239) and streams each child query separately.
+
+A report gives its virus lineage without ranks, so the species-rank taxa are
+listed from:
+    https://api.ncbi.nlm.nih.gov/datasets/v2/taxonomy/taxon/10239/related_ids
 """
 
 from __future__ import annotations
@@ -54,8 +59,8 @@ RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 ADAPTIVE_PAGE_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
 # Current top-level children under Viruses, used only if taxonomy discovery
-# fails. These values are intentionally broad seeds; exact output records are
-# still grouped by each report's virus.tax_id.
+# fails. These values are intentionally broad seeds; output records are still
+# grouped by the species in each report's virus lineage.
 FALLBACK_SEED_TAXA = [
     "2840022",  # Adnaviria
     "2731341",  # Duplodnaviria
@@ -85,6 +90,9 @@ MAX_SEED_TAXA = int(os.environ.get("NCBI_VIRUS_MAX_SEED_TAXA", "0"))
 MAX_EXAMPLES = int(os.environ.get("NCBI_VIRUS_MAX_EXAMPLES", "5"))
 MAX_AGGREGATE_VALUES = int(os.environ.get("NCBI_VIRUS_MAX_AGGREGATE_VALUES", "50"))
 TAB_COUNT_FACET_LIMIT = int(os.environ.get("NCBI_VIRUS_TAB_COUNT_FACET_LIMIT", "100000"))
+# The share of the reports read that may have no species to count toward. Reports identified only
+# to a genus or higher taxon are about 0.03%; far more means the species list or the lineages broke.
+MAX_WITHOUT_SPECIES = float(os.environ.get("NCBI_VIRUS_MAX_WITHOUT_SPECIES", "0.01"))
 REQUEST_DELAY = float(os.environ.get("NCBI_VIRUS_REQUEST_DELAY", "0.34"))
 NCBI_API_KEY = os.environ.get("NCBI_API_KEY")
 DEDUP_ACCESSIONS = os.environ.get("NCBI_VIRUS_DEDUP_ACCESSIONS", "").lower() in {"1", "true", "yes"}
@@ -98,7 +106,9 @@ RESUME_INCOMPLETE_CACHE = os.environ.get("NCBI_VIRUS_RESUME_INCOMPLETE_CACHE", "
 CACHE_EXPIRE_DAYS = int(os.environ.get("NCBI_VIRUS_CACHE_EXPIRE_DAYS", "30"))
 CACHE_DIR = os.environ.get("NCBI_VIRUS_CACHE_DIR", "/cache/ncbi_virus")
 CACHE_DB = os.environ.get("NCBI_VIRUS_CACHE_DB", "ncbi_virus.db")
-CACHE_SCHEMA_VERSION = "2"
+# 3: aggregates are kept per species. Rows cached per exact taxon would replay as collections
+# at every rank, and their reports cannot be regrouped.
+CACHE_SCHEMA_VERSION = "3"
 CACHE_TAXONOMY_HINT_VERSION = "1"
 
 # ---------------------------------------------------------------------------
@@ -282,10 +292,14 @@ HOWTO_STEPS = [
         "seed taxon, paginating dataset_report responses."
     ),
     (
-        "Step 3. Group each source record by its exact virus.tax_id and "
-        "aggregate tab-specific counts, release/update dates, hosts, "
-        "locations, samples, submitters, linked BioProjects/SRA accessions, "
-        "and representative sequence records."
+        "Step 3. Group each source record under the species-rank taxon in "
+        "its virus lineage, so records of strains, serotypes, isolates and "
+        "other taxa below a species count toward that species. Species-rank "
+        "taxa are listed from the NCBI Datasets taxonomy related_ids "
+        "endpoint; records identified only to a genus or higher taxon are "
+        "left out. Aggregate tab-specific counts, release/update dates, "
+        "hosts, locations, samples, submitters, linked BioProjects/SRA "
+        "accessions, and representative sequence records per species."
     ),
     (
         "Step 4. Fill in static source-level fields from the NCBI Virus "
@@ -705,6 +719,34 @@ def _discover_seed_taxa() -> list[str]:
     return FALLBACK_SEED_TAXA[:MAX_SEED_TAXA] if MAX_SEED_TAXA else FALLBACK_SEED_TAXA
 
 
+def _fetch_species_ids() -> set[str]:
+    """The tax IDs of every species-rank taxon under Viruses.
+
+    Listed for the whole tree, not per seed: a report's lineage can lag NCBI
+    Taxonomy and place it under a seed that the taxonomy no longer has.
+    """
+    species_ids: set[str] = set()
+    page_token: Optional[str] = None
+    while True:
+        # The endpoint serves at most 1,000 IDs a page
+        params: dict[str, Any] = {"include_subtree": "true", "ranks": "SPECIES", "page_size": 1000}
+        if page_token:
+            params["page_token"] = page_token
+        data = _fetch_json(f"/taxonomy/taxon/{ROOT_VIRUS_TAXON}/related_ids", params)
+        tax_ids = data.get("tax_ids") or []
+        species_ids.update(str(tax_id) for tax_id in tax_ids)
+        page_token = data.get("next_page_token")
+        if not tax_ids or not page_token:
+            break
+        _sleep_between_requests()
+
+    # Without the list every report would be left out, and only after the whole crawl
+    if not species_ids:
+        raise RuntimeError("NCBI Datasets listed no species-rank taxa under Viruses")
+    logger.info("Listed %d species-rank taxa under Viruses", len(species_ids))
+    return species_ids
+
+
 def _fetch_report_page(
     taxon: str,
     page_token: Optional[str] = None,
@@ -787,12 +829,14 @@ def _fetch_tab_counts_for_seed(taxon: str, seq_type: str) -> dict[str, int]:
     if not FETCH_TAB_COUNTS:
         return {}
 
+    # Counted by the species NCBI Virus gives each record, so a count takes in the
+    # taxa below the species, as the tab does when it is filtered to that species.
     params = {
         "wt": "json",
         "q": f"SeqType_s:{seq_type}",
         "rows": 0,
         "facet": "true",
-        "facet.field": "OrgId_i",
+        "facet.field": "VirusSpeciesId_i",
         "facet.limit": TAB_COUNT_FACET_LIMIT,
         "facet.mincount": 1,
         "fq": f"VirusLineageId_ss:{taxon}",
@@ -809,7 +853,7 @@ def _fetch_tab_counts_for_seed(taxon: str, seq_type: str) -> dict[str, int]:
         logger.warning("Failed to fetch NCBI Virus %s tab counts for taxon %s: %s", seq_type, taxon, error)
         return {}
 
-    facet_values = ((data.get("facet_counts") or {}).get("facet_fields") or {}).get("OrgId_i")
+    facet_values = ((data.get("facet_counts") or {}).get("facet_fields") or {}).get("VirusSpeciesId_i")
     counts = _facet_pairs_to_counts(facet_values)
     if len(counts) >= TAB_COUNT_FACET_LIMIT:
         logger.warning(
@@ -857,6 +901,19 @@ def _lineage_text(lineage: Any) -> Optional[str]:
         elif name:
             pieces.append(name)
     return " > ".join(pieces) if pieces else None
+
+
+def _species_node(lineage: Any, species_ids: set[str]) -> Optional[dict[str, Any]]:
+    """The species-rank node of a virus lineage, which runs from Viruses down to the report's taxon.
+
+    None when the report is identified only to a genus or higher taxon. The
+    deepest species counts: a lineage that lags NCBI Taxonomy can still list
+    the former species above a taxon that has since become a species itself.
+    """
+    for node in reversed(_as_list(lineage)):
+        if isinstance(node, dict) and _clean_string(node.get("tax_id")) in species_ids:
+            return node
+    return None
 
 
 def _sample_location(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1038,6 +1095,7 @@ class TaxonAccumulator:
     COUNTER_FIELDS = (
         "virus_common_names",
         "virus_strains",
+        "organism_names",
         "pangolin",
         "keywords",
         "source_databases",
@@ -1083,6 +1141,8 @@ class TaxonAccumulator:
         self.virus_name: Optional[str] = None
         self.virus_common_names: Counter[str] = Counter()
         self.virus_strains: Counter[str] = Counter()
+        # What the reports counted here call their virus, where that is not the species name
+        self.organism_names: Counter[str] = Counter()
         self.pangolin: Counter[str] = Counter()
         self.keywords: Counter[str] = Counter()
         self.source_databases: Counter[str] = Counter()
@@ -1164,8 +1224,21 @@ class TaxonAccumulator:
         self.protein_record_count += _positive_int(report.get("protein_count"))
 
         virus = report.get("virus") or {}
-        if not self.virus_name:
-            self.virus_name = _clean_string(virus.get("organism_name"))
+        # The collection is named after the species. Keep the names its reports go by, so it
+        # is still found by them: the taxa below the species (strain, serotype, a former
+        # species) and the organism name, which can be an older name of the species itself.
+        names = []
+        below_species = False
+        for node in _as_list(virus.get("lineage")):
+            if not isinstance(node, dict):
+                continue
+            if below_species:
+                names.append(_clean_string(node.get("name")))
+            below_species = below_species or _clean_string(node.get("tax_id")) == self.tax_id
+        names.append(_clean_string(virus.get("organism_name")))
+        for name in _dedupe(names):
+            if name != self.virus_name:
+                _add_counter(self.organism_names, name)
 
         _add_counter(self.virus_common_names, virus.get("common_name"))
         _add_counter(self.keywords, virus.get("common_name"))
@@ -1401,6 +1474,13 @@ class TaxonAccumulator:
         count_text = f"{record_count:,}"
         record_name = collection["name_template"].format(organism_name=name)
         record_description = collection["description_template"].format(organism_name=name)
+        # The names most of its records go by, so the record is found by them as well
+        organism_names = _counter_values(self.organism_names, 5)
+        covered = (
+            f" and the taxa below this species. Organism names in these records include {'; '.join(organism_names)}"
+            if organism_names
+            else ""
+        )
 
         record: dict[str, Any] = {
             "_id": f"ncbi_virus_{self.tax_id}_{collection['id_suffix']}",
@@ -1410,7 +1490,7 @@ class TaxonAccumulator:
             "description": (
                 f"{record_description} This DataCollection describes "
                 f"{count_text} records from the NCBI Virus {collection['tab_label']} for "
-                f"NCBI Taxonomy ID {self.tax_id}. For more details, visit: {url}"
+                f"NCBI Taxonomy ID {self.tax_id}{covered}. For more details, visit: {url}"
             ),
             "url": url,
             "about": copy.deepcopy(collection["about"]),
@@ -1483,6 +1563,7 @@ class TaxonAccumulator:
         keywords = []
         keywords.extend(_counter_values(self.keywords, 25))
         keywords.extend(_counter_values(self.virus_common_names, 25))
+        keywords.extend(_counter_values(self.organism_names, 25))
         keywords.extend(_counter_values(self.virus_strains, 25))
         keywords.extend(_counter_values(self.pangolin, 25))
         if keywords:
@@ -1512,7 +1593,8 @@ class TaxonAccumulator:
             ),
             "description": (
                 f"This record aggregated NCBI Virus {about_name} "
-                "data into a single collection, grouped by NCBI Taxonomy IDs. "
+                "data into a single collection, grouped by NCBI Taxonomy "
+                "species with the taxa below each species counted toward it. "
                 "Collection size, temporal coverage, and dates are derived "
                 "from the underlying records; descriptive fields such as "
                 "measurement technique and conditions of access are manually "
@@ -1597,6 +1679,11 @@ class VirusSQLiteCache:
             con.execute(
                 """CREATE TABLE IF NOT EXISTS seen_accessions (
                     accession text NOT NULL PRIMARY KEY
+                )"""
+            )
+            con.execute(
+                """CREATE TABLE IF NOT EXISTS species_taxa (
+                    tax_id text NOT NULL PRIMARY KEY
                 )"""
             )
 
@@ -1714,6 +1801,7 @@ class VirusSQLiteCache:
             con.execute("DELETE FROM taxon_progress")
             con.execute("DELETE FROM taxon_aggregates")
             con.execute("DELETE FROM seen_accessions")
+            con.execute("DELETE FROM species_taxa")
             con.execute("DELETE FROM metadata")
             self._upsert_metadata(con, "date_created", self._today())
             self._upsert_metadata(con, "date_updated", self._today())
@@ -1756,6 +1844,24 @@ class VirusSQLiteCache:
             "records_seen": int(row[3] or 0),
             "total_count": row[4],
         }
+
+    def records_seen(self) -> int:
+        """How many reports the crawl has read, over all seeds."""
+        with self._connect() as con:
+            row = con.execute("SELECT SUM(records_seen) FROM taxon_progress").fetchone()
+        return int(row[0] or 0)
+
+    def species_ids(self) -> set[str]:
+        """The species-rank taxa, listed once per cache so a resumed crawl groups its reports the same way."""
+        with self._connect() as con:
+            species_ids = {row[0] for row in con.execute("SELECT tax_id FROM species_taxa")}
+        if species_ids:
+            return species_ids
+
+        species_ids = _fetch_species_ids()
+        with self._connect() as con:
+            con.executemany("INSERT OR IGNORE INTO species_taxa VALUES(?)", [(tax_id,) for tax_id in species_ids])
+        return species_ids
 
     def load_accumulator(self, tax_id: str) -> Optional[TaxonAccumulator]:
         with self._connect() as con:
@@ -1862,23 +1968,44 @@ def _tax_id_sort_key(value: str) -> Any:
 def _add_report_to_accumulators(
     report: dict[str, Any],
     accumulators: dict[str, TaxonAccumulator],
+    species_ids: set[str],
     cache: Optional[VirusSQLiteCache] = None,
 ) -> Optional[str]:
+    """Count a report toward its species. Returns the species tax ID, or None for a report left out."""
     accession = _report_accession(report)
     virus = report.get("virus") or {}
-    tax_id = _clean_string(virus.get("tax_id"))
-    if not tax_id:
+    if not _clean_string(virus.get("tax_id")):
         logger.warning("Skipping NCBI Virus report without virus.tax_id: %s", accession)
         return None
+
+    # A report identified only to a genus or higher taxon belongs to no species collection
+    species = _species_node(virus.get("lineage"), species_ids)
+    if species is None:
+        return None
+    tax_id = _clean_string(species.get("tax_id"))
 
     accumulator = accumulators.get(tax_id)
     if accumulator is None and cache is not None:
         accumulator = cache.load_accumulator(tax_id)
     if accumulator is None:
         accumulator = TaxonAccumulator(tax_id)
+    if not accumulator.virus_name:
+        accumulator.virus_name = _clean_string(species.get("name"))
     accumulators[tax_id] = accumulator
     accumulator.add(report)
     return tax_id
+
+
+def _check_species_coverage(records_seen: int, records_counted: int) -> None:
+    """Fail the crawl when too many of the reports read found no species to count toward."""
+    left_out = records_seen - records_counted
+    logger.info("Left out %d of %d NCBI Virus reports with no species in their lineage", left_out, records_seen)
+    # Raising here discards this crawl's file, and the hub keeps the last one.
+    if left_out > MAX_WITHOUT_SPECIES * records_seen:
+        raise RuntimeError(
+            f"{left_out} of the {records_seen} NCBI Virus reports read have no species in their lineage "
+            f"(NCBI_VIRUS_MAX_WITHOUT_SPECIES={MAX_WITHOUT_SPECIES})"
+        )
 
 
 def _apply_assembly_tab_counts_for_seed(
@@ -1898,7 +2025,8 @@ def _apply_assembly_tab_counts_for_seed(
         if accumulator is None:
             continue
 
-        accumulator.assembly_record_count = count
+        # Added, not set: seeds that lie below one species each count a part of it
+        accumulator.assembly_record_count += count
         accumulators[tax_id] = accumulator
         touched_taxa.add(tax_id)
 
@@ -1914,7 +2042,9 @@ def _apply_assembly_tab_counts_for_seed(
 def _parse_without_cache(seed_taxa: list[str]) -> Iterator[dict[str, Any]]:
     accumulators: dict[str, TaxonAccumulator] = {}
     seen_accessions: set[str] = set()
+    records_seen = 0
     logger.info("Starting NCBI Virus parse with %d seed taxa", len(seed_taxa))
+    species_ids = _fetch_species_ids()
 
     for seed_taxon in seed_taxa:
         seed_records = 0
@@ -1925,7 +2055,8 @@ def _parse_without_cache(seed_taxa: list[str]) -> Iterator[dict[str, Any]]:
                     continue
                 seen_accessions.add(accession)
 
-            if _add_report_to_accumulators(report, accumulators):
+            records_seen += 1
+            if _add_report_to_accumulators(report, accumulators, species_ids):
                 seed_records += 1
 
         _apply_assembly_tab_counts_for_seed(seed_taxon, accumulators)
@@ -1934,16 +2065,26 @@ def _parse_without_cache(seed_taxa: list[str]) -> Iterator[dict[str, Any]]:
     logger.info("Built %d NCBI Virus DataCollection groups", len(accumulators))
     for tax_id in sorted(accumulators, key=_tax_id_sort_key):
         yield from accumulators[tax_id].to_records()
+    _check_species_coverage(records_seen, sum(accumulator.record_count for accumulator in accumulators.values()))
+
+
+def _cached_records(cache: VirusSQLiteCache) -> Iterator[dict[str, Any]]:
+    records_counted = 0
+    for accumulator in cache.iter_accumulators():
+        records_counted += accumulator.record_count
+        yield from accumulator.to_records()
+    # A cache that fails this check fails on every run until it expires or is removed
+    _check_species_coverage(cache.records_seen(), records_counted)
 
 
 def _parse_with_cache(seed_taxa: list[str], cache: VirusSQLiteCache) -> Iterator[dict[str, Any]]:
     cache.prepare()
     if cache.complete_and_fresh:
-        for accumulator in cache.iter_accumulators():
-            yield from accumulator.to_records()
+        yield from _cached_records(cache)
         return
 
     logger.info("Starting cached NCBI Virus parse with %d seed taxa", len(seed_taxa))
+    species_ids = cache.species_ids()
     for seed_taxon in seed_taxa:
         progress = cache.seed_progress(seed_taxon)
         if progress["status"] in {"complete", "limited"}:
@@ -2036,10 +2177,11 @@ def _parse_with_cache(seed_taxa: list[str], cache: VirusSQLiteCache) -> Iterator
                     page_seen_lookup.add(accession)
                     page_seen_accessions.append(accession)
 
-                tax_id = _add_report_to_accumulators(report, accumulators, cache=cache)
+                tax_id = _add_report_to_accumulators(report, accumulators, species_ids, cache=cache)
                 if tax_id:
                     touched_taxa.add(tax_id)
-                    accepted_count += 1
+                # A report left out is still seen, so the share left out is known at the end
+                accepted_count += 1
 
             records_seen += accepted_count
             pages_fetched += 1
@@ -2090,12 +2232,11 @@ def _parse_with_cache(seed_taxa: list[str], cache: VirusSQLiteCache) -> Iterator
             _sleep_between_requests()
 
     cache.mark_complete()
-    for accumulator in cache.iter_accumulators():
-        yield from accumulator.to_records()
+    yield from _cached_records(cache)
 
 
 def parse() -> Iterator[dict[str, Any]]:
-    """Yield NCBI Virus DataCollection records grouped by virus.tax_id and result tab."""
+    """Yield NCBI Virus DataCollection records grouped by viral species and result tab."""
     seed_taxa = _discover_seed_taxa()
     if USE_SQL_CACHE:
         yield from _parse_with_cache(seed_taxa, VirusSQLiteCache(seed_taxa))
