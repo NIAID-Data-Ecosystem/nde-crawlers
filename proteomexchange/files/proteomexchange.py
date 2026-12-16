@@ -1,7 +1,10 @@
 import datetime
 import json
 import logging
+import os
 import re
+import sqlite3
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -15,6 +18,15 @@ logger = logging.getLogger("nde-logger")
 
 PROXI_BASE = "https://proteomecentral.proteomexchange.org/api/proxi/v0.1"
 GET_DATASET_URL = "https://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={}"
+# ProteomeCentral answers some dataset requests with an empty record, with the SDRF tables
+# alone, or with another dataset's record or tables (about 1% of a crawl's requests, and
+# not the same datasets each time). Those datasets are asked for again after the others.
+REASK_PASSES = 3
+REASK_WAIT = 300  # seconds before each pass
+# The share of the listed datasets that may end up without a record.
+MAX_MISSING = 0.05
+# A dataset accession in a link, without the R that starts a reprocessed dataset's.
+LINKED_ACCESSION = re.compile(r"PXD\d+")
 
 # The hosting repository's page for the dataset, PRIDE's first.
 DATASET_URI_TERMS = (
@@ -237,6 +249,24 @@ def _parse_citations_from_html(publication_html, dataset_doi=None):
                 dois.append(doi_match.group(1).strip())
     citations = [] if pmids else [{"@type": "ScholarlyArticle", "doi": doi} for doi in dois]
     return pmids, citations
+
+
+def _is_own_record(dataset, pxd_id):
+    """Whether ProteomeCentral's answer is the record of the dataset that was asked for."""
+    accession = _get_term(dataset.get("identifiers"), "ProteomeXchange accession number")
+    return (accession or "").upper() == pxd_id.upper()
+
+
+def _has_own_sdrf(dataset, pxd_id):
+    """Whether the record's SDRF tables are the dataset's own, going by the accessions their links name."""
+    metadata = dataset.get("sdrf_metadata") or {}
+    links = [metadata.get("external_sdrf_ui_url"), metadata.get("external_sdrf_data_url")]
+    for source in (metadata.get("sdrf_source") or {}).values():
+        links += [(source or {}).get("ui_url"), (source or {}).get("data_url")]
+    linked = {
+        accession for link in links if isinstance(link, str) for accession in LINKED_ACCESSION.findall(link.upper())
+    }
+    return not linked or pxd_id.upper().removeprefix("R") in linked
 
 
 def _compact_sdrf(dataset):
@@ -782,6 +812,13 @@ class ProteomeXchange(NDEDatabase):
         response.raise_for_status()
         return response.json()
 
+    def _expire_cache(self):
+        """Date the cache as expired, so that a later run in the same container starts over."""
+        con = sqlite3.connect(os.path.join(self.path, self.SQL_DB))
+        con.execute("UPDATE metadata SET date = '1970-01-01' WHERE name = 'date_created'")
+        con.commit()
+        con.close()
+
     def load_cache(self):
         """Download all ProteomeXchange datasets and yield (_id, json_str) tuples for the cache."""
         session = _get_session()
@@ -790,24 +827,52 @@ class ProteomeXchange(NDEDatabase):
         logger.info("Starting individual dataset fetches for %s datasets", len(pxd_ids))
 
         count = 0
-        errors = 0
-        for i, pxd_id in enumerate(pxd_ids):
-            try:
-                dataset = self._fetch_dataset(session, pxd_id)
-                yield (pxd_id, json.dumps(_compact_sdrf(dataset)))
+        pending = pxd_ids
+        failed = {}
+        # Records that came with another dataset's SDRF tables, without the tables.
+        without_sdrf = {}
+        for attempt in range(REASK_PASSES + 1):
+            if attempt:
+                logger.info("Asking again for %s datasets in %s s", len(pending), REASK_WAIT)
+                time.sleep(REASK_WAIT)
+            failed = {}
+            for pxd_id in pending:
+                try:
+                    dataset = self._fetch_dataset(session, pxd_id)
+                    if not _is_own_record(dataset, pxd_id):
+                        raise ValueError("the answer is not this dataset's record")
+                    if not _has_own_sdrf(dataset, pxd_id):
+                        dataset.pop("sdrf_metadata")
+                        without_sdrf[pxd_id] = json.dumps(dataset)
+                        raise ValueError("the answer has another dataset's SDRF tables")
+                    record = json.dumps(_compact_sdrf(dataset))
+                except Exception as e:
+                    failed[pxd_id] = e
+                    continue
+                without_sdrf.pop(pxd_id, None)
+                yield (pxd_id, record)
                 count += 1
                 if count % 500 == 0:
-                    logger.info("Cached %s / %s records (errors: %s)", count, len(pxd_ids), errors)
-            except requests.exceptions.RequestException as e:
+                    logger.info("Cached %s / %s records (to ask again: %s)", count, len(pxd_ids), len(failed))
+            pending = list(failed)
+            if not pending:
+                break
+
+        errors = 0
+        for pxd_id, error in failed.items():
+            if pxd_id in without_sdrf:
+                logger.warning("Keeping %s without its samples: %s", pxd_id, error)
+                yield (pxd_id, without_sdrf[pxd_id])
+                count += 1
+            else:
                 errors += 1
-                logger.error("Error fetching %s: %s", pxd_id, e)
-                continue
-            except Exception as e:
-                errors += 1
-                logger.error("Error caching %s: %s", pxd_id, e)
-                continue
+                logger.error("Error fetching %s: %s", pxd_id, error)
 
         logger.info("Finished loading cache. Total cached: %s, Errors: %s", count, errors)
+        if errors > MAX_MISSING * len(pxd_ids):
+            # Raising discards this crawl's file, and the hub keeps the last one.
+            self._expire_cache()
+            raise RuntimeError(f"{errors} of the {len(pxd_ids)} listed datasets gave no record")
 
     def parse(self, records):
         """Parse cached records into NDE-schema Dataset documents and their Sample documents."""
