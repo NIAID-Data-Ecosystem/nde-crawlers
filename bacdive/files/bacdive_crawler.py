@@ -286,14 +286,13 @@ def parse():
                     entry["@type"] = "CreativeWork"
                     insert_value(output, "isBasisFor", entry)
 
-        # Literature.literature → citedBy
+        # Literature.literature → citation: papers on the strain, not papers citing the record
         for lit in _as_list(literature.get("literature")):
-            entry = {"@type": "ScholarlyArticle"}
+            entry = {}
             if pmid := lit.get("Pubmed-ID"):
                 insert_value(output, "pmids", str(pmid))
                 entry["pmid"] = str(pmid)
             if d := lit.get("DOI"):
-                insert_value(output, "citation", {"@type": "ScholarlyArticle", "doi": d})
                 entry["doi"] = d
             if title := lit.get("title"):
                 entry["name"] = title
@@ -306,8 +305,7 @@ def parse():
                 if authors:
                     entry["author"] = [{"@type": "Person", "name": a} for a in authors]
             if entry:
-                entry["@type"] = "ScholarlyArticle"
-                insert_value(output, "citedBy", entry)
+                insert_value(output, "citation", {"@type": "ScholarlyArticle", **entry})
 
         if output.get("pmids"):
             if isinstance(output["pmids"], list):
