@@ -258,6 +258,21 @@ INSTITUTE_ALIASES = {
     "InImmune Corp": "Inimmune Corp.",
 }
 
+# additionalProperty name -> adjuvant list field; "Other" entries are skipped.
+PROPERTY_LISTS = (
+    ("Immune profile", "adjuvantImmuneProfiles"),
+    ("Formulation", "adjuvantFormulations"),
+    ("Characteristic", "adjuvantCharacteristics"),
+    ("Combination formulation", "adjuvantCombinationFormulations"),
+)
+# additionalProperty name -> yes/no field, emitted when true. Names follow VAC's form labels.
+PROPERTY_FLAGS = (
+    ("Drug master file", "drugMasterFile"),
+    ("Used in a licensed vaccine", "usedInALicensedVaccines"),
+    ("Bedside mixing with antigen possible", "mixingWithAntigen"),
+    ("Also used in combination adjuvant-formulation", "usedInCombination"),
+)
+
 NCT_ID = re.compile(r"NCT\d{8}")
 # Non-NCT trial registrations, e.g. ACTRN12620001177943.
 REGISTRY_ID = re.compile(r"[A-Z]{3,}\d{6,}")
@@ -623,6 +638,26 @@ def receptors(record):
             yield name
 
 
+def property_values(record):
+    """(name, value) pairs for additionalProperty."""
+    for value in chemical_natures(record):
+        yield "Chemical nature", value
+    for value in receptors(record):
+        yield "Receptor", value
+    for label, field in PROPERTY_LISTS:
+        for value in _names(record.get(field)):
+            if not is_uninformative(value):
+                yield label, value
+    if grade := _clean(_get(record, "materialNature", "name")):
+        yield "Product grade", grade
+    for label, field in PROPERTY_FLAGS:
+        if _get(record, field, "value") is True:
+            yield label, "Yes"
+    for label, field in (("Storage", "storage"), ("Stability", "stability")):
+        if (text := _clean(record.get(field))) and not is_uninformative(text):
+            yield label, text
+
+
 def keyword_candidates(record):
     """Every keyword source, for one adjuvant and its entries."""
     for field in (
@@ -827,6 +862,10 @@ def build_record(record):
         output["measurementTechnique"] = [{"@type": "DefinedTerm", "name": term} for term in techniques]
     if words := Tally(keywords(record)).sorted():
         output["keywords"] = words
+    if properties := list(dict.fromkeys(property_values(record))):
+        output["additionalProperty"] = [
+            {"@type": "PropertyValue", "name": label, "value": value} for label, value in properties
+        ]
 
     if registrations := build_trials(record):
         output["isRelatedTo"] = registrations
