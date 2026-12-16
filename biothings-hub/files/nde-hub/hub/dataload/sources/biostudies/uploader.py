@@ -11,6 +11,11 @@ from .parser import parse_files
 
 class Biostudies_Uploader(uploader.ParallelizedSourceUploader):
     name = "biostudies"
+    # Merged after OmicsDI: keep OmicsDI's catalog entry and the fields only OmicsDI has.
+    __metadata__ = {
+        "merger": "merge_struct",
+        "merger_kwargs": {"aslistofdict": "includedInDataCatalog", "include": ["includedInDataCatalog"]},
+    }
     storage_class = biothings.utils.storage.IgnoreDuplicatedStorage
     keep_archive = 8
     MAX_PARALLEL_UPLOAD = 3
