@@ -67,6 +67,7 @@ SAMPLE_FIELDS = {
     "modeltype": "sampleType",
 }
 SEX_KEYS = {"sex", "patientsex"}
+DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 # Disease (ArrayExpress), Histology (CancerModels.org), Cancer type (EurocanPlatform)
 CONDITION_KEYS = {"disease", "histology", "cancertype"}
 # Sections whose attributes describe the samples
@@ -115,6 +116,58 @@ def _add_term(output, field, name):
     if any(term.get("name", "").casefold() == name.casefold() for term in output.get(field, [])):
         return
     output.setdefault(field, []).append({"@type": "DefinedTerm", "name": name})
+
+
+def _add_pmid(output, pmid):
+    pmids = output["pmids"].split(",") if output.get("pmids") else []
+    if pmid not in pmids:
+        output["pmids"] = ",".join(pmids + [pmid])
+
+
+def _link_type(link):
+    for attribute in link.get("attributes") or []:
+        if (attribute.get("name") or "").casefold() == "type":
+            return (attribute.get("value") or "").casefold()
+    return ""
+
+
+def parse_publication(sub_accno, attributes, links, output):
+    """A PMID goes to `pmids` and a DOI to a citation entry; the citations stage adds the rest from PubMed."""
+    values = {}
+    for attribute in attributes or []:
+        if attribute.get("name") and isinstance(attribute.get("value"), str):
+            values.setdefault(attribute["name"].casefold(), attribute["value"].strip())
+    # ArrayExpress puts the PMID in the accno; BioModels in Accession, with Type "PubMed ID"
+    pmids = [sub_accno, values.get("pubmed id"), values.get("pmid")]
+    if values.get("type", "").casefold() == "pubmed id":
+        pmids.append(values.get("accession"))
+    dois = [values.get("doi")]
+    for link in _items(links):
+        link_type = _link_type(link)
+        if link_type == "doi":
+            dois.append(link.get("url"))
+        elif link_type in ("pmid", "pubmed"):
+            pmids.append(link.get("url"))
+
+    doi = None
+    for value in dois:
+        value = DOI_PREFIX.sub("", (value or "").strip())
+        if value.isdigit():
+            # some ArrayExpress DOI attributes hold the PMID
+            pmids.append(value)
+        elif value.startswith("10.") and not doi:
+            doi = value
+    pmid = next((value.strip() for value in pmids if value and value.strip().isdigit()), None)
+
+    if pmid:
+        _add_pmid(output, pmid)
+    if doi:
+        citation = {"@type": "ScholarlyArticle", "doi": doi}
+        if pmid:
+            citation["pmid"] = pmid
+        if title := values.get("title"):
+            citation["name"] = title
+        output.setdefault("citation", []).append(citation)
 
 
 def parse_nested(section, accno, output):
@@ -324,7 +377,8 @@ def parse_file(doc, accno):
                         output["isRelatedTo"] = [irt]
 
             if subsections := doc["section"].pop("subsections", None):
-                for subsection in subsections:
+                # tables (nested lists) hold Protocols, and CancerModels.org Publications
+                for subsection in _items(subsections):
                     if isinstance(subsection, dict):
                         sub_accno = subsection.pop("accno", None)
                         if type := subsection.pop("type", None):
@@ -406,24 +460,8 @@ def parse_file(doc, accno):
                                             output["measurementTechnique"].append(mt)
                                         else:
                                             output["measurementTechnique"] = [mt]
-                        elif type == "publication":
-                            if attributes:
-                                citation = {"@type": "ScholarlyArticle"}
-                                for attribute in attributes:
-                                    if attribute.get("name") and attribute.get("value"):
-                                        key = attribute.pop("name").casefold()
-                                        value = attribute.pop("value")
-                                    else:
-                                        continue
-                                    if key == "doi":
-                                        citation["doi"] = value
-                                    elif key == "pubmed id":
-                                        citation["pmid"] = value
-                                if citation:
-                                    if output.get("citation"):
-                                        output["citation"].append(citation)
-                                    else:
-                                        output["citation"] = [citation]
+                        elif type == "publication" or type == "publications":
+                            parse_publication(sub_accno, attributes, subsection.get("links"), output)
                         elif type in known_subsection_types or subsection_pattern.match(type):
                             pass
                         else:
