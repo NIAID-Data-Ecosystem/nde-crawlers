@@ -19,6 +19,15 @@ STRAIN_QUERY = (
 BATCH_SIZE = 100    # v2 fetch endpoint cap
 SLEEP = 0.05        # seconds between fetch calls
 
+# From each strain's landing page: its JSON-LD creator, and the paper under "How to cite"
+AUTHOR = {"@type": "Organization", "name": "BacDive"}
+CREDIT_TEXT = (
+    "BacDive in 2025: the core database for prokaryotic strain data. Isabel Schober, Julia Koblitz, "
+    "Joaquim Sardà Carbasse, Christian Ebeling, Marvin Leon Schmidt, Adam Podstawka, Rohit Gupta, "
+    "Vinodh Ilangovan, Javad Chamanara, Jörg Overmann, Lorenz Christian Reimer. Nucleic Acids Research, "
+    "database issue 2025. https://doi.org/10.1093/nar/gkae959"
+)
+
 def insert_value(d, key, value, extend=False):
     """ Insert a value into a dictionary, handling existing keys by converting to lists or extending strings as needed.
     """
@@ -184,6 +193,8 @@ def parse():
             "conditionsOfAccess": "Open",
             "license": "https://creativecommons.org/licenses/by/4.0/",
             "isAccessibleForFree": True,
+            "author": AUTHOR,
+            "creditText": CREDIT_TEXT,
         }
         # The strain
         sample = {"@type": "Sample"}
