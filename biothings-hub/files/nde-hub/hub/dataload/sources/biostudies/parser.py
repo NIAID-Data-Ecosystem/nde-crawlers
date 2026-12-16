@@ -1,8 +1,10 @@
 import datetime
 import re
+from urllib.parse import quote
 
 import dateutil
 import requests
+from utils.sex import extract_sex
 
 try:
     from config import logger
@@ -55,14 +57,116 @@ known_subsection_types = [
 missing_subattributes = {}
 missing_attributes = {}
 
+# Characteristic names, lower-cased with non-letters removed, and the aggregateElement field each fills.
+SAMPLE_FIELDS = {
+    "organismpart": "anatomicalStructure",
+    "tissue": "anatomicalStructure",
+    "primarysite": "anatomicalStructure",
+    "celltype": "cellType",
+    "developmentalstage": "developmentalStage",
+    "modeltype": "sampleType",
+}
+SEX_KEYS = {"sex", "patientsex"}
+# Disease (ArrayExpress), Histology (CancerModels.org), Cancer type (EurocanPlatform)
+CONDITION_KEYS = {"disease", "histology", "cancertype"}
+# Sections whose attributes describe the samples
+SAMPLE_SECTION_TYPES = {"source characteristics", "patient / tumour metadata"}
+CONTROL_CONDITIONS = {"normal", "healthy", "control", "healthy control"}
+PLACEHOLDER_VALUES = {
+    "not available",
+    "not applicable",
+    "not specified",
+    "not provided",
+    "not collected",
+    "none",
+    "unknown",
+    "n/a",
+    "na",
+    "missing",
+}
 
-def parse_section_file(file, accno, output):
-    if path := file.get("path"):
-        dist_url = {"@type": "DataDownload", "contentUrl": f"https://www.ebi.ac.uk/biostudies/files/{accno}/{path}"}
-        if output.get("distribution"):
-            output["distribution"].append(dist_url)
-        else:
-            output["distribution"] = [dist_url]
+
+def _items(value):
+    """Entries of a PageTab list; a nested list is a table of entries."""
+    for item in value or []:
+        if isinstance(item, list):
+            yield from _items(item)
+        elif isinstance(item, dict):
+            yield item
+
+
+def _sections(section):
+    """The section and every subsection under it."""
+    yield section
+    for subsection in _items(section.get("subsections")):
+        yield from _sections(subsection)
+
+
+def _format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            break
+        size /= 1000
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def _add_term(output, field, name):
+    if any(term.get("name", "").casefold() == name.casefold() for term in output.get(field, [])):
+        return
+    output.setdefault(field, []).append({"@type": "DefinedTerm", "name": name})
+
+
+def parse_nested(section, accno, output):
+    """Files, experimental factors and sample characteristics at any depth of the study section."""
+    element = {}
+    sample_count = None
+    for subsection in _sections(section):
+        for file in _items(subsection.get("files")):
+            if path := file.get("path"):
+                download = {
+                    "@type": "DataDownload",
+                    "contentUrl": f"https://www.ebi.ac.uk/biostudies/files/{accno}/{quote(path)}",
+                }
+                if isinstance(size := file.get("size"), int) and size > 0:
+                    download["contentSize"] = _format_size(size)
+                output.setdefault("distribution", []).append(download)
+
+        section_type = (subsection.get("type") or "").casefold()
+        for attribute in subsection.get("attributes") or []:
+            value = attribute.get("value")
+            if not attribute.get("name") or not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            # "... 3 other values": the API lists the first 15 values of a characteristic
+            if value.startswith("... ") or value.casefold() in PLACEHOLDER_VALUES:
+                continue
+            key = re.sub(r"[^a-z]", "", attribute["name"].casefold())
+            describes_samples = section_type in SAMPLE_SECTION_TYPES or subsection is section
+            if section_type == "samples":
+                if key == "experimentalfactors":
+                    valquals = attribute.get("valqual") or []
+                    term_name = next((q.get("value") for q in valquals if q.get("name") == "TermName"), None)
+                    _add_term(output, "variableMeasured", term_name or value)
+                elif key == "samplecount" and value.isdigit():
+                    sample_count = int(value)
+            elif key in CONDITION_KEYS and (describes_samples or section_type == "experimental factors"):
+                if value.casefold() not in CONTROL_CONDITIONS:
+                    _add_term(output, "healthCondition", value)
+            elif describes_samples and key in SEX_KEYS:
+                if sex := extract_sex(value):
+                    sexes = sex if isinstance(sex, list) else [sex]
+                    element["sex"] = list(dict.fromkeys(element.get("sex", []) + sexes))
+            elif describes_samples and (field := SAMPLE_FIELDS.get(key)):
+                _add_term(element, field, value)
+
+    if element or sample_count:
+        sample = {"@type": "SampleCollection"}
+        if element:
+            sample["aggregateElement"] = {"@type": "Sample", **element}
+        if sample_count:
+            sample["numberOfItems"] = {"@type": "QuantitativeValue", "value": sample_count, "unitText": "sample"}
+        output["sample"] = sample
 
 
 def parse_file(doc, accno):
@@ -129,6 +233,7 @@ def parse_file(doc, accno):
                     )
 
         if doc.get("section"):
+            parse_nested(doc["section"], accno, output)
             doc["section"].pop("type", None)
             doc["section"].pop("accno", None)
             if section_attributes := doc["section"].pop("attributes", None):
@@ -183,11 +288,7 @@ def parse_file(doc, accno):
                         else:
                             output["measurementTechnique"] = [mt]
                     elif key == "experimental factor":
-                        vm = {"@type": "DefinedTerm", "name": value}
-                        if output.get("variableMeasured"):
-                            output["variableMeasured"].append(vm)
-                        else:
-                            output["variableMeasured"] = [vm]
+                        _add_term(output, "variableMeasured", value)
                     elif key in known_section_attributes or pattern.match(key):
                         pass
                     else:
@@ -197,14 +298,6 @@ def parse_file(doc, accno):
                         logger.info(
                             f"This attribute has something other than name/value pair. name: {key}, url: https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
                         )
-            if files := doc["section"].pop("files", None):
-                for file in files:
-                    if isinstance(file, list):
-                        for subfile in file:
-                            parse_section_file(subfile, accno, output)
-                    else:
-                        parse_section_file(file, accno, output)
-
             if links := doc["section"].pop("links", None):
                 if isinstance(links[0], list):
                     links = links[0]
@@ -298,11 +391,7 @@ def parse_file(doc, accno):
                                         else:
                                             output["species"] = [species]
                                     elif key == "experimental variable" or key == "extrinsic variable":
-                                        vm = {"@type": "DefinedTerm", "name": value}
-                                        if output.get("variableMeasured"):
-                                            output["variableMeasured"].append(vm)
-                                        else:
-                                            output["variableMeasured"] = [vm]
+                                        _add_term(output, "variableMeasured", value)
                         elif type == "image acquisition" or type == "assays and data":
                             if attributes:
                                 for attribute in attributes:
