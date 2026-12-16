@@ -227,9 +227,10 @@ def parse():
                 except ValueError:
                     logger.warning(f"No date in DOI {doi}")
 
+        # LPSN synonyms → keywords; as taxon entries the hub resolved some to other taxa
         for syn in _as_list((natc.get("LPSN") or {}).get("synonyms")):
             if name := syn.get("synonym"):
-                insert_value(output, "infectiousAgent", {"@type": "DefinedTerm", "name": name})
+                insert_value(output, "keywords", name)
 
         # Culture-collection numbers and strain designations → sample.identifier
         ccns = []
