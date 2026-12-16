@@ -285,8 +285,6 @@ ROUTE_SEPARATORS = r",|;|/|\s+and\s+"
 READOUT_SEPARATORS = r",|;"
 PARENTHETICAL = re.compile(r"\([^()]*\)")
 ZERO_WIDTH = re.compile("[\u200b-\u200d\u2060\ufeff]")
-# E-mail addresses are never emitted.
-EMAIL = re.compile(r"[\w.%+'-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 # ---------------------------------------------------------------------------
@@ -407,10 +405,10 @@ def _get(obj, *keys):
 
 
 def _clean(value):
-    """value without zero-width characters, e-mail addresses or repeated whitespace; None unless non-blank text."""
+    """value without zero-width characters or repeated whitespace; None unless non-blank text."""
     if not isinstance(value, str):
         return None
-    return " ".join(EMAIL.sub("", ZERO_WIDTH.sub("", value)).split()) or None
+    return " ".join(ZERO_WIDTH.sub("", value).split()) or None
 
 
 def _names(items):
