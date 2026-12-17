@@ -185,6 +185,44 @@ def format_query_ky(iri):
         return str(iri)
 
 
+# An EDAM topic's IRI. The other sources write a topic with the identifier "topic_NNNN" in the EDAM term set.
+EDAM_TOPIC = re.compile(r"https?://edamontology\.org/(topic_\d+)")
+OLS_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/terms"
+# term IRI -> its label, or None when OLS doesn't have the term
+_ols_labels = {}
+
+
+def ols_label(iri):
+    """A term's label from OLS, as the ontology that defines the term gives it. None when OLS has none or fails."""
+    if iri in _ols_labels:
+        return _ols_labels[iri]
+    try:
+        response = requests.get(OLS_TERMS_URL, params={"iri": iri}, timeout=60)
+        response.raise_for_status()
+        terms = response.json().get("_embedded", {}).get("terms") or []
+    except (requests.exceptions.RequestException, ValueError, AttributeError) as e:
+        logger.warning("OLS lookup of %s failed: %s", iri, e)
+        return None
+    finally:
+        time.sleep(0.5)
+    term = next((term for term in terms if term.get("is_defining_ontology")), terms[0] if terms else {})
+    _ols_labels[iri] = term.get("label")
+    return _ols_labels[iri]
+
+
+def topic_term(topic):
+    """A topicCategory value, an IRI or an object, as a DefinedTerm named from OLS."""
+    term = {"@type": "DefinedTerm", **topic} if isinstance(topic, dict) else {"@type": "DefinedTerm", "url": topic}
+    url = term.get("url")
+    if isinstance(url, str):
+        if match := EDAM_TOPIC.fullmatch(url):
+            term["identifier"] = match.group(1)
+            term["inDefinedTermSet"] = "EDAM"
+        if not term.get("name") and (label := ols_label(url)):
+            term["name"] = label
+    return term
+
+
 def parse():
     # initial request to find total number of hits
     url = "https://discovery.biothings.io/api/dataset/query?q=_meta.guide:%22/guide/niaid/ComputationalTool%22%20OR%20_meta.guide:%22/guide/niaid%22%20OR%20_meta.guide:%22/guide/nde/ResourceCatalog%22%20OR%20_meta.guide:%22/guide/creid%22%20OR%20_meta.guide:%22/guide/revampp%22&sort=-_ts.last_updated"
@@ -414,14 +452,17 @@ def parse():
             if topicCategory := hit.pop("topicCategory", None):
                 if not isinstance(topicCategory, list):
                     topicCategory = [topicCategory]
-                topic_categories = []
-                for topic in topicCategory:
-                    if isinstance(topic, str):
-                        topic_categories.append({"@type": "DefinedTerm", "url": topic})
-                    elif isinstance(topic, dict):
-                        topic_categories.append({"@type": "DefinedTerm", **topic})
+                topic_categories = [topic_term(topic) for topic in topicCategory if isinstance(topic, (str, dict))]
                 if topic_categories:
                     hit["topicCategory"] = topic_categories
+
+            # A resource catalog's submission guidelines come as links and are kept as CreativeWorks.
+            if principles := hit.get("publishingPrinciples"):
+                works = [
+                    {"@type": "CreativeWork", **work} if isinstance(work, dict) else {"@type": "CreativeWork", "url": work}
+                    for work in (principles if isinstance(principles, list) else [principles])
+                ]
+                hit["publishingPrinciples"] = works if isinstance(principles, list) else works[0]
 
             # remove unnecessary values
             hit.pop("_meta", None)
