@@ -483,6 +483,8 @@ def parse_gse(data_folder):
                 )
                 sample["numberOfItems"]["value"] += 1
                 gsm_file = find_gsm_file(data_folder, gsm_id)
+                if not gsm_file:
+                    continue
                 try:
                     sample_item = parse_gsm_summary(gsm_file)
                     parse_series_sample(sample_item, sample, sample_mapping, nde_mapping, sex_mapping)
