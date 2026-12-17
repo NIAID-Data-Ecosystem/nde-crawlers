@@ -395,9 +395,12 @@ PHAGE_NAME = re.compile(r"phages?(?![a-z])", re.IGNORECASE)
 INFLUENZA_A_GENUS = "Alphainfluenzavirus"
 INFLUENZA_SUBTYPE = re.compile(r"H(\d+)N(\d+)(?:pdm09|v)?", re.IGNORECASE)
 SUBTYPE_TAXON_SUFFIX = " subtype"
-# What surveillance and serology records give for no country or no host; ENV
-# is an environmental sample.
-PLACEHOLDER_VALUES = frozenset({"none", "unknown", "u", "env"})
+# What the records give for no country or no host, whole or as the start of
+# a longer note ("not available: not collected"). A sample taken from the
+# environment ("ENV", "Environmental surface", "Enviornment") has no host
+# either.
+PLACEHOLDER_VALUES = frozenset({"none", "unknown", "u", "na", "n/a", "missing", "env"})
+PLACEHOLDER_STARTS = ("not ", "envi")
 # The program a contributing institution of the serology records is tagged
 # with, as in "St. Jude Children's Research Hospital-CEIRS2"; the digit is
 # the contract period.
@@ -485,6 +488,12 @@ def _make_record_id(
     if subtype:
         record_id += f"_{subtype.lower()}"
     return record_id
+
+
+def _is_placeholder(value: str) -> bool:
+    """Whether a country or host value names none, such as "Unknown" or "Env"."""
+    name = value.strip().lower().replace("_", " ")
+    return name in PLACEHOLDER_VALUES or name.startswith(PLACEHOLDER_STARTS)
 
 
 def _influenza_subtype(value: str) -> Optional[str]:
@@ -810,7 +819,7 @@ def _aggregate_genome_metadata(
                     entry["countries"].add(country)
 
                 host = fields[META_HOST_NAME].strip()
-                if host:
+                if host and not _is_placeholder(host):
                     entry["hosts"].add(host)
 
                 disease_raw = fields[META_DISEASE].strip()
@@ -1033,7 +1042,7 @@ def _aggregate_api_records(
         for key in values:
             for value in bucket.get(key, {}).get("buckets", []):
                 name = str(value["val"]).strip()
-                if name and name.lower() not in PLACEHOLDER_VALUES:
+                if name and not _is_placeholder(name):
                     entry[key].add(name)
 
         for key in ("collected_first", "collected_last"):
@@ -1259,32 +1268,34 @@ def _build_description(
     parts[-1] += "." if from_api else " and/or FTP."
 
     # Sequence feature and AMR phenotype records have no place of collection.
+    collected = None
     if not from_api or "countries" in collection.get("values", {}):
+        collected = f"These {label} were collected from "
         if len(countries) > MAX_NAMES_IN_DESCRIPTION:
-            parts.append(
-                f"These {label} were collected from multiple locations"
-                " across the world and undisclosed locations."
+            collected += (
+                "multiple locations across the world and undisclosed locations"
             )
         elif countries:
             country_list = ", ".join(sorted(countries))
-            parts.append(
-                f"These {label} were collected from {country_list}"
-                " and undisclosed locations."
-            )
+            collected += f"{country_list} and undisclosed locations"
         else:
-            parts.append(
-                f"These {label} were collected from undisclosed locations."
-            )
+            collected += "undisclosed locations"
 
-    if hosts:
-        host_names = sorted(set(h[0] for h in hosts if h[0]))
-        if len(host_names) > MAX_NAMES_IN_DESCRIPTION:
-            parts.append("from multiple host species")
-        elif host_names:
-            host_list = ", ".join(host_names)
-            parts.append(
-                f"from various host organisms including: {host_list}"
-            )
+    from_hosts = None
+    host_names = sorted(set(h[0] for h in hosts if h[0]))
+    if len(host_names) > MAX_NAMES_IN_DESCRIPTION:
+        from_hosts = "from multiple host species"
+    elif host_names:
+        host_list = ", ".join(host_names)
+        from_hosts = f"from various host organisms including: {host_list}"
+
+    # One sentence for where the records come from and whom they come from
+    if collected and from_hosts:
+        parts.append(f"{collected}, {from_hosts}.")
+    elif collected:
+        parts.append(f"{collected}.")
+    elif from_hosts:
+        parts.append(f"These {label} are {from_hosts}.")
 
     parts.append(f"For more details, visit: {url}")
     return " ".join(parts)
