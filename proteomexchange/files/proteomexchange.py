@@ -27,6 +27,9 @@ REASK_WAIT = 300  # seconds before each pass
 MAX_MISSING = 0.05
 # A dataset accession in a link, without the R that starts a reprocessed dataset's.
 LINKED_ACCESSION = re.compile(r"PXD\d+")
+# The most files a Dataset record lists. PXD082223 lists 237,218, which makes its record
+# 63 MB, and the hub drops a record of 16 MiB or more. Samples keep their own files' links.
+MAX_FILES = 40000
 
 # The hosting repository's page for the dataset, PRIDE's first.
 DATASET_URI_TERMS = (
@@ -510,6 +513,10 @@ def _parse_records(dataset):
     result = _parse_dataset(dataset)
     if not result:
         return []
+    files = result.get("distribution", [])
+    if len(files) > MAX_FILES:
+        logger.info("%s lists %d files, keeping the first %d", result["_id"], len(files), MAX_FILES)
+        result["distribution"] = files[:MAX_FILES]
     if not samples:
         return [result]
     dataset_species = {_organism_key(term["name"]): term for term in result.get("species", [])}
@@ -527,8 +534,9 @@ def _parse_records(dataset):
                 # The hub resolves a dataset's organisms by name.
                 new_term = {"@type": "DefinedTerm", "name": term["name"]} if field == "species" else dict(term)
                 result[field] = result.get(field, []) + [new_term]
+    # From the whole list: a sample's file can be one the record no longer lists.
     files_by_name = {}
-    for download in result.get("distribution", []):
+    for download in files:
         if download.get("name"):
             files_by_name.setdefault(download["name"], download["contentUrl"])
     return [result] + _sample_records(result, samples, sample_fields, techniques, files_by_name)
