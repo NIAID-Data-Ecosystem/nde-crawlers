@@ -80,7 +80,7 @@ For each upload, `run_pipeline`:
 2. Calls each active stage's `reset()`, which clears what the module cached in the process (its `reset_caches()`).
 3. Inserts `post_process` before the first active stage of `mdc`, `lineage` and `corrections`, or at the end when none is active.
 4. Drops records whose `_id` is missing, not a string, or blank.
-5. For each batch of 10,000 records, runs `validate.clean_description` (joins a list description, strips HTML) and `validate.drop_placeholder_terms` on `species`, `infectiousAgent` and `healthCondition` (removes entries such as "unknown"), so the stages read cleaned values. Then runs each active stage whose `applies(batch)` is true: a record in the batch needs it. `terms`, `descriptions` and `mdc` get only the records that need them.
+5. For each batch of 10,000 records, runs `validate.clean_description` (joins a list description, strips HTML) and `validate.drop_placeholder_terms` on `species`, `infectiousAgent` and `healthCondition` (removes entries such as "unknown", and `species` or `infectiousAgent` entries such as "environment"), so the stages read cleaned values. Then runs each active stage whose `applies(batch)` is true: a record in the batch needs it. `terms`, `descriptions` and `mdc` get only the records that need them.
 6. Runs [`finalize`](#finalize) on each record and yields it.
 7. Logs statistics in a `finally` block, so a failed upload logs them too.
 
@@ -120,7 +120,7 @@ Order rules, from the comment above `STAGES`:
 `pipeline.finalize(doc)`, on every record, in order:
 
 1. `validate.add_date`: sets `date` to the latest of `date`, `dateCreated`, `dateModified`, `datePublished` and `distribution[].dateModified`, ignoring future dates; removes `date` when there are none. Fills a missing `dateModified` from `distribution`.
-2. `validate.drop_placeholder_terms`: removes entries named like `unknown`, `n/a` or `not specified` (`validate.PLACEHOLDER_TERMS`) from `species`, `infectiousAgent`, `healthCondition`, `measurementTechnique` and `spatialCoverage`, and `species` and `infectiousAgent` entries for a taxon that names no organism, such as root or unidentified (`taxonomy.PLACEHOLDER_TAXA`); removes a field left empty. It ran on the first three fields before the stages; here it also catches what the stages added.
+2. `validate.drop_placeholder_terms`: removes entries named like `unknown`, `n/a` or `not specified` (`validate.PLACEHOLDER_TERMS`) from `species`, `infectiousAgent`, `healthCondition`, `measurementTechnique` and `spatialCoverage`, and `species` and `infectiousAgent` entries for a taxon that names no organism, such as root or unidentified (`taxonomy.PLACEHOLDER_TAXA`), or named for the environment a sample came from, such as "ENV" or "environmental samples" (`validate.NOT_ORGANISMS`); removes a field left empty. It ran on the first three fields before the stages; here it also catches what the stages added.
 3. `validate.add_metadata_score`: writes `_meta.completeness` and the `_meta.*_fields` lists, from the required and recommended fields in [scores.py](../scores.py) for the record's `@type`.
 4. `validate.check_schema`: collects every issue, then raises one `AssertionError`. Checks `_id`, `@type` and `url`; `includedInDataCatalog`, each item with `archivedAt`; the `@type` of nested objects (`author`, `funding`, `citation`, `species`, …), accepting subtypes; `conditionsOfAccess` and a Sample's `creativeWorkStatus` against their allowed values; no `version`.
 5. Casefolds `_id`.

@@ -75,6 +75,10 @@ PLACEHOLDER_TERMS = frozenset(
     }
 )
 
+# What sources give where an organism belongs for a sample taken from the environment and
+# not from a host. NCBI's "environmental samples" taxa name no organism either.
+NOT_ORGANISMS = frozenset({"env", "environment", "environmental", "environmental sample", "environmental samples"})
+
 # What a place named by a placeholder can still tell us; such a place loses only its name.
 _PLACE_DETAILS = ("geo", "identifier", "alternateName")
 
@@ -164,7 +168,8 @@ def drop_placeholder_terms(doc: Dict, fields=PLACEHOLDER_FIELDS) -> Dict:
     A placeholder is named like "unknown" or "not applicable"; in species and
     infectiousAgent, also a term for a taxon that names no organism
     ("unidentified", "cellular organisms": `PLACEHOLDER_TAXA`), whether the
-    source gave it or a lookup made it from a word such as "biota" or "other".
+    source gave it or a lookup made it from a word such as "biota" or "other",
+    and an entry named for the environment a sample came from (`NOT_ORGANISMS`).
     """
     for field in fields:
         if field not in doc:
@@ -172,7 +177,7 @@ def drop_placeholder_terms(doc: Dict, fields=PLACEHOLDER_FIELDS) -> Dict:
         value = doc[field]
         kept = []
         for entry in as_list(value):
-            if field in _TAXON_FIELDS and _is_placeholder_taxon(entry):
+            if field in _TAXON_FIELDS and (_is_placeholder_taxon(entry) or _is_not_organism(_entry_name(entry))):
                 continue
             if _is_placeholder_term(_entry_name(entry)):
                 if field != "spatialCoverage" or not any(entry.get(key) for key in _PLACE_DETAILS):
@@ -194,6 +199,10 @@ def _is_placeholder_term(name):
     if not isinstance(name, str):
         return False
     return name.lower().strip() in PLACEHOLDER_TERMS
+
+
+def _is_not_organism(name):
+    return isinstance(name, str) and name.lower().replace("_", " ").strip() in NOT_ORGANISMS
 
 
 def _is_placeholder_taxon(entry):
