@@ -47,6 +47,8 @@ AUGMENTED_FLAGS = ("fromPMID", "fromGPT", "fromEXTRACT", "fromNCT", "fromMDC")
 
 CONDITIONS_OF_ACCESS = ["Closed", "Open", "Restricted", "Embargoed", "Varied", "Unknown"]
 CREATIVE_WORK_STATUS = ["Bespoke", "Available", "Backordered", "Retired"]
+# The record types NDE_schema.jsonld gives a `version`, which is text.
+VERSIONED_TYPES = ("Dataset", "ResourceCatalog", "DataCollection")
 
 # Placeholders sources emit as terms; nothing upstream strips them.
 PLACEHOLDER_TERMS = frozenset(
@@ -449,7 +451,11 @@ def check_schema(doc: Dict) -> Dict:
             "includedInDataCatalog.archivedAt is None in one or more items",
         )
 
-    check(doc.get("version", None) is None, "Remove version field")
+    version = doc.get("version")
+    check(
+        version is None or (isinstance(version, str) and doc.get("@type") in VERSIONED_TYPES),
+        "version is text, and only for %s" % ", ".join(VERSIONED_TYPES),
+    )
 
     if coa := doc.get("conditionsOfAccess"):
         check(
