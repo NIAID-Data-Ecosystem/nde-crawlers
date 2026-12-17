@@ -78,6 +78,8 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
             raise RuntimeError(f"No UIDs at {retstart} of {count} for {term}")
         return count, record["IdList"]
 
+    # a listing taken while Entrez adds records can miss or repeat UIDs
+    @retry(3, 60)
     def search(self, prefix, term=None):
         """gds UIDs of the GPL, GSE or GSM records matching term."""
         term = f"{prefix}[ETYP] AND {term}" if term else f"{prefix}[ETYP]"
