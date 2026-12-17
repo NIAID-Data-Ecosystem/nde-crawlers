@@ -21,6 +21,16 @@ PUBLISHER_NAMES = {
 }
 
 
+# The fields whose values are terms: names, or links to an ontology's term
+TERM_FIELDS = (
+    "measurementTechnique",
+    "infectiousAgent",
+    "healthCondition",
+    "infectiousDisease",
+    "species",
+    "variableMeasured",
+    "keywords",
+)
 # A GISAID accession, with or without its number
 GISAID_ID = re.compile(r"EPI_ISL(_\d+)?")
 
@@ -125,6 +135,7 @@ def query_bioportal(iri):
     return lookup, True
 
 
+USER_AGENT = "nde-dde-crawler/0.1"
 OLS_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/terms"
 # Links to a term that carry no http IRI of it: a MeSH record's page, an OLS term page and a Wikidata item.
 MESH_LINK = re.compile(r"https://id\.nlm\.nih\.gov/mesh/([A-Z]\d+)(?:\.html)?/?")
@@ -159,7 +170,9 @@ def query_link(iri):
         term = {"name": found.get("label"), "url": found.get("iri"), "inDefinedTermSet": found.get("ontology_prefix")}
     elif match := WIKIDATA_LINK.fullmatch(iri):
         url = f"https://www.wikidata.org/wiki/Special:EntityData/{match.group(1)}.json"
-        item = requests.get(url, timeout=60).json().get("entities", {}).get(match.group(1), {})
+        # Wikidata answers 403 to the requests library's own client name.
+        item = requests.get(url, timeout=60, headers={"User-Agent": USER_AGENT}).json()
+        item = item.get("entities", {}).get(match.group(1), {})
         term = {"name": item.get("labels", {}).get("en", {}).get("value"), "identifier": match.group(1), "url": iri}
         term["inDefinedTermSet"] = "Wikidata"
     else:
@@ -351,6 +364,12 @@ def parse():
             # One record gives its paper under "citation pmid".
             if pmid := hit.pop("citation pmid", None):
                 hit["pmids"] = f"{hit['pmids']},{pmid}" if hit.get("pmids") else str(pmid)
+            # A few terms are typed with a space before or after, which keeps them from matching their mapping.
+            for field in TERM_FIELDS:
+                if isinstance(hit.get(field), list):
+                    hit[field] = [term.strip() if isinstance(term, str) else term for term in hit[field]]
+                elif isinstance(hit.get(field), str):
+                    hit[field] = hit[field].strip()
             # Some submissions list text-mined leftovers as organisms and conditions.
             for field in ("infectiousAgent", "species", "healthCondition", "infectiousDisease"):
                 if isinstance(hit.get(field), list):
