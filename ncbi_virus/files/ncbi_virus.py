@@ -55,6 +55,10 @@ ROOT_VIRUS_TAXON = "10239"
 USER_AGENT = "nde-ncbi-virus-crawler/0.1"
 MAX_RETRIES = int(os.environ.get("NCBI_VIRUS_MAX_RETRIES", "4"))
 RETRY_BACKOFF = int(os.environ.get("NCBI_VIRUS_RETRY_BACKOFF", "10"))
+# NCBI answers 429 to every client for a while when its virus service is overloaded,
+# so a 429 is asked again for about two hours before the crawl gives up
+RATE_LIMIT_RETRIES = int(os.environ.get("NCBI_VIRUS_RATE_LIMIT_RETRIES", "40"))
+MAX_RETRY_WAIT = int(os.environ.get("NCBI_VIRUS_MAX_RETRY_WAIT", "300"))
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 ADAPTIVE_PAGE_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
@@ -617,7 +621,8 @@ def _fetch_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
         url = f"{url}{separator}{urllib.parse.urlencode(params, doseq=True)}"
 
     last_error: Optional[Exception] = None
-    for attempt in range(1, MAX_RETRIES + 1):
+    for attempt in range(1, max(MAX_RETRIES, RATE_LIMIT_RETRIES) + 1):
+        retries = MAX_RETRIES
         try:
             req = urllib.request.Request(
                 url,
@@ -631,15 +636,17 @@ def _fetch_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             last_error = NCBIHTTPError(exc.code, url, body)
-            if exc.code not in RETRYABLE_HTTP_STATUS_CODES or attempt == MAX_RETRIES:
+            if exc.code == 429:
+                retries = RATE_LIMIT_RETRIES
+            if exc.code not in RETRYABLE_HTTP_STATUS_CODES or attempt >= retries:
                 raise last_error
         except Exception as exc:
             last_error = exc
-            if attempt == MAX_RETRIES:
+            if attempt >= MAX_RETRIES:
                 raise
 
-        sleep_for = RETRY_BACKOFF * attempt
-        logger.warning("Request failed on attempt %s/%s; sleeping %ss", attempt, MAX_RETRIES, sleep_for)
+        sleep_for = min(RETRY_BACKOFF * attempt, MAX_RETRY_WAIT)
+        logger.warning("Request failed on attempt %s/%s; sleeping %ss", attempt, retries, sleep_for)
         time.sleep(sleep_for)
 
     raise RuntimeError(f"Failed to fetch {url}") from last_error
