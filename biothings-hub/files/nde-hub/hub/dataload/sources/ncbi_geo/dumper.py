@@ -1,3 +1,4 @@
+import glob
 import os
 import tempfile
 import time
@@ -20,9 +21,11 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
     """
     Saves every GEO series, sample and platform record as a SOFT text file (view=brief: no data tables).
 
-    The first dump, and a forced one, fetches every series and platform. A later dump fetches the series and
-    platforms updated since the previous release, the series of samples updated since then, and new ones;
-    post_dump hard-links the previous release's other records into the new release.
+    The first dump, and a forced one, fetches every series and platform; a dump biothings forces after a failed one
+    doesn't. A later dump fetches the series and platforms updated since the previous release, the series of
+    samples updated since then, and new ones; post_dump hard-links the previous release's other records, and those
+    this dump failed to download, into the new release. The previous release is the last successful dump's or,
+    after a failed or cancelled dump, the newest release folder holding the MARKER file that post_dump writes last.
     A series is fetched as its SERIES record (targ=self) and its SAMPLE records (targ=gsm); a SuperSeries as its
     SERIES record alone.
     """
@@ -37,12 +40,13 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
     # gds UIDs encode the accession number: GPL1234 -> 100001234, GSE1234 -> 200001234, GSM1234 -> 300001234
     UID_OFFSETS = {"GPL": 100000000, "GSE": 200000000, "GSM": 300000000}
     RELEASE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-    # Entrez indexes a GEO update a day or so after it is made.
-    UDAT_MARGIN_DAYS = 3
+    # Entrez can index a GEO update days after it is made.
+    UDAT_MARGIN_DAYS = 14
     # NCBI asks for at most 3 requests a second: each worker starts one at most every 5/3 s.
     REQUEST_INTERVAL = MAX_PARALLEL_DUMP / 3
     PLATFORM_ID_LISTS = ("!Platform_sample_id", "!Platform_series_id")
     SUPERSERIES = "!Series_relation = SuperSeries of: "
+    MARKER = "COMPLETE"
 
     # Set by create_todump_list for post_dump.
     previous_folder = None
@@ -81,6 +85,8 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         uids = []
         for retstart in range(0, count, 9999):
             uids += self.esearch(term, retstart, 9999)[1]
+        if len(set(uids)) != count:
+            raise RuntimeError(f"{len(set(uids))} UIDs listed of {count} for {term}")
         return uids
 
     def accessions(self, prefix, uids):
@@ -93,17 +99,26 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         # a sample withdrawn since the search comes back as an error string
         summaries = [summary for summary in Entrez.read(handle, ignore_errors=True) if isinstance(summary, dict)]
         handle.close()
+        if not summaries:
+            raise RuntimeError(f"No summaries for {len(uids)} samples from {uids[0]}")
         return {f"GSE{number}" for summary in summaries for number in summary["GSE"].split(";") if number}
 
     def previous_release(self):
-        """Data folder of the last successful dump and the date to fetch updates from; None without one."""
+        """
+        Data folder of the last successful dump and the date to fetch updates from; after a failed or cancelled
+        dump, those of the newest release folder with a MARKER file. None without one.
+        """
         download = self.src_doc.get("download", {})
-        folder = download.get("data_folder")
-        if download.get("status") != "success" or not folder or not os.path.isdir(os.path.join(folder, "gse")):
+        folder, release = download.get("data_folder"), download.get("release")
+        if download.get("status") != "success":
+            marked = sorted(glob.glob(os.path.join(self.src_root_folder, "*", self.MARKER)))
+            folder = os.path.dirname(marked[-1]) if marked else None
+            release = os.path.basename(folder) if folder else None
+        if not folder or not os.path.isdir(os.path.join(folder, "gse")):
             return None
         try:
-            released = datetime.strptime(download["release"], self.RELEASE_FORMAT)
-        except (KeyError, TypeError, ValueError):
+            released = datetime.strptime(release, self.RELEASE_FORMAT)
+        except (TypeError, ValueError):
             return None
         return folder, released - timedelta(days=self.UDAT_MARGIN_DAYS)
 
@@ -121,7 +136,9 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         self.set_release()  # so we can generate new_data_folder
         self.listed = frozenset(self.accessions("GSE", self.search("GSE")) | self.accessions("GPL", self.search("GPL")))
         self.previous_folder, todo = None, self.listed
-        previous = None if force else self.previous_release()
+        # biothings forces the dump after a failed or interrupted one; that one is incremental
+        full = force and self.src_doc.get("download", {}).get("status") not in ("failed", "downloading")
+        previous = None if full else self.previous_release()
         if previous:
             self.previous_folder, since = previous
             known = set()
@@ -146,7 +163,11 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         resp.raise_for_status()
         time.sleep(max(0, started + self.REQUEST_INTERVAL - time.monotonic()))
         # GEO sends geo/text with no charset, so resp.text would decode the UTF-8 body as Latin-1
-        return resp.content.decode("utf-8", errors="replace")
+        text = resp.content.decode("utf-8", errors="replace")
+        # an unknown or deleted accession gets an HTML page with HTTP 200
+        if not text.startswith("^"):
+            raise RuntimeError(f"{acc} targ={targ}: not SOFT text: {text[:60]!r}")
+        return text
 
     def split_family(self, text):
         """
@@ -193,14 +214,22 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         Save a platform, or a series with its samples. A SuperSeries' samples are its SubSeries' samples, so it
         is saved alone unless superseries_alone is False. Fetching the series and its samples (targ=self, then
         targ=gsm) skips the PLATFORM records of targ=all, which list every sample on the platform.
+        A series whose samples fail to download is saved alone; complete_samples tries them again.
         """
         record = self.fetch(acc, "self")
         texts = [record]
-        if acc.startswith("GSE") and not (superseries_alone and self.SUPERSERIES in record):
-            samples = self.fetch(acc, "gsm")
-            if missing := set(self.sample_ids(record.splitlines())) - {a for a, _ in self.split_family(samples)}:
-                raise RuntimeError(f"{len(missing)} samples missing from targ=gsm")
-            texts.append(samples)
+        samples = self.sample_ids(record.splitlines()) if acc.startswith("GSE") else []
+        # targ=gsm is empty for a series with no samples
+        if samples and not (superseries_alone and self.SUPERSERIES in record):
+            try:
+                family = self.fetch(acc, "gsm")
+            except Exception as e:
+                # GEO returns 502 after 30 s for a series of over about 10,000 samples
+                self.logger.error(f"Error downloading the samples of {acc}: {e}")
+            else:
+                if missing := set(samples) - {a for a, _ in self.split_family(family)}:
+                    self.logger.warning(f"{acc}: {len(missing)} of {len(samples)} samples missing from targ=gsm")
+                texts.append(family)
         for text in texts:
             for rec_acc, rec_text in self.split_family(text):
                 if rec_acc[:3] not in ("GSE", "GSM", "GPL"):
@@ -224,9 +253,9 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
     def link_unchanged(self):
         """
         Hard-link the previous release's records that this dump didn't download into the new release, in the
-        current layout. A link takes no disk space, and write_record replaces a file rather than writing into it,
-        so the previous release never changes. Series and platforms no longer listed are left out, and so are
-        ones this dump failed to download: the next dump downloads those as new.
+        current layout. A link adds only a directory entry, and write_record replaces a file rather than writing
+        into it, so the previous release never changes. A record this dump failed to download keeps its previous
+        copy. Series and platforms no longer listed are left out.
         """
         new, made, linked, dropped = self.new_data_folder, set(), 0, []
         for root, _, files in os.walk(self.previous_folder):
@@ -236,8 +265,6 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
                 acc = name[:-4]
                 if not acc.startswith("GSM") and acc not in self.listed:
                     dropped.append(acc)
-                    continue
-                if acc in self.todo:
                     continue
                 path = record_path(new, acc)
                 if (folder := os.path.dirname(path)) not in made:
@@ -252,7 +279,10 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
         self.logger.info(f"Left out {len(dropped)} series and platforms no longer listed: {' '.join(sorted(dropped))}")
 
     def complete_samples(self):
-        """Download the samples of a series saved this dump that lacks some, such as a SuperSeries saved alone."""
+        """
+        Download the samples of a series saved this dump that lacks some: a SuperSeries saved alone, or a series
+        whose samples failed to download.
+        """
         folder = self.new_data_folder
         for acc in sorted(acc for acc in self.todo if acc.startswith("GSE")):
             path = record_path(folder, acc)
@@ -268,7 +298,15 @@ class NCBI_Geo_Dumper(dumper.BaseDumper):
                     self.logger.error(f"Error downloading {acc}: {e}")
 
     def post_dump(self, *args, **kwargs):
+        if not self.listed:
+            raise RuntimeError("post_dump needs create_todump_list's listing: run the dump and post steps together")
+        folder = self.new_data_folder
+        if failed := sorted(acc for acc in self.todo if not os.path.exists(record_path(folder, acc))):
+            self.logger.warning(
+                f"Not downloaded: {len(failed)} of {len(self.todo)} series and platforms: {' '.join(failed[:50])}"
+            )
         if self.previous_folder:
             self.link_unchanged()
         self.complete_samples()
         super().post_dump(*args, **kwargs)
+        open(os.path.join(folder, self.MARKER), "w").close()
