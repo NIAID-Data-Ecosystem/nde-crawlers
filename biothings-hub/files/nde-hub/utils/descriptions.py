@@ -129,6 +129,9 @@ BASIC_DROP_LIST = frozenset(
         "eos",
         "codon",
         "metagenomes",
+        # A synonym of Archaea in EXTRACT's dictionary, but it covers bacteria too
+        "prokaryote",
+        "prokaryotes",
     }
 )
 
@@ -239,6 +242,11 @@ ADVANCED_DROP_RULES = {
         "id": "706958",
         "ignore_children": False,
         "rationale": "river/place name matched to an unrelated taxon",
+    },
+    "bacterium": {
+        "id": "1869227",
+        "ignore_children": False,
+        "rationale": "generic word matched to the unclassified 'bacterium' taxon, which names no organism",
     },
 }
 
