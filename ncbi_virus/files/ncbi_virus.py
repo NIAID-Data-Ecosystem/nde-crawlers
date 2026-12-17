@@ -55,9 +55,10 @@ ROOT_VIRUS_TAXON = "10239"
 USER_AGENT = "nde-ncbi-virus-crawler/0.1"
 MAX_RETRIES = int(os.environ.get("NCBI_VIRUS_MAX_RETRIES", "4"))
 RETRY_BACKOFF = int(os.environ.get("NCBI_VIRUS_RETRY_BACKOFF", "10"))
-# NCBI answers 429 to every client for a while when its virus service is overloaded,
-# so a 429 is asked again for about two hours before the crawl gives up
-RATE_LIMIT_RETRIES = int(os.environ.get("NCBI_VIRUS_RATE_LIMIT_RETRIES", "40"))
+# NCBI answers 429 to every client when its virus service is overloaded, and that has
+# lasted more than two hours, so a 429 is asked again for about six hours before the
+# crawl gives up
+RATE_LIMIT_RETRIES = int(os.environ.get("NCBI_VIRUS_RATE_LIMIT_RETRIES", "90"))
 MAX_RETRY_WAIT = int(os.environ.get("NCBI_VIRUS_MAX_RETRY_WAIT", "300"))
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 ADAPTIVE_PAGE_HTTP_STATUS_CODES = {500, 502, 503, 504}
@@ -621,8 +622,12 @@ def _fetch_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
         url = f"{url}{separator}{urllib.parse.urlencode(params, doseq=True)}"
 
     last_error: Optional[Exception] = None
-    for attempt in range(1, max(MAX_RETRIES, RATE_LIMIT_RETRIES) + 1):
-        retries = MAX_RETRIES
+    last_attempt = max(MAX_RETRIES, RATE_LIMIT_RETRIES)
+    # Failures in a row that were not a 429. A 429 blames the service and not this
+    # request, so it starts the count again: one server error or timeout in the middle
+    # of a long wait does not end the request.
+    other_failures = 0
+    for attempt in range(1, last_attempt + 1):
         try:
             req = urllib.request.Request(
                 url,
@@ -637,16 +642,24 @@ def _fetch_json(path: str, params: Optional[dict[str, Any]] = None) -> Any:
             body = exc.read().decode("utf-8", "replace")
             last_error = NCBIHTTPError(exc.code, url, body)
             if exc.code == 429:
-                retries = RATE_LIMIT_RETRIES
-            if exc.code not in RETRYABLE_HTTP_STATUS_CODES or attempt >= retries:
+                other_failures = 0
+                tries, retries = attempt, RATE_LIMIT_RETRIES
+            else:
+                other_failures += 1
+                tries, retries = other_failures, MAX_RETRIES
+            if exc.code not in RETRYABLE_HTTP_STATUS_CODES or tries >= retries or attempt >= last_attempt:
                 raise last_error
+            reason = f"HTTP {exc.code}"
         except Exception as exc:
             last_error = exc
-            if attempt >= MAX_RETRIES:
+            other_failures += 1
+            tries, retries = other_failures, MAX_RETRIES
+            if tries >= retries or attempt >= last_attempt:
                 raise
+            reason = type(exc).__name__
 
         sleep_for = min(RETRY_BACKOFF * attempt, MAX_RETRY_WAIT)
-        logger.warning("Request failed on attempt %s/%s; sleeping %ss", attempt, retries, sleep_for)
+        logger.warning("Request failed on attempt %s/%s (%s); sleeping %ss", tries, retries, reason, sleep_for)
         time.sleep(sleep_for)
 
     raise RuntimeError(f"Failed to fetch {url}") from last_error
