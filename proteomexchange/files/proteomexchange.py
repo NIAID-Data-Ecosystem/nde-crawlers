@@ -19,8 +19,8 @@ logger = logging.getLogger("nde-logger")
 PROXI_BASE = "https://proteomecentral.proteomexchange.org/api/proxi/v0.1"
 GET_DATASET_URL = "https://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={}"
 # ProteomeCentral answers some dataset requests with an empty record, with the SDRF tables
-# alone, or with another dataset's record or tables (about 1% of a crawl's requests, and
-# not the same datasets each time). Those datasets are asked for again after the others.
+# alone, or with another dataset's record, history or tables (about 1% of a crawl's requests,
+# and not the same datasets each time). Those datasets are asked for again after the others.
 REASK_PASSES = 3
 REASK_WAIT = 300  # seconds before each pass
 # The share of the listed datasets that may end up without a record.
@@ -258,6 +258,17 @@ def _is_own_record(dataset, pxd_id):
     """Whether ProteomeCentral's answer is the record of the dataset that was asked for."""
     accession = _get_term(dataset.get("identifiers"), "ProteomeXchange accession number")
     return (accession or "").upper() == pxd_id.upper()
+
+
+def _has_own_history(dataset, pxd_id):
+    """Whether the record's history is the dataset's own, going by the dataset each entry names.
+
+    The history gives the dates and, when the record names no paper, the citation.
+    """
+    named = {
+        str(entry.get("datasetIdentifier") or "").strip().upper() for entry in dataset.get("datasetHistory") or []
+    }
+    return not named - {"", pxd_id.upper()}
 
 
 def _has_own_sdrf(dataset, pxd_id):
@@ -837,8 +848,8 @@ class ProteomeXchange(NDEDatabase):
         count = 0
         pending = pxd_ids
         failed = {}
-        # Records that came with another dataset's SDRF tables, without the tables.
-        without_sdrf = {}
+        # Records that came with another dataset's history or SDRF tables, without those parts.
+        reduced = {}
         for attempt in range(REASK_PASSES + 1):
             if attempt:
                 logger.info("Asking again for %s datasets in %s s", len(pending), REASK_WAIT)
@@ -849,15 +860,21 @@ class ProteomeXchange(NDEDatabase):
                     dataset = self._fetch_dataset(session, pxd_id)
                     if not _is_own_record(dataset, pxd_id):
                         raise ValueError("the answer is not this dataset's record")
+                    foreign = []
+                    if not _has_own_history(dataset, pxd_id):
+                        dataset.pop("datasetHistory")
+                        foreign.append("history")
                     if not _has_own_sdrf(dataset, pxd_id):
                         dataset.pop("sdrf_metadata")
-                        without_sdrf[pxd_id] = json.dumps(dataset)
-                        raise ValueError("the answer has another dataset's SDRF tables")
+                        foreign.append("SDRF tables")
                     record = json.dumps(_compact_sdrf(dataset))
+                    if foreign:
+                        reduced[pxd_id] = (record, " and ".join(foreign))
+                        raise ValueError(f"the answer has another dataset's {reduced[pxd_id][1]}")
                 except Exception as e:
                     failed[pxd_id] = e
                     continue
-                without_sdrf.pop(pxd_id, None)
+                reduced.pop(pxd_id, None)
                 yield (pxd_id, record)
                 count += 1
                 if count % 500 == 0:
@@ -868,9 +885,10 @@ class ProteomeXchange(NDEDatabase):
 
         errors = 0
         for pxd_id, error in failed.items():
-            if pxd_id in without_sdrf:
-                logger.warning("Keeping %s without its samples: %s", pxd_id, error)
-                yield (pxd_id, without_sdrf[pxd_id])
+            if pxd_id in reduced:
+                record, dropped = reduced[pxd_id]
+                logger.warning("Keeping %s without its %s: %s", pxd_id, dropped, error)
+                yield (pxd_id, record)
                 count += 1
             else:
                 errors += 1
