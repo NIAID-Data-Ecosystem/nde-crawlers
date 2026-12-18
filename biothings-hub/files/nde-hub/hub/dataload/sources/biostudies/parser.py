@@ -531,6 +531,20 @@ def parse_file(doc, accno):
         raise e
 
 
+def _withdrawn(response):
+    """True when BioStudies says a study is gone: 404, or 403 "Study not accessible" for one made private."""
+    if response is None:
+        return False
+    if response.status_code == 404:
+        return True
+    if response.status_code != 403:
+        return False
+    try:
+        return response.json().get("errorMessage") == "Study not accessible"
+    except ValueError:
+        return False
+
+
 def parse_files(input_file):
     logger.info("Making requests and parsing from Biostudies file: %s", input_file)
     missing_attributes.clear()
@@ -545,8 +559,8 @@ def parse_files(input_file):
                 data = request("GET", url, session).json()
             except requests.HTTPError as e:
                 # a study made private or withdrawn since the dump
-                if e.response is not None and e.response.status_code == 404:
-                    logger.warning("%s returned 404, skipped", url)
+                if _withdrawn(e.response):
+                    logger.warning("%s returned %s, skipped", url, e.response.status_code)
                     continue
                 raise
             yield parse_file(data, accno)
