@@ -190,13 +190,22 @@ def parse_soft_series(filepath):
     return result
 
 
-def platform_title(gpl_dir, gpl, titles):
+def record_path(data_folder, acc):
+    """Path of a GSE, GSM or GPL record in a dump, bucketed as on GEO's FTP site.
+
+    GSM8903559 -> <data_folder>/gsm/GSM8903nnn/GSM8903559.txt; GSE93 -> <data_folder>/gse/GSEnnn/GSE93.txt.
+    """
+    prefix, number = acc[:3], acc[3:]
+    return os.path.join(data_folder, prefix.lower(), f"{prefix}{number[:-3]}nnn", f"{acc}.txt")
+
+
+def platform_title(data_folder, gpl, titles):
     """!Platform_title of a platform that isn't virtual; None when the dump has no record for it.
 
     Dumps made before the dumper kept PLATFORM records have no gpl folder.
     """
     if gpl not in titles:
-        path = os.path.join(gpl_dir, gpl[:3] + gpl[3:].zfill(6)[:3] + "nnn", f"{gpl}.txt")
+        path = record_path(data_folder, gpl)
         platform = parse_soft_series(path) if os.path.exists(path) else {}
         # A virtual platform (sequencing, SAGE) names a technique and an organism, not an instrument.
         titles[gpl] = platform.get("!Platform_title") if platform.get("!Platform_distribution") != "virtual" else None
@@ -237,7 +246,7 @@ def parse_gsm(data_folder):
         nde_mapping = json.load(f)
     with open(Path(__file__).resolve().parent / "mapping_dict.json", "r") as f:
         sample_mapping = json.load(f)
-    gpl_dir, platform_titles = os.path.join(data_folder, "gpl"), {}
+    platform_titles = {}
 
     for item in records:
         if not item.get("!Sample_geo_accession"):
@@ -307,7 +316,7 @@ def parse_gsm(data_folder):
             else:
                 output["instrument"] = {"@type": "DefinedTerm", "name": instrument}
         elif isinstance(gpl := item.get("!Sample_platform_id"), str) and (
-            title := platform_title(gpl_dir, gpl, platform_titles)
+            title := platform_title(data_folder, gpl, platform_titles)
         ):
             # Array samples have no instrument model; their platform names the array.
             output["instrument"] = {
@@ -387,14 +396,7 @@ def get_records(data_folder):
 
 
 def find_gsm_file(data_folder, acc):
-    # Extract prefix (GSE/GSM) and numeric part
-    prefix = acc[:3]
-    num = acc[3:]
-    # Pad numeric part to at least 3 digits for nnn, or 6 for full
-    padded = num.zfill(6)
-    subdir = prefix + padded[:3] + "nnn"
-    subdir_path = os.path.join(data_folder, subdir)
-    file_path = os.path.join(subdir_path, f"{acc}.txt")
+    file_path = record_path(data_folder, acc)
     if os.path.exists(file_path):
         return file_path
     else:
@@ -470,7 +472,6 @@ def parse_gse(data_folder):
                 "aggregateElement": {},
                 "numberOfItems": {"@type": "QuantitativeValue", "value": 0, "unitText": "sample"},
             }
-            gsm_dir = os.path.join(data_folder, "gsm")
             for gsm_id in as_list(gsm_ids):
                 sample["itemListElement"].append(
                     {
@@ -481,7 +482,9 @@ def parse_gse(data_folder):
                     }
                 )
                 sample["numberOfItems"]["value"] += 1
-                gsm_file = find_gsm_file(gsm_dir, gsm_id)
+                gsm_file = find_gsm_file(data_folder, gsm_id)
+                if not gsm_file:
+                    continue
                 try:
                     sample_item = parse_gsm_summary(gsm_file)
                     parse_series_sample(sample_item, sample, sample_mapping, nde_mapping, sex_mapping)

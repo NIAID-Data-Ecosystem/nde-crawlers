@@ -1,8 +1,11 @@
 import datetime
 import re
+from urllib.parse import quote
 
 import dateutil
 import requests
+from utils.common import request
+from utils.sex import extract_sex
 
 try:
     from config import logger
@@ -55,14 +58,245 @@ known_subsection_types = [
 missing_subattributes = {}
 missing_attributes = {}
 
+# Characteristic names, lower-cased with non-letters removed, and the aggregateElement field each fills.
+SAMPLE_FIELDS = {
+    "organismpart": "anatomicalStructure",
+    "tissue": "anatomicalStructure",
+    "primarysite": "anatomicalStructure",
+    "celltype": "cellType",
+    "developmentalstage": "developmentalStage",
+    "modeltype": "sampleType",
+}
+SEX_KEYS = {"sex", "patientsex"}
+EBI_TERMS_OF_USE = "https://www.ebi.ac.uk/about/terms-of-use/"
+# link Type -> URL of the linked record
+LINK_URLS = {
+    "geo": "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={}",
+    "ena": "https://www.ebi.ac.uk/ena/browser/view/{}",
+    "biostudies": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "arrayexpress": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "arrayexpress files": "https://www.ebi.ac.uk/biostudies/studies/{}",
+    "gxa": "https://www.ebi.ac.uk/gxa/experiments/{}",
+    "epirr": "https://www.ebi.ac.uk/epirr/epigenomes/{}",
+    "biomodels.db": "https://www.ebi.ac.uk/biomodels/{}",
+    "doi": "https://doi.org/{}",
+}
+DOI_PREFIX = re.compile(r"^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
+# Disease (ArrayExpress), Histology (CancerModels.org), Cancer type (EurocanPlatform)
+CONDITION_KEYS = {"disease", "histology", "cancertype"}
+# Sections whose attributes describe the samples
+SAMPLE_SECTION_TYPES = {"source characteristics", "patient / tumour metadata"}
+CONTROL_CONDITIONS = {"normal", "healthy", "control", "healthy control"}
+PLACEHOLDER_VALUES = {
+    "not available",
+    "not applicable",
+    "not specified",
+    "not provided",
+    "not collected",
+    "none",
+    "unknown",
+    "n/a",
+    "na",
+    "missing",
+}
 
-def parse_section_file(file, accno, output):
-    if path := file.get("path"):
-        dist_url = {"@type": "DataDownload", "contentUrl": f"https://www.ebi.ac.uk/biostudies/files/{accno}/{path}"}
-        if output.get("distribution"):
-            output["distribution"].append(dist_url)
+
+def _items(value):
+    """Entries of a PageTab list; a nested list is a table of entries."""
+    for item in value or []:
+        if isinstance(item, list):
+            yield from _items(item)
+        elif isinstance(item, dict):
+            yield item
+
+
+def _sections(section):
+    """The section and every subsection under it."""
+    yield section
+    for subsection in _items(section.get("subsections")):
+        yield from _sections(subsection)
+
+
+def _format_size(size):
+    """A byte count as text with a decimal unit, e.g. 1754012023 -> "1.75 GB"."""
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if size < 1000 or unit == "TB":
+            break
+        size /= 1000
+    return f"{size} bytes" if unit == "bytes" else f"{size:.2f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def _add_term(output, field, name):
+    if any(term.get("name", "").casefold() == name.casefold() for term in output.get(field, [])):
+        return
+    output.setdefault(field, []).append({"@type": "DefinedTerm", "name": name})
+
+
+def _fix_encoding(value):
+    """UTF-8 text that was read as Latin-1 ("Lars DÃ¶lken" -> "Lars Dölken"); other text as it is."""
+    if "Ã" not in value and "Â" not in value:
+        return value
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        return value
+
+
+def _add_pmid(output, pmid):
+    pmids = output["pmids"].split(",") if output.get("pmids") else []
+    if pmid not in pmids:
+        output["pmids"] = ",".join(pmids + [pmid])
+
+
+def _link_type(link):
+    for attribute in link.get("attributes") or []:
+        if (attribute.get("name") or "").casefold() == "type":
+            return (attribute.get("value") or "").casefold()
+    return ""
+
+
+def parse_publication(sub_accno, attributes, links, output):
+    """A PMID goes to `pmids` and a DOI to a citation entry; the citations stage adds the rest from PubMed."""
+    values = {}
+    for attribute in attributes or []:
+        if attribute.get("name") and isinstance(attribute.get("value"), str):
+            values.setdefault(attribute["name"].casefold(), attribute["value"].strip())
+    # ArrayExpress puts the PMID in the accno; BioModels in Accession, with Type "PubMed ID"
+    pmids = [sub_accno, values.get("pubmed id"), values.get("pmid")]
+    if values.get("type", "").casefold() == "pubmed id":
+        pmids.append(values.get("accession"))
+    dois = [values.get("doi")]
+    for link in _items(links):
+        link_type = _link_type(link)
+        if link_type == "doi":
+            dois.append(link.get("url"))
+        elif link_type in ("pmid", "pubmed"):
+            pmids.append(link.get("url"))
+
+    doi = None
+    for value in dois:
+        value = DOI_PREFIX.sub("", (value or "").strip())
+        if value.isdigit():
+            # some ArrayExpress DOI attributes hold the PMID
+            pmids.append(value)
+        elif value.startswith("10.") and not doi:
+            doi = value
+    pmid = next((value.strip() for value in pmids if value and value.strip().isdigit()), None)
+
+    if pmid:
+        _add_pmid(output, pmid)
+    if doi:
+        citation = {"@type": "ScholarlyArticle", "doi": doi}
+        if pmid:
+            citation["pmid"] = pmid
+        if title := values.get("title"):
+            citation["name"] = title
+        output.setdefault("citation", []).append(citation)
+
+
+def parse_links(links, accno, collection, output):
+    """Study links: related records get a URL from their Type; PubMed links go to pmids, taxonomy links to species."""
+    for link in _items(links):
+        if not isinstance(value := link.get("url"), str) or not (value := value.strip()):
+            continue
+        link_type = _link_type(link)
+        name = next(
+            (
+                attribute.get("value")
+                for attribute in link.get("attributes") or []
+                if (attribute.get("name") or "").casefold() in ("description", "title") and attribute.get("value")
+            ),
+            None,
+        )
+        if link_type in ("pubmed", "pmid"):
+            if value.isdigit():
+                _add_pmid(output, value)
+            continue
+        if link_type == "taxonomy":
+            if value.isdigit():
+                named = {term.get("name", "").casefold(): term for term in output.get("species", [])}
+                species = named.get((name or "").casefold())
+                if not species:
+                    species = {"@type": "DefinedTerm", **({"name": name} if name else {})}
+                    output.setdefault("species", []).append(species)
+                species["identifier"] = value
+            continue
+        # ArrayExpress studies link to their own Expression Atlas experiment
+        if value == accno and link_type != "gxa":
+            continue
+
+        related = {"@type": "CreativeWork"}
+        if re.match(r"(https?|ftp)://", value, re.IGNORECASE):
+            related["url"] = value
         else:
-            output["distribution"] = [dist_url]
+            related["identifier"] = value
+            if link_type == "ega":
+                ega_path = "studies" if value.startswith("EGAS") else "datasets"
+                related["url"] = f"https://ega-archive.org/{ega_path}/{value}"
+            elif template := LINK_URLS.get(link_type):
+                related["url"] = template.format(value)
+            elif value.startswith("10."):
+                related["url"] = f"https://doi.org/{value}"
+            elif collection == "biomodels":
+                # ontology annotations of the model (CHEBI, SBO, PR, GO, ...), not related records
+                continue
+        if name:
+            related["name"] = name
+        if any(entry.get("url") == related.get("url") for entry in output.get("isRelatedTo", []) if related.get("url")):
+            continue
+        output.setdefault("isRelatedTo", []).append(related)
+
+
+def parse_nested(section, accno, output):
+    """Files, experimental factors and sample characteristics at any depth of the study section."""
+    element = {}
+    sample_count = None
+    for subsection in _sections(section):
+        for file in _items(subsection.get("files")):
+            if path := file.get("path"):
+                download = {
+                    "@type": "DataDownload",
+                    "contentUrl": f"https://www.ebi.ac.uk/biostudies/files/{accno}/{quote(path)}",
+                }
+                if isinstance(size := file.get("size"), int) and size > 0:
+                    download["contentSize"] = _format_size(size)
+                output.setdefault("distribution", []).append(download)
+
+        section_type = (subsection.get("type") or "").casefold()
+        for attribute in subsection.get("attributes") or []:
+            value = attribute.get("value")
+            if not attribute.get("name") or not isinstance(value, str) or not value.strip():
+                continue
+            value = value.strip()
+            # "... 3 other values": the API lists the first 15 values of a characteristic
+            if value.startswith("... ") or value.casefold() in PLACEHOLDER_VALUES:
+                continue
+            key = re.sub(r"[^a-z]", "", attribute["name"].casefold())
+            describes_samples = section_type in SAMPLE_SECTION_TYPES or subsection is section
+            if section_type == "samples":
+                if key == "experimentalfactors":
+                    valquals = attribute.get("valqual") or []
+                    term_name = next((q.get("value") for q in valquals if q.get("name") == "TermName"), None)
+                    _add_term(output, "variableMeasured", term_name or value)
+                elif key == "samplecount" and value.isdigit():
+                    sample_count = int(value)
+            elif key in CONDITION_KEYS and (describes_samples or section_type == "experimental factors"):
+                if value.casefold() not in CONTROL_CONDITIONS:
+                    _add_term(output, "healthCondition", value)
+            elif describes_samples and key in SEX_KEYS:
+                if sex := extract_sex(value):
+                    sexes = sex if isinstance(sex, list) else [sex]
+                    element["sex"] = list(dict.fromkeys(element.get("sex", []) + sexes))
+            elif describes_samples and (field := SAMPLE_FIELDS.get(key)):
+                _add_term(element, field, value)
+
+    if element or sample_count:
+        sample = {"@type": "SampleCollection"}
+        if element:
+            sample["aggregateElement"] = {"@type": "Sample", **element}
+        if sample_count:
+            sample["numberOfItems"] = {"@type": "QuantitativeValue", "value": sample_count, "unitText": "sample"}
+        output["sample"] = sample
 
 
 def parse_file(doc, accno):
@@ -76,6 +310,7 @@ def parse_file(doc, accno):
         accno = doc.get("accno")
 
     accno = (accno or "").strip()
+    collection = None
     if accno.upper().startswith("E-"):
         landing_url = f"https://www.ebi.ac.uk/biostudies/arrayexpress/studies/{accno}"
     else:
@@ -106,11 +341,8 @@ def parse_file(doc, accno):
                     continue
 
                 if key == "attachto":
-                    attachto_clean = value.casefold().replace(" ", "").strip().rstrip("/")
-                    if attachto_clean.startswith("http://") or attachto_clean.startswith("https://"):
-                        attachto_url = f"{attachto_clean}/studies/{accno}"
-                    else:
-                        attachto_url = f"https://www.ebi.ac.uk/{attachto_clean}/studies/{accno}"
+                    collection = value.casefold().replace(" ", "").strip().strip("/")
+                    attachto_url = f"https://www.ebi.ac.uk/biostudies/{collection}/studies/{accno}"
 
                     output["url"] = attachto_url
                     output["includedInDataCatalog"]["archivedAt"] = attachto_url
@@ -132,6 +364,7 @@ def parse_file(doc, accno):
                     )
 
         if doc.get("section"):
+            parse_nested(doc["section"], accno, output)
             doc["section"].pop("type", None)
             doc["section"].pop("accno", None)
             if section_attributes := doc["section"].pop("attributes", None):
@@ -154,7 +387,7 @@ def parse_file(doc, accno):
                         or key == "funding statement"
                     ):
                         output["description"] = (
-                            output.get("description") + value if output.get("description") else value
+                            output["description"] + "\n\n" + value if output.get("description") else value
                         )
                     elif key == "keywords" or key == "keyword":
                         if output.get("keywords"):
@@ -186,11 +419,7 @@ def parse_file(doc, accno):
                         else:
                             output["measurementTechnique"] = [mt]
                     elif key == "experimental factor":
-                        vm = {"@type": "DefinedTerm", "name": value}
-                        if output.get("variableMeasured"):
-                            output["variableMeasured"].append(vm)
-                        else:
-                            output["variableMeasured"] = [vm]
+                        _add_term(output, "variableMeasured", value)
                     elif key in known_section_attributes or pattern.match(key):
                         pass
                     else:
@@ -200,41 +429,12 @@ def parse_file(doc, accno):
                         logger.info(
                             f"This attribute has something other than name/value pair. name: {key}, url: https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
                         )
-            if files := doc["section"].pop("files", None):
-                for file in files:
-                    if isinstance(file, list):
-                        for subfile in file:
-                            parse_section_file(subfile, accno, output)
-                    else:
-                        parse_section_file(file, accno, output)
-
             if links := doc["section"].pop("links", None):
-                if isinstance(links[0], list):
-                    links = links[0]
-                for link in links:
-                    if isinstance(link, list):
-                        continue
-                    irt = {"@type": "CreativeWork"}
-                    if url := link.get("url"):
-                        irt["url"] = url
-                    if link.get("attributes"):
-                        for attribute in link.get("attributes"):
-                            att_name = attribute.get("name").casefold()
-                            if att_name == "description" or att_name == "title":
-                                irt["name"] = attribute.get("value")
-                            elif attribute.get("name").casefold() == "type":
-                                pass
-                            else:
-                                logger.info(
-                                    f"Links has more than just description as an attribute https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
-                                )
-                    if output.get("isRelatedTo"):
-                        output["isRelatedTo"].append(irt)
-                    else:
-                        output["isRelatedTo"] = [irt]
+                parse_links(links, accno, collection, output)
 
             if subsections := doc["section"].pop("subsections", None):
-                for subsection in subsections:
+                # tables (nested lists) hold Protocols, and CancerModels.org Publications
+                for subsection in _items(subsections):
                     if isinstance(subsection, dict):
                         sub_accno = subsection.pop("accno", None)
                         if type := subsection.pop("type", None):
@@ -250,11 +450,11 @@ def parse_file(doc, accno):
                                     if not (value := attribute.pop("value", None)):
                                         continue
                                     if key == "name":
-                                        author["name"] = value
+                                        author["name"] = _fix_encoding(value)
                                     elif key == "orcid":
                                         author["identifier"] = value
                                     elif key == "affiliation":
-                                        author["affiliation"] = {"@type": "Organization", "name": value}
+                                        author["affiliation"] = {"@type": "Organization", "name": _fix_encoding(value)}
                                 if output.get("author"):
                                     output["author"].append(author)
                                 else:
@@ -268,7 +468,7 @@ def parse_file(doc, accno):
                                                 key = attribute.get("name").casefold()
                                                 value = attribute.get("value")
                                                 if key == "name":
-                                                    author["affiliation"]["name"] = value
+                                                    author["affiliation"]["name"] = _fix_encoding(value)
                                                 elif key == "rorid":
                                                     author["affiliation"]["identifier"] = value
                         elif type == "funding":
@@ -301,11 +501,7 @@ def parse_file(doc, accno):
                                         else:
                                             output["species"] = [species]
                                     elif key == "experimental variable" or key == "extrinsic variable":
-                                        vm = {"@type": "DefinedTerm", "name": value}
-                                        if output.get("variableMeasured"):
-                                            output["variableMeasured"].append(vm)
-                                        else:
-                                            output["variableMeasured"] = [vm]
+                                        _add_term(output, "variableMeasured", value)
                         elif type == "image acquisition" or type == "assays and data":
                             if attributes:
                                 for attribute in attributes:
@@ -320,29 +516,15 @@ def parse_file(doc, accno):
                                             output["measurementTechnique"].append(mt)
                                         else:
                                             output["measurementTechnique"] = [mt]
-                        elif type == "publication":
-                            if attributes:
-                                citation = {"@type": "ScholarlyArticle"}
-                                for attribute in attributes:
-                                    if attribute.get("name") and attribute.get("value"):
-                                        key = attribute.pop("name").casefold()
-                                        value = attribute.pop("value")
-                                    else:
-                                        continue
-                                    if key == "doi":
-                                        citation["doi"] = value
-                                    elif key == "pubmed id":
-                                        citation["pmid"] = value
-                                if citation:
-                                    if output.get("citation"):
-                                        output["citation"].append(citation)
-                                    else:
-                                        output["citation"] = [citation]
+                        elif type == "publication" or type == "publications":
+                            parse_publication(sub_accno, attributes, subsection.get("links"), output)
                         elif type in known_subsection_types or subsection_pattern.match(type):
                             pass
                         else:
                             if type not in missing_subattributes:
                                 missing_subattributes[type] = f"https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
+        # BioStudies data without a licence of their own fall under EMBL-EBI's terms of use
+        output.setdefault("license", EBI_TERMS_OF_USE)
         return output
     except Exception as e:
         logger.error(f"Error parsing file url: https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}")
@@ -351,23 +533,23 @@ def parse_file(doc, accno):
 
 def parse_files(input_file):
     logger.info("Making requests and parsing from Biostudies file: %s", input_file)
-    missing_attributes = {}
-    missing_subattributes = {}
+    missing_attributes.clear()
+    missing_subattributes.clear()
 
-    with open(input_file, "r") as f:
-        logger.info(f"Reading file: {input_file}")
+    with open(input_file, "r") as f, requests.Session() as session:
         for line in f:
-            accno = line.strip()
+            if not (accno := line.strip()):
+                continue
             url = f"https://www.ebi.ac.uk/biostudies/api/v1/studies/{accno}"
             try:
-                response = requests.get(url)
-                response.raise_for_status()  # Raise an HTTPError for bad responses
-                data = response.json()  # This will raise a JSONDecodeError if the response is not valid JSON
-                yield parse_file(data, accno)
-            except requests.exceptions.RequestException as e:
-                logger.error(f"Request error for URL {url}: {e}")
-            except ValueError as e:
-                logger.error(f"JSON decode error for URL {url}: {e}")
+                data = request("GET", url, session).json()
+            except requests.HTTPError as e:
+                # a study made private or withdrawn since the dump
+                if e.response is not None and e.response.status_code == 404:
+                    logger.warning("%s returned 404, skipped", url)
+                    continue
+                raise
+            yield parse_file(data, accno)
 
     logger.info(f"Missing attributes: {missing_attributes}")
     logger.info(f"Missing subattributes: {missing_subattributes}")

@@ -38,7 +38,14 @@ from .term_matching import (
     species_term_matches_mention as _species_term_matches_mention,
     term_matches_mention as _term_matches_mention,
 )
-from .terms import HEALTH_CONDITION_TERMS, SPECIES_TERMS, get_species_details, query_condition
+from .terms import (
+    HEALTH_CONDITION_TERMS,
+    SPECIES_TERMS,
+    get_species_details,
+    normalize_taxon_id,
+    query_condition,
+    taxon_details,
+)
 
 # PMID -> its E-utilities citation and funding; fetched again after 90 days, as PubMed adds DOIs and grants
 PUBMED_RECORDS = Cache("pubmed_efetch", normalize=False, max_age=90 * 86400)
@@ -683,6 +690,13 @@ def add_citations(docs, source=None):
     annotations = pubtator_annotations(valid_pmids) if pmid_list else {}
     if annotations:
         _warm_mesh_names(_disease_mesh_ids(annotations["disease"]))
+        # The batch's annotated taxa in one UniProt request per 500, so `get_species_details` finds them stored.
+        taxon_details(
+            taxon_id
+            for record_annotations in annotations["species"].values()
+            for annotation in record_annotations
+            if (taxon_id := normalize_taxon_id(annotation["id"]))
+        )
 
     for rec in docs:
         if pmids := rec.pop("pmids", None):

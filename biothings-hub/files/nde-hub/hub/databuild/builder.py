@@ -38,6 +38,8 @@ class NDEDataBuilder(builder.DataBuilder):
             "empiar",
             # ProteomeXchange's own record (repository url, files, publisher) wins over OmicsDI's copy.
             "proteomexchange",
+            # BioStudies' own record (landing page, authors, files, release date) wins over OmicsDI's copy.
+            "biostudies",
             "omicsdi",
             "immport",
             "immunespace",

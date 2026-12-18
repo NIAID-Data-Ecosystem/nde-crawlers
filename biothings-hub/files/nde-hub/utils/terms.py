@@ -6,29 +6,37 @@ is resolved in this order:
   1. the standardized terms cached by mention (`SPECIES_TERMS`,
      `HEALTH_CONDITION_TERMS`), matched on name, original name or any alternate
      name,
-  2. the resolved-species cache (`SPECIES_DETAILS`),
-  3. UniProt taxonomy, when the record supplies a numeric NCBI taxon id,
-  4. text2term against ncbitaxon, for names with no usable identifier.
+  2. the NCBI taxon id the record gives with the name; a taxonomy URL given
+     as the name counts as one,
+  3. for a name without a usable id, the one taxon NCBI Taxonomy lists under
+     it (`TAXON_NAMES`, asked of MyTaxon): under the whole name, the name
+     without a trailing qualifier, or the organism name it starts with. The
+     taxon the name was resolved to before (`SPECIES_DETAILS`) stays where
+     its own names bear the name out and NCBI lists no other taxon under as
+     long a part of it. An influenza label that isn't NCBI's is resolved to
+     NCBI's name for its subtype or type.
 
-Names that resolve to nothing are remembered in a negative cache, so runs in
-the next 90 days don't retry them. Species are split into `species` (hosts) and
-`infectiousAgent` from their UniProt lineage.
+The taxon's details come from UniProt taxonomy (`taxon_details`), asked for 500
+taxa a request. A name that stands for no taxon, or for several, stays as the
+source gave it and is remembered as a miss, so runs in the next 90 days don't
+ask again. Species are split into `species` (hosts) and `infectiousAgent` from
+their UniProt lineage.
 """
 
 import datetime
 import json
-import os
 import re
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import Counter
+from itertools import batched
 from urllib.parse import quote
 
 import requests
 from config import logger
 
 from .cache import Cache
-from .common import USER_AGENT, _retry_after, as_list
-from .taxonomy import classify_from_lineage
+from .common import USER_AGENT, as_list, dict_entries, request, request_json
+from .taxonomy import PLACEHOLDER_TAXA, classify_from_lineage
+from .term_matching import term_labels
 
 _TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
 _SPECIES_FIELDS = ("species", "infectiousAgent")
@@ -37,6 +45,68 @@ _SPECIES_FIELDS = ("species", "infectiousAgent")
 _STANDARDIZED_FLAGS = ("curatedBy", "fromPMID", "fromEXTRACT")
 
 _TAXID_RE = re.compile(r"^\d+$")
+# A taxon's page or IRI: UniProt or NCBI taxonomy, or an OBO NCBITaxon IRI.
+_TAXON_URL = re.compile(
+    r"^https?://\S*?(?:/taxonomy/|/NCBITaxon_|ncbi\.nlm\.nih\.gov/\S*?[?&]id=)(\d+)(?:[/?&#]\S*)?$", re.IGNORECASE
+)
+
+# What a source puts around a taxon name: quotes, a taxon id before a "|", and after the name a
+# qualifier in brackets or a taxon id ("Homo sapiens (human)", "Mus <mouse, genus>", "Bos taurus|9913").
+_QUOTED = re.compile(r"""^(["'])(.*)\1$""")
+_LEADING_ID = re.compile(r"^\d+\s*\|\s*")
+_TRAILING_QUALIFIER = re.compile(r"\s*(?:\([^()]*\)|<[^<>]*>|\|\s*\d+)\s*$")
+_MAX_LEADING_WORDS = 6
+_MAX_NAME_LENGTH = 250
+# Words after an organism name that make the name about something else: a virus or phage of the
+# organism, a mixture or a cross, or infected or derived material.
+_OTHER_THING = frozenset(
+    {
+        "and",
+        "associated",
+        "cell",
+        "cells",
+        "clone",
+        "infected",
+        "infection",
+        "or",
+        "phage",
+        "phages",
+        "plasmid",
+        "tissue",
+        "vector",
+        "viroid",
+        "virus",
+        "viruses",
+        "with",
+    }
+)
+_VIRUS_WORD = re.compile(r"(?:virus|viruses|phage|phages)$")
+# A separator of two names, or the sign of a cross: ";" and "," where they end a word, "x" before another name.
+_MIXTURE = re.compile(r"[&|]|[;,](?=\s|$)|(?:^|\s)[+/×](?:\s|$)|(?:^|\s)x(?:\s+[^\W\d]+\b|\s*$)")
+_TOKEN = re.compile(r"[^\W_]+")
+# The author citation after a name NCBI lists only with one:
+# "Agrobacterium rhizogenes (Riker et al. 1930) Conn 1942 (Approved Lists 1980)".
+_AUTHORITY = re.compile(r"^[(\[]?[A-Z][^/]*[a-z][^/]*[\s,](?:1[6-9]|20)\d\d\)?(?: \(Approved Lists 1980\))?$")
+# An influenza A subtype ("Influenza A H3N2", "A/Puerto Rico/8/1934 (H1N1)"), and the type in a label
+# ("Influenza B") or at the start of a strain designation ("B/Brisbane/60/2008").
+_FLU_SUBTYPE = re.compile(r"\bh\d{1,2}n\d{1,2}\b")
+_FLU_TYPE = re.compile(
+    r"\binfluenza (?:virus )?(?:\w+-)?([abcd])\b|^(?:\w+-)?([abcd])/[^/]+(?:/[^/]+)*/\d+/\d{2,4}(?!\d)"
+)
+_FLU_MIXED = re.compile(r"[;,&|+]|\b(?:and|or|with)\b")
+
+MYTAXON_QUERY_URL = "https://t.biothings.io/v1/query"
+# {field: rank of its names}. The fields with one name per taxon are matched whole, ignoring case.
+# The synonym fields are tokenized: a hit only shares the name's words, and is compared here.
+_NAME_FIELDS = {"scientific_name": 0, "common_name": 1, "genbank_common_name": 1}
+_SYNONYM_FIELDS = {"uniprot_name": 2, "other_names": 2}
+_MYTAXON_CHUNK_SIZE = 1000
+# Hits asked for per name, then for the few names with that many, and how many of those names go in one request.
+_MYTAXON_HITS = 30
+_MYTAXON_MAX_HITS = 1000
+_MYTAXON_MAX_HITS_CHUNK_SIZE = 50
+_MYTAXON_SESSION = requests.Session()
+_MYTAXON_SESSION.headers["User-Agent"] = USER_AGENT
 
 # Place names commonly mistaken for organisms.
 DROP_LIST_TERMS = {
@@ -48,22 +118,28 @@ DROP_LIST_TERMS = {
 
 # Reuse HTTP connections for UniProt lookups.
 _UNIPROT_SESSION = requests.Session()
+_UNIPROT_SESSION.headers["User-Agent"] = USER_AGENT
+_UNIPROT_TAXA_URL = "https://rest.uniprot.org/taxonomy/taxonIds/"
+# Taxa asked of UniProt in one request: its largest page.
+_UNIPROT_CHUNK_SIZE = 500
 
 # Standardized terms by mention, written by citations and descriptions too.
 SPECIES_TERMS = Cache("pubtator_species_terms")
 HEALTH_CONDITION_TERMS = Cache("health_condition_terms")
-# Species resolved here or by descriptions; a miss is a name that resolved to nothing.
+# Species by name, written by descriptions and, until it cached by taxon id, by this stage.
 SPECIES_DETAILS = Cache("species_details")
+# UniProt's details of a taxon, by its id; a miss is an id UniProt doesn't have.
+TAXON_DETAILS = Cache("taxon_details", normalize=False)
+# The taxon NCBI lists under a species name; a miss is a name it lists under no taxon, or under several.
+TAXON_NAMES = Cache("taxon_names")
 
 _lookup_cache = None
-_identifier_resolutions = {}
 
 
 def reset_caches():
     """Drop the process-wide caches so a new upload sees fresh lookup data."""
     global _lookup_cache
     _lookup_cache = None
-    _identifier_resolutions.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +382,12 @@ def query_condition(health_condition, mesh_id=None, *, ontology_id=None):
 # ---------------------------------------------------------------------------
 # UniProt taxonomy
 # ---------------------------------------------------------------------------
+def taxon_url_id(value):
+    """The NCBI taxon id in a UniProt or NCBI taxonomy URL or an NCBITaxon IRI, else None."""
+    match = _TAXON_URL.match(str(value or "").strip())
+    return match.group(1) if match else None
+
+
 def normalize_taxon_id(identifier):
     """Return a numeric NCBI taxonomy id, or None for non-taxon placeholders."""
     if not identifier:
@@ -317,34 +399,14 @@ def normalize_taxon_id(identifier):
     return last_part if last_part.isdigit() else None
 
 
-def fetch_taxon(original_name, identifier, classify=classify_from_lineage, max_retries=3):
-    """Build a DefinedTerm for a taxon from its UniProt taxonomy entry.
+def _taxon_term(original_name, taxon_id, species_info, classify=classify_from_lineage):
+    """A DefinedTerm for a taxon from its UniProt taxonomy entry.
 
     Provenance is the caller's to stamp: this sets no `isCurated`, `curatedBy` or
     `fromEXTRACT`, and leaves `classification` unset when UniProt reports no
     lineage. `lineage` is included so callers can filter on it; drop it before
     the term reaches a record.
-
-    Raises ValueError for an identifier that isn't a numeric NCBI taxon id, since
-    UniProt taxonomy would reject it anyway.
     """
-    taxon_id = normalize_taxon_id(identifier)
-    if not taxon_id:
-        raise ValueError(f"Invalid NCBI Taxonomy ID: {identifier}")
-
-    for attempt in range(max_retries):
-        response = _UNIPROT_SESSION.get(f"https://rest.uniprot.org/taxonomy/{taxon_id}", timeout=30)
-        if response.status_code == 429:
-            retry_after = _retry_after(response, 2**attempt)
-            logger.warning("UniProt 429 for %s, retrying in %ss", taxon_id, retry_after)
-            time.sleep(retry_after)
-            continue
-        response.raise_for_status()
-        break
-    else:
-        raise requests.exceptions.HTTPError(f"UniProt rate limit exceeded after {max_retries} retries for {taxon_id}")
-
-    species_info = response.json()
     standard_dict = {
         "@type": "DefinedTerm",
         "identifier": taxon_id,
@@ -362,18 +424,93 @@ def fetch_taxon(original_name, identifier, classify=classify_from_lineage, max_r
     return standard_dict
 
 
+def _uniprot_entries(taxon_ids):
+    """UniProt's taxonomy entries of `taxon_ids`, at most `_UNIPROT_CHUNK_SIZE`. A taxon it doesn't have is left out.
+
+    Raises requests.RequestException when UniProt fails.
+    """
+    url, params = _UNIPROT_TAXA_URL + ",".join(taxon_ids), {"size": _UNIPROT_CHUNK_SIZE}
+    entries = []
+    while url:
+        response = request("GET", url, session=_UNIPROT_SESSION, params=params)
+        entries += response.json()["results"]
+        url, params = response.links.get("next", {}).get("url"), None
+    return entries
+
+
+def taxon_details(taxon_ids, follow_merged=True):
+    """({taxon id: UniProt details}, the ids UniProt doesn't have) for `taxon_ids`, from `TAXON_DETAILS` or UniProt.
+
+    The details are the term of `_taxon_term`, not curated, without an
+    `originalName`, and an infectiousAgent when UniProt gives no lineage to
+    classify from. A taxon merged into another has that taxon's details, with
+    its id. The taxa of a request that fails, for instance on a rate limit,
+    are in neither and aren't stored, so the next batch asks again.
+    """
+    taxon_ids = set(taxon_ids)
+    absent = TAXON_DETAILS.misses(taxon_ids)
+    details = TAXON_DETAILS.get_many(taxon_ids - absent)
+    # A deleted taxon stored before it was told apart from a live one is named by its id.
+    for taxon_id in [taxon_id for taxon_id, term in details.items() if term.get("name") == taxon_id]:
+        del details[taxon_id]
+        absent.add(taxon_id)
+    for chunk in batched(sorted(taxon_ids - absent - details.keys()), _UNIPROT_CHUNK_SIZE):
+        try:
+            entries = _uniprot_entries(chunk)
+        except (requests.RequestException, ValueError, KeyError) as e:
+            logger.warning("UniProt lookup of %s taxa failed: %s", len(chunk), e)
+            continue
+        fetched, merged = {}, {}
+        for entry in entries:
+            taxon_id = str(entry["taxonId"])
+            if entry.get("scientificName"):
+                term = _taxon_term(taxon_id, taxon_id, entry)
+                del term["originalName"]
+                term["isCurated"] = False
+                # Nothing to classify from means we cannot call it a host.
+                term.setdefault("classification", "infectiousAgent")
+                fetched[taxon_id] = term
+            # A deleted taxon comes without a name, a merged one with the id of the taxon it now is.
+            elif follow_merged and (successor := (entry.get("inactiveReason") or {}).get("mergedTo")):
+                merged[taxon_id] = str(successor)
+        successors, gone = taxon_details(merged.values(), follow_merged=False) if merged else ({}, set())
+        unanswered = set()
+        for taxon_id, successor in merged.items():
+            if successor in successors:
+                fetched[taxon_id] = successors[successor]
+            elif successor not in gone:
+                unanswered.add(taxon_id)
+        missing = set(chunk) - fetched.keys() - unanswered
+        TAXON_DETAILS.put_many(fetched)
+        TAXON_DETAILS.miss_many(missing)
+        details.update(fetched)
+        absent |= missing
+        logger.info("UniProt taxa: %s asked, %s it doesn't have", len(chunk), len(missing))
+    return details, absent
+
+
 def get_species_details(original_name, identifier):
     """Standardize a species from UniProt, curated by PubTator.
 
-    Used when a PubTator annotation supplies the taxon id.
+    Used when a PubTator annotation supplies the taxon id. Raises ValueError
+    for an identifier that isn't a numeric NCBI taxon id, and LookupError when
+    UniProt doesn't have the taxon or couldn't be asked.
     """
     logger.debug("Getting details for %s", original_name)
     if should_filter_term(original_name, identifier):
         logger.debug("Skipping %s: filtered by drop list", original_name)
         return None
 
-    term = fetch_taxon(original_name, identifier)
-    term.pop("lineage", None)
+    taxon_id = normalize_taxon_id(identifier)
+    if not taxon_id:
+        raise ValueError(f"Invalid NCBI Taxonomy ID: {identifier}")
+    details, _ = taxon_details([taxon_id])
+    if taxon_id not in details:
+        raise LookupError(f"No UniProt details for taxon {taxon_id}")
+    term = dict(details[taxon_id], originalName=original_name)
+    if not term.pop("lineage", None):
+        # Nothing to classify from: the caller files the term itself.
+        term.pop("classification", None)
     term["isCurated"] = True
     term["curatedBy"] = {
         "@type": "SoftwareApplication",
@@ -381,15 +518,6 @@ def get_species_details(original_name, identifier):
         "url": "https://www.ncbi.nlm.nih.gov/research/pubtator/api.html",
         "dateModified": datetime.datetime.now().strftime("%Y-%m-%d"),
     }
-    return term
-
-
-def _get_uniprot_details(original_name, identifier):
-    """Fetch species details from UniProt for our own resolution (not curated)."""
-    term = fetch_taxon(original_name, identifier)
-    term["isCurated"] = False
-    # Nothing to classify from means we cannot call it a host.
-    term.setdefault("classification", "infectiousAgent")
     return term
 
 
@@ -413,44 +541,33 @@ def _add_uniprot_names(standard_dict, species_info, original_name):
 # ---------------------------------------------------------------------------
 # Scanning a batch for terms that still need resolving
 # ---------------------------------------------------------------------------
-def _resolve_name_via_identifier(item, field):
-    """Name a species entry that has only an identifier, via UniProt.
+def _name_by_identifier(docs):
+    """Name the species entries that give only an NCBI taxon id, from UniProt's details of the taxon."""
+    unnamed = {}
+    for doc in docs:
+        for field in _SPECIES_FIELDS:
+            for entry in dict_entries(doc, field):
+                if entry.get("name") or "curatedBy" in entry or not entry.get("identifier"):
+                    continue
+                # UniProt taxonomy only has numeric NCBI tax IDs; anything else (e.g. IPC###, internal codes) is left.
+                taxon_id = str(entry["identifier"]).split("*")[-1].strip()
+                if _TAXID_RE.match(taxon_id):
+                    unnamed.setdefault(taxon_id, []).append(entry)
 
-    Mutates `item` in place on success and returns the resolved name, or None
-    when the entry should be skipped. Resolutions are cached per upload.
-    """
-    if field not in _SPECIES_FIELDS:
-        return None
-    identifier = item.get("identifier")
-    if not identifier:
-        return None
+    details, _ = taxon_details(unnamed)
+    for taxon_id in unnamed.keys() & details.keys():
+        for entry in unnamed[taxon_id]:
+            if not entry.get("originalName"):
+                entry["originalName"] = str(entry["identifier"])
+            entry["identifier"] = details[taxon_id]["identifier"]
+            entry.update(
+                {key: value for key, value in details[taxon_id].items() if key != "lineage" and not entry.get(key)}
+            )
 
-    cache_key = str(identifier).split("*")[-1].strip()
-    # UniProt taxonomy only accepts numeric NCBI tax IDs; skip anything else
-    # (e.g. IPC###, internal codes) to avoid guaranteed 400s.
-    if not _TAXID_RE.match(cache_key):
-        logger.debug("Skipping non-numeric %s identifier: %s", field, identifier)
-        _identifier_resolutions[cache_key] = None
-        return None
 
-    if cache_key in _identifier_resolutions:
-        details = _identifier_resolutions[cache_key]
-    else:
-        try:
-            details = _get_uniprot_details(item.get("originalName") or str(identifier), identifier)
-        except Exception as e:
-            logger.warning("Could not resolve %s entry via identifier %s: %s", field, identifier, e)
-            _identifier_resolutions[cache_key] = None
-            return None
-        _identifier_resolutions[cache_key] = details
-
-    name = details.get("name") if details else None
-    if not name:
-        return None
-    for field_name, value in details.items():
-        if field_name not in item or not item[field_name]:
-            item[field_name] = value
-    return name
+def _entry_taxon_id(entry):
+    """The NCBI taxon id a species entry gives: its identifier, or a taxonomy URL given as its name."""
+    return normalize_taxon_id(entry.get("identifier")) or taxon_url_id(entry.get("name"))
 
 
 def _scan_doc(doc, species_dict, unstandardized):
@@ -464,10 +581,8 @@ def _scan_doc(doc, species_dict, unstandardized):
 
             name = entry.get("name")
             if not name:
-                name = _resolve_name_via_identifier(entry, field)
-                if not name:
-                    logger.debug("Skipping %s entry without resolvable name: %s", field, entry)
-                    continue
+                logger.debug("Skipping %s entry without resolvable name: %s", field, entry)
+                continue
 
             if field not in _SPECIES_FIELDS or "inDefinedTermSet" in entry:
                 continue
@@ -476,127 +591,280 @@ def _scan_doc(doc, species_dict, unstandardized):
             if lookup_item(name, species_dict):
                 continue
 
-            key = name.lower().strip()
-            if key:
-                unstandardized.setdefault(key, (name, entry.get("identifier")))
+            if key := name.lower().strip():
+                unstandardized.setdefault((key, _entry_taxon_id(entry)), name)
 
 
 # ---------------------------------------------------------------------------
 # Resolving species the lookup DB doesn't know
 # ---------------------------------------------------------------------------
-def _resolve_one(original_name, taxon_id):
-    """Resolve one species via UniProt and classify whether a failure is permanent."""
-    key = original_name.lower().strip()
-    try:
-        return key, _get_uniprot_details(original_name, taxon_id), False
-    except ValueError as e:
-        logger.debug("Skipping UniProt lookup for %s (ID %s): %s", original_name, taxon_id, e)
-        return key, None, True
-    except Exception as e:
-        logger.warning("UniProt lookup failed for %s (ID %s): %s", original_name, taxon_id, e)
-        response = getattr(e, "response", None)
-        status_code = response.status_code if response is not None else None
-        return key, None, status_code in {400, 404, 410}
+def _name_key(name):
+    """A species name as sent to MyTaxon, compared with NCBI's names and cached: lower case, single spaces."""
+    return " ".join(str(name).lower().split())
 
 
-def _resolve_via_uniprot(lookups, resolved, *, cache_failures=True):
-    """Resolve (name, taxon_id) pairs concurrently and persist cache changes in batches."""
-    failed = []
-    if not lookups:
-        return failed
-
-    successful = {}
-    permanent_failures = []
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {executor.submit(_resolve_one, name, taxon_id): name for name, taxon_id in lookups}
-        for future in as_completed(futures):
-            key, details, permanent_failure = future.result()
-            if details:
-                resolved[key] = details
-                successful[key] = details
-            else:
-                failed.append(futures[future])
-                if cache_failures and permanent_failure:
-                    permanent_failures.append(key)
-
-    SPECIES_DETAILS.put_many(successful)
-    SPECIES_DETAILS.miss_many(permanent_failures)
-    return failed
+def _influenza_names(name):
+    """NCBI's names for the influenza subtype or type in a label that isn't one of its names."""
+    if _FLU_MIXED.search(name):
+        return []
+    subtypes = set(_FLU_SUBTYPE.findall(name))
+    if len(subtypes) == 1:
+        return [f"{subtypes.pop()} subtype", "influenza a virus"]
+    if not subtypes and (match := _FLU_TYPE.search(name)):
+        return [f"influenza {match.group(1) or match.group(2)} virus"]
+    return []
 
 
-def _resolve_via_text2term(names, resolved):
-    """Map names to ncbitaxon with text2term, then resolve the hits via UniProt."""
-    import text2term
+def _name_candidates(name):
+    """[(text a taxon may be listed under, the words of the name beside it, whether NCBI is asked)], in the order tried.
 
-    if not os.path.exists("cache/ncbitaxon"):
-        logger.info("Building text2term ncbitaxon ontology cache...")
-        text2term.cache_ontology("https://purl.obolibrary.org/obo/ncbitaxon.owl", "ncbitaxon")
+    The name as given; then without quotes around it, with underscores as
+    spaces and without a taxon id before a "|"; then without the qualifiers
+    after it ("Homo sapiens (human)", "Bos taurus|9913"); then the name it
+    starts with, longest first ("Klebsiella pneumoniae ARLG-3530"); then the
+    name it ends with, which only the taxon cached for the name is tried
+    under ("avirulent line of rice blast fungus"); then NCBI's name for an
+    influenza subtype or type ("Influenza A H3N2" is "H3N2 subtype").
+    """
+    given = _name_key(name)
+    plain = _name_key(_LEADING_ID.sub("", _QUOTED.sub(r"\2", given).replace("_", " ").strip()))
+    whole = [given, plain]
+    while (shorter := _TRAILING_QUALIFIER.sub("", whole[-1])) != whole[-1]:
+        whole.append(shorter)
+    words = plain.split()
+    sizes = range(min(len(words) - 1, _MAX_LEADING_WORDS), 1, -1)
+    candidates = [(text, [], True) for text in dict.fromkeys(whole)]
+    candidates += [(" ".join(words[:size]), words[size:], True) for size in sizes]
+    candidates += [(" ".join(words[-size:]), words[:-size], False) for size in sizes]
+    candidates += [(text, [], True) for text in _influenza_names(plain)]
+    return [candidate for candidate in candidates if candidate[0] and len(candidate[0]) <= _MAX_NAME_LENGTH]
 
-    results = text2term.map_terms(names, "ncbitaxon", use_cache=True)
-    # When text2term maps nothing it returns a frame without columns, which sort_values can't sort.
-    rows = []
-    if not results.empty:
-        results = results.sort_values(["Source Term", "Mapping Score"], ascending=[True, False])
-        rows = [row for _, row in results.drop_duplicates(subset=["Source Term"], keep="first").iterrows()]
-    logger.info("text2term mapped %s of %s terms", len(rows), len(names))
 
-    lookups = []
-    mapped = set()
-    unresolved = []
+def _only_qualify(words):
+    """True when the words beside an organism name only qualify it: a strain, an isolate, a sample label."""
+    text = " ".join(words)
+    if _MIXTURE.search(text):
+        return False
+    tokens = _TOKEN.findall(text)
+    return not _OTHER_THING.intersection(tokens) and not any(_VIRUS_WORD.search(token) for token in tokens)
+
+
+def _is_name(label, text):
+    """True when an NCBI name is `text`, or `text` with the author citation NCBI keeps it under."""
+    label = " ".join(str(label).split())
+    lowered = label.lower()
+    return lowered == text or (lowered.startswith(text + " ") and bool(_AUTHORITY.match(label[len(text) + 1 :])))
+
+
+def _compact(text):
+    """`text` as compared with the names of the taxon cached for a name: its letters and digits."""
+    return "".join(_TOKEN.findall(str(text).lower()))
+
+
+def _own_names(row, name):
+    """The names of the taxon in a `SPECIES_DETAILS` row, compacted, each also without its trailing qualifiers.
+
+    Left out is a name that only repeats `name`: all the row of a deleted
+    taxon has, and NCBI would list a real one.
+    """
+    names = set()
+    for label in term_labels(row):
+        label = " ".join(str(label).split())
+        while label.lower() != name:
+            names.add(_compact(label))
+            if (shorter := _TRAILING_QUALIFIER.sub("", label)) == label:
+                break
+            label = shorter
+    names.discard("")
+    return names
+
+
+def _ask_mytaxon(texts, fields, whole, hits=_MYTAXON_HITS):
+    """{text: {taxon id: rank}} for the `texts` MyTaxon answered: the taxa with a name in `fields` equal to the text.
+
+    `fields` is {field: rank of its names}, best first. `whole` matches the
+    fields whole. Otherwise a hit only shares the text's words, and `hits` of
+    them may not be all: the taxon with the name can lie beyond, or a second
+    one ("R. norvegicus" is a bramble, Rubus norvegicus, in the first 30 hits
+    and also the rat in all of them). Such a text is asked again for
+    `_MYTAXON_MAX_HITS`, and has no taxa if those aren't all either.
+
+    Raises requests.RequestException when MyTaxon fails.
+    """
+    if not texts:
+        return {}
+    rows = request_json(
+        "POST",
+        MYTAXON_QUERY_URL,
+        session=_MYTAXON_SESSION,
+        json={
+            "q": list(texts),
+            "scopes": [f"{field}.raw" if whole else field for field in fields],
+            "fields": list(fields),
+            "size": hits,
+        },
+    )
+    if not isinstance(rows, list):
+        raise requests.exceptions.InvalidJSONError(f"MyTaxon answered {type(rows).__name__}, not a list of hits")
+
+    listed = {}
+    counts = Counter()
     for row in rows:
-        original_name = row["Source Term"]
-        key = original_name.lower().strip()
-        mapped.add(key)
-        identifier = normalize_taxon_id(row["Mapped Term CURIE"])
-        if identifier:
-            lookups.append((original_name, identifier))
+        text = row["query"]
+        taxa = listed.setdefault(text, {})
+        if row.get("notfound"):
+            continue
+        counts[text] += 1
+        if (taxon_id := str(row["_id"])) in PLACEHOLDER_TAXA:
+            continue
+        for field, rank in fields.items():
+            if any(_is_name(label, text) for label in as_list(row.get(field))):
+                taxa.setdefault(taxon_id, rank)
+                break
+
+    if not whole:
+        cut_off = sorted(text for text, count in counts.items() if count >= hits)
+        for text in cut_off:
+            del listed[text]
+        if hits >= _MYTAXON_MAX_HITS:
+            listed.update({text: {} for text in cut_off})
         else:
-            unresolved.append(key)
+            for chunk in batched(cut_off, _MYTAXON_MAX_HITS_CHUNK_SIZE):
+                listed.update(_ask_mytaxon(chunk, fields, whole, _MYTAXON_MAX_HITS))
+    return listed
 
-    # Remember the names text2term couldn't map at all.
-    unresolved += [name for name in names if name.lower().strip() not in mapped]
-    SPECIES_DETAILS.miss_many(unresolved)
 
-    _resolve_via_uniprot(lookups, resolved)
+def _taxa_named(texts):
+    """{text: {taxon id: rank}} for the `texts` MyTaxon answered: the NCBI taxa listed under each.
+
+    Rank 0: the text is the taxon's scientific name, 1: its common name, 2:
+    another of its names. The scientific and common names are asked apart from
+    the others: asked together, the many strains that share a species' words
+    push the species itself out of the hits ("Bacillus cereus").
+
+    A text MyTaxon didn't answer for is left out.
+    """
+    listed = {}
+    try:
+        for chunk in batched(sorted(texts), _MYTAXON_CHUNK_SIZE):
+            named = _ask_mytaxon(chunk, _NAME_FIELDS, whole=True)
+            unnamed = [text for text in chunk if text in named and not named[text]]
+            listed.update({text: taxa for text, taxa in named.items() if taxa})
+            listed.update(_ask_mytaxon(unnamed, _SYNONYM_FIELDS, whole=False))
+    except (requests.RequestException, ValueError, KeyError) as e:
+        logger.error("MyTaxon name lookup failed: %s", e)
+    return listed
+
+
+def _named_taxon(name, listed, row=None):
+    """The taxon `name` stands for, as {"identifier", "matched"}; None when no taxon, or more than one.
+
+    The first candidate text a taxon is listed under decides. It names a
+    taxon when it is one taxon's scientific name; or else one taxon's common
+    name; or else one taxon's other name. A name that only starts with it must
+    go on with nothing but qualifiers (`_only_qualify`).
+
+    `row` is the `SPECIES_DETAILS` row of the name, the taxon it was resolved
+    to before. That taxon stands where NCBI lists nothing under a text and the
+    text is one of the taxon's own names, punctuation aside, and where NCBI
+    lists several taxa under a text and it is one of them. So a match made
+    before is kept when the taxon's names bear it out, and replaced when a
+    longer part of the name, or the same part, is another taxon's name.
+
+    Raises LookupError when MyTaxon didn't answer for a text the decision needs.
+    """
+    before = str(row.get("identifier")) if row else None
+    own_names = _own_names(row, name) if row else ()
+    for text, beside, asked in _name_candidates(name):
+        taxa = listed[text] if asked else {}
+        if not taxa and _compact(text) in own_names:
+            taxa = {before: 3}
+        if not taxa:
+            continue
+        best = min(taxa.values())
+        ranked_first = [taxon_id for taxon_id, rank in taxa.items() if rank == best]
+        taxon_id = ranked_first[0] if len(ranked_first) == 1 else before if before in ranked_first else None
+        if taxon_id and _only_qualify(beside):
+            return {"identifier": taxon_id, "matched": text}
+        return None
+    return None
+
+
+def _taxa_by_name(names, rows):
+    """({name: taxon id} for the `names` that stand for one taxon, how many of them MyTaxon was asked).
+
+    From `TAXON_NAMES`, or MyTaxon for the names not in it; `rows` are the
+    names' `SPECIES_DETAILS` rows (`_named_taxon`). A name MyTaxon didn't
+    answer for isn't stored, so the next batch asks again.
+    """
+    named = TAXON_NAMES.get_many(names)
+    asked = names - named.keys() - TAXON_NAMES.misses(names)
+    if asked:
+        listed = _taxa_named({text for name in asked for text, _, ask in _name_candidates(name) if ask})
+        found, unlisted = {}, []
+        for name in asked:
+            try:
+                taxon = _named_taxon(name, listed, rows.get(name))
+            except LookupError:
+                continue
+            if taxon:
+                found[name] = taxon
+            else:
+                unlisted.append(name)
+        TAXON_NAMES.put_many(found)
+        TAXON_NAMES.miss_many(unlisted)
+        named.update(found)
+    return {name: taxon["identifier"] for name, taxon in named.items()}, len(asked)
+
+
+def _add_details(taxa, name_rows, resolved):
+    """Add the details of `{entry: taxon id}` to `resolved`. Returns the entries whose taxon id UniProt doesn't have.
+
+    `name_rows` are the `SPECIES_DETAILS` rows of the entries' names. This
+    stage wrote them before it cached by taxon id, also from text2term's closest
+    match to the name, so a row is used only as the details of the same taxon.
+    """
+    for entry, taxon_id in taxa.items():
+        row = name_rows.get(entry[0])
+        if row and str(row.get("identifier")) == taxon_id:
+            resolved[entry] = row
+    details, absent = taxon_details(taxon_id for entry, taxon_id in taxa.items() if entry not in resolved)
+    resolved.update(
+        {entry: details[taxon_id] for entry, taxon_id in taxa.items() if entry not in resolved and taxon_id in details}
+    )
+    return {entry for entry, taxon_id in taxa.items() if taxon_id in absent}
 
 
 def _resolve_species(unstandardized):
-    """Resolve `{key: (name, identifier)}` into `{key: standardized term}`."""
+    """Resolve `{(name key, taxon id or None): name}` into `{(name key, taxon id or None): standardized term}`.
+
+    An entry's taxon is the one whose id its record gives. Without an id, or
+    with one UniProt doesn't have, it is the taxon NCBI lists under the name.
+    An entry whose id UniProt couldn't be asked about, because of a rate limit
+    or an outage, is left as it is and not resolved by its name instead.
+    """
     if not unstandardized:
         return {}
 
-    resolved = SPECIES_DETAILS.get_many(unstandardized)
-    negative_cache = SPECIES_DETAILS.misses(unstandardized)
+    name_rows = SPECIES_DETAILS.get_many({key for key, _ in unstandardized})
+    resolved = {}
 
-    need_uniprot = []
-    need_text2term = []
-    for key, (name, identifier) in unstandardized.items():
-        if key in negative_cache or key in resolved:
-            continue
-        if taxon_id := normalize_taxon_id(identifier):
-            need_uniprot.append((name, taxon_id))
-        else:
-            need_text2term.append(name)
+    with_id = {entry: entry[1] for entry in unstandardized if entry[1]}
+    absent = _add_details(with_id, name_rows, resolved)
+    by_id = len(resolved)
+
+    names = {entry: _name_key(unstandardized[entry]) for entry in unstandardized if not entry[1] or entry in absent}
+    rows = {name: name_rows[entry[0]] for entry, name in names.items() if entry[0] in name_rows}
+    named, asked = _taxa_by_name(set(names.values()), rows)
+    _add_details({entry: named[name] for entry, name in names.items() if name in named}, name_rows, resolved)
 
     logger.info(
-        "Species resolution: %s unstandardized, %s cached, %s via UniProt, %s via text2term",
+        "Species resolution: %s unstandardized, %s resolved by taxon id, %s by name; %s names asked of MyTaxon",
         len(unstandardized),
-        len(resolved),
-        len(need_uniprot),
-        len(need_text2term),
+        by_id,
+        len(resolved) - by_id,
+        asked,
     )
-
-    # A failed supplied identifier is not proof that the name cannot resolve:
-    # text2term may map it to a current taxonomy identifier. Cache a negative
-    # only if that final fallback also fails definitively.
-    need_text2term.extend(_resolve_via_uniprot(need_uniprot, resolved, cache_failures=False))
-    if need_text2term:
-        try:
-            _resolve_via_text2term(need_text2term, resolved)
-        except Exception as e:
-            logger.error("Error during text2term resolution: %s", e)
-
-    logger.info("Species resolution: %s resolved", len(resolved))
     return resolved
 
 
@@ -621,7 +889,7 @@ def _apply_resolved_species(doc, resolved):
 
         term = entry
         if "inDefinedTermSet" not in entry and "curatedBy" not in entry:
-            standardized = resolved.get(name.lower().strip())
+            standardized = resolved.get((name.lower().strip(), _entry_taxon_id(entry)))
             if standardized is None:
                 # Nothing resolved this name; leave it where the source put it.
                 (new_infectious_agents if original_field == "infectiousAgent" else new_species).append(entry)
@@ -648,6 +916,8 @@ def _apply_resolved_species(doc, resolved):
         doc.pop("species", None)
     if new_infectious_agents:
         doc["infectiousAgent"] = new_infectious_agents
+    else:
+        doc.pop("infectiousAgent", None)
 
 
 # ---------------------------------------------------------------------------
@@ -668,11 +938,8 @@ def _standardize_section(section, lookup_dict, is_species_section=False):
 
         original_name = original_obj.get("name")
         if not original_name:
-            if is_species_section:
-                original_name = _resolve_name_via_identifier(original_obj, "species")
-            if not original_name:
-                new_section.append(original_obj)
-                continue
+            new_section.append(original_obj)
+            continue
 
         if is_species_section and should_filter_term(original_name, original_obj.get("identifier")):
             logger.debug("Filtering out '%s' from species section", original_name)
@@ -745,6 +1012,8 @@ def standardize_doc_terms(doc, hc_dict, species_dict):
         doc.pop("species", None)
     if infectious_agents := _dedupe_by_identifier(infectious_agents):
         doc["infectiousAgent"] = infectious_agents
+    else:
+        doc.pop("infectiousAgent", None)
 
     return doc
 
@@ -757,6 +1026,7 @@ def standardize_terms(docs, source=None):
 
     docs = list(docs)
     hc_dict, species_dict = _lookup_dicts()
+    _name_by_identifier(docs)
 
     unstandardized = {}
     for doc in docs:

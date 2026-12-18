@@ -135,14 +135,15 @@ class FlowRepositoryItemProcessorPipeline:
 
         if temp_dates := item.pop("Experiment dates:", None):
             # "YYYY-MM-DD - YYYY-MM-DD", or "YYYY-MM-DD -" with no end date
-            dates = re.findall(r"\d+-\d+-\d+", temp_dates)
-            output["temporalCoverage"] = {
-                "@type": "TemporalInterval",
-                "temporalType": "study date",
-                "startDate": dates[0],
-            }
-            if len(dates) > 1:
-                output["temporalCoverage"]["endDate"] = dates[1]
+            dates = {}
+            for key, date in zip(["startDate", "endDate"], re.findall(r"\d+-\d+-\d+", temp_dates)):
+                # The index maps these as dates: pad "2016-1-5" and leave out dates that do not exist
+                try:
+                    dates[key] = datetime.datetime.strptime(date, "%Y-%m-%d").date().isoformat()
+                except ValueError:
+                    logger.warning("Experiment date %s is not a date. URL: %s", date, output["url"])
+            if dates:
+                output["temporalCoverage"] = {"@type": "TemporalInterval", "temporalType": "study date", **dates}
 
         if date_pub := item.pop("Dataset uploaded:", None):
             # Recent uploads show as "Mon DD" or a time ("11:45AM"), which carry no year
