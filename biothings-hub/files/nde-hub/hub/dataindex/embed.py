@@ -832,6 +832,11 @@ def run_embeddings(es_hosts, index_name, cache_index_name=None, log=None):
                 cache_index_name,
                 log,
             )
+    except Exception as exc:
+        # This runs in the hub's process pool, which pickles an error to send it back. Some can't be
+        # rebuilt on the other side (elasticsearch's ApiError needs `meta` and `body`), and then the
+        # pool breaks and every job running in it is killed. Send back a plain error instead.
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
     finally:
         if sqlite_cache:
             sqlite_cache.close()
