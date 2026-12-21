@@ -32,9 +32,28 @@ INVALID_VALUES = {
 SEGMENT_FIELDS = ["HA", "NA", "NP", "NS", "PA", "PB1", "PB2", "MP"]
 
 # Host names that name no organism. The hub's PubTator lookup reads "Other" as the
-# "unidentified" taxon, and files it as an infectious agent. "Environment" marks an
-# environmental sample (strain A/ENVIRONMENT/...).
-HOST_SKIP_VALUES = {"environment", "other"}
+# "unidentified" taxon, and files it as an infectious agent. "Environment" and the like mark
+# an environmental sample (strain A/ENVIRONMENT/...). A human strain whose place CEIRR didn't
+# recognize has the place as its host (A/India/Pun/NIV312851/2021: host "India").
+HOST_SKIP_VALUES = {
+    "environment",
+    "environmental",
+    "lake water",
+    "water",
+    "other",
+    "india",
+    "kenya",
+    "saopaulo",
+    "ufa",
+}
+
+# NCBI taxa for host names NCBI lists under no taxon.
+HOST_TAXA = {
+    "dairy cattle": "9913",  # Bos taurus
+    "dairycow": "9913",
+    "swan": "8867",  # Cygnus
+    "teal": "2068716",  # Anatinae: teals are Anas and Spatula species
+}
 
 # influenza_type also names the other viruses CEIRR holds ("hCoV-19", "MERS-CoV camel"),
 # whose subtype is a lineage ("XBB.2.3.2"). NCBI taxon ids for them.
@@ -431,7 +450,7 @@ class CeirrItemProcessorPipeline:
         origin = clean_value(item.get("origin"))
         if host and host != origin:
             species = {"@type": "DefinedTerm", "name": host}
-            if host_id := clean_value(item.get("host_identifier")):
+            if host_id := HOST_TAXA.get(host.casefold()) or clean_value(item.get("host_identifier")):
                 species["identifier"] = host_id
             insert_value(output, "species", species)
 
