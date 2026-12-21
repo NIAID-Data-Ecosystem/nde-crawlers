@@ -18,6 +18,7 @@ STRAIN_QUERY = (
 )
 BATCH_SIZE = 100    # v2 fetch endpoint cap
 SLEEP = 0.05        # seconds between fetch calls
+SCAN_STOP = 3  # empty batches in a row that end the scan past SPARQL's last id
 
 # From each strain's landing page: its JSON-LD creator, and the paper under "How to cite"
 AUTHOR = {"@type": "Organization", "name": "BacDive"}
@@ -85,20 +86,35 @@ def get_all_bacdive_ids():
     return ids
 
 
+def _fetch(client, ids):
+    """Yield (bacdive_id, record_dict) for the `ids` the API has."""
+    if client.search(id=ids) == 0:
+        return
+    for entry in client.retrieve():
+        yield entry.get("General", {}).get("BacDive-ID"), entry
+
+
 def iter_bacdive_records(ids=None, sleep=SLEEP):
     """Yield (bacdive_id, record_dict) for every ID (all of BacDive by default)."""
-    if ids is None:
+    scan = ids is None
+    if scan:
         ids = get_all_bacdive_ids()
     logger.info(f"Fetching BacDive records for {len(ids)} IDs...")
     client = bacdive.BacdiveClient()  # public=True -> no auth
     for i in range(0, len(ids), BATCH_SIZE):
         logger.info(f"Fetching IDs {min(i + BATCH_SIZE, len(ids))} out of {len(ids)}...")
-        chunk = ids[i:i + BATCH_SIZE]
-        if client.search(id=chunk) == 0:
-            continue
-        for entry in client.retrieve():
-            bid = entry.get("General", {}).get("BacDive-ID")
-            yield bid, entry
+        yield from _fetch(client, ids[i:i + BATCH_SIZE])
+        time.sleep(sleep)
+    if not scan:
+        return
+    # SPARQL can lag a release (2026-12-21: last id 174334, the API's 181323). New strains take the next ids.
+    start, empty = ids[-1] + 1, 0
+    while empty < SCAN_STOP:
+        logger.info(f"Fetching IDs {start} to {start + BATCH_SIZE - 1} after the SPARQL list...")
+        found = list(_fetch(client, list(range(start, start + BATCH_SIZE))))
+        yield from found
+        empty = 0 if found else empty + 1
+        start += BATCH_SIZE
         time.sleep(sleep)
 
 
