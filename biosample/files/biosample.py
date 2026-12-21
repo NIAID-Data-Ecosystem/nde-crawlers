@@ -410,16 +410,54 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
     fold_locations(output)
 
 
+# Frequent host names that NCBI Taxonomy lists under one taxon only: (taxon id, scientific name).
+HOST_TAXA = {
+    "homo sapiens": ("9606", "Homo sapiens"),
+    "human": ("9606", "Homo sapiens"),
+    "mus musculus": ("10090", "Mus musculus"),
+    "house mouse": ("10090", "Mus musculus"),
+    "rattus norvegicus": ("10116", "Rattus norvegicus"),
+    "bos taurus": ("9913", "Bos taurus"),
+    "sus scrofa": ("9823", "Sus scrofa"),
+    "pig": ("9823", "Sus scrofa"),
+    "sus scrofa domesticus": ("9825", "Sus scrofa domesticus"),
+    "gallus gallus": ("9031", "Gallus gallus"),
+    "chicken": ("9031", "Gallus gallus"),
+    "macaca mulatta": ("9544", "Macaca mulatta"),
+    "canis lupus familiaris": ("9615", "Canis lupus familiaris"),
+    "dog": ("9615", "Canis lupus familiaris"),
+    "felis catus": ("9685", "Felis catus"),
+    "ovis aries": ("9940", "Ovis aries"),
+    "capra hircus": ("9925", "Capra hircus"),
+    "equus caballus": ("9796", "Equus caballus"),
+    "danio rerio": ("7955", "Danio rerio"),
+    "arabidopsis thaliana": ("3702", "Arabidopsis thaliana"),
+    "zea mays": ("4577", "Zea mays"),
+    "oryza sativa": ("4530", "Oryza sativa"),
+    "triticum aestivum": ("4565", "Triticum aestivum"),
+    "solanum lycopersicum": ("4081", "Solanum lycopersicum"),
+    "glycine max": ("3847", "Glycine max"),
+}
+
+
 def tidy_species(output):
-    """Drop the name-only species entries that name a taxon the record already gives with its id."""
+    """Give a name-only species entry in HOST_TAXA its taxon id, and drop one for a taxon the record already gives."""
     entries = output.get("species")
     entries = entries if isinstance(entries, list) else [entries] if entries else []
+    ids = {str(entry["identifier"]) for entry in entries if entry.get("identifier")}
     names = {entry["name"].strip().casefold() for entry in entries if entry.get("identifier") and entry.get("name")}
-    kept = [
-        entry
-        for entry in entries
-        if entry.get("identifier") or (entry.get("name") or "").strip().casefold() not in names
-    ]
+    kept = []
+    for entry in entries:
+        if not entry.get("identifier"):
+            name = (entry.get("name") or "").strip().casefold()
+            if name in names:
+                continue
+            if taxon := HOST_TAXA.get(name):
+                if taxon[0] in ids:
+                    continue
+                ids.add(taxon[0])
+                entry = {"@type": "DefinedTerm", "identifier": taxon[0], "name": taxon[1]}
+        kept.append(entry)
     if kept:
         output["species"] = kept[0] if len(kept) == 1 else kept
 
