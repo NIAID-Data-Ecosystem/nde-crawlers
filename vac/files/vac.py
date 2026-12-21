@@ -300,31 +300,6 @@ SAMPLE_TYPE = {
     "url": "http://purl.obolibrary.org/obo/NCIT_C2554",
 }
 
-# EDAM topics: Vaccinology, Immunology, Preclinical and clinical studies.
-TOPIC_CATEGORIES = [
-    {
-        "@type": "DefinedTerm",
-        "name": "Vaccinology",
-        "identifier": "topic_3966",
-        "url": "http://edamontology.org/topic_3966",
-        "inDefinedTermSet": "EDAM",
-    },
-    {
-        "@type": "DefinedTerm",
-        "name": "Immunology",
-        "identifier": "topic_0804",
-        "url": "http://edamontology.org/topic_0804",
-        "inDefinedTermSet": "EDAM",
-    },
-    {
-        "@type": "DefinedTerm",
-        "name": "Preclinical and clinical studies",
-        "identifier": "topic_3379",
-        "url": "http://edamontology.org/topic_3379",
-        "inDefinedTermSet": "EDAM",
-    },
-]
-
 USAGE_INFO = {
     "@type": "CreativeWork",
     "name": "How To Use VAC",
@@ -856,7 +831,6 @@ def build_record(record):
         "conditionsOfAccess": "Open",
         "usageInfo": USAGE_INFO,
         "creditText": CREDIT_TEXT,
-        "topicCategory": TOPIC_CATEGORIES,
         "author": build_authors(record),
     }
 
