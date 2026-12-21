@@ -80,6 +80,36 @@ HOST_WORDS = (
 )
 NHP_WORDS = re.compile(r"\b(nhps?|non-human primates?)\b", re.I)
 
+# "Other" host note labels NCBI lists under no taxon, or under several, casefolded -> (taxon, NCBI taxon id).
+# A label covering several genera takes the lowest taxon holding them all.
+HOST_LABELS = {
+    "balb/c": ("Mus musculus", "10090"),
+    "c57bl6": ("Mus musculus", "10090"),
+    "beagles": ("Canis lupus familiaris", "9615"),
+    "canine": ("Canis lupus familiaris", "9615"),
+    "canine cancer patients": ("Canis lupus familiaris", "9615"),
+    "calf/cow - holstein": ("Bos taurus", "9913"),
+    "thoroughbred": ("Equus caballus", "9796"),
+    "standard bred horses": ("Equus caballus", "9796"),
+    # Rhesus macaque model-based meta-analysis, PMID 36182824.
+    "rm mbma": ("Macaca mulatta", "9544"),
+    "camel": ("Camelus", "9836"),
+    "adult chinchillas": ("Chinchillidae", "10150"),
+    "african lion": ("Panthera leo", "9689"),
+    "capuchin": ("Cebinae", "38070"),
+    "coati": ("Procyonidae", "9647"),
+    "fox": ("Canidae", "9608"),
+    "hippo": ("Hippopotamus amphibius", "9833"),
+    "langur": ("Colobinae", "9569"),
+    "orangutan": ("Pongo", "9599"),
+    "otter": ("Lutrinae", "169417"),
+    "sea lion": ("Otariidae", "9702"),
+    "slow lris": ("Nycticebus", "9469"),
+    "squirrel monkey": ("Saimiri", "9520"),
+    "tamarin": ("Callitrichinae", "9480"),
+    "wild dog": ("Canidae", "9608"),
+}
+
 # parentOrganism.name and AREA_NOTE_TERMS agents -> NCBI taxon id, as of 2026-12-16 (merged ids
 # followed: Ebolavirus, Herpesviridae, Lassa, Marburg). VAC's "Influenza" names no one taxon.
 PATHOGEN_TAXA = {
@@ -177,6 +207,7 @@ TAXON_IDS = {
     name.casefold(): taxon_id
     for name, taxon_id in (
         *HOST_SPECIES.values(),
+        *HOST_LABELS.values(),
         *(species for _, species in PRIMATE_SPECIES),
         PRIMATES,
         *PATHOGEN_TAXA.items(),
@@ -509,8 +540,11 @@ def host_terms(entry):
     for piece in split_list(note, LIST_SEPARATORS) if note else []:
         if NON_SUBJECT.fullmatch(piece) or is_uninformative(piece):
             continue
-        named = [scientific_name for scientific_name, _ in named_hosts(piece)]
-        species.extend(named or [_clean(PARENTHETICAL.sub("", piece))])
+        label = _clean(PARENTHETICAL.sub("", piece)) or ""
+        if fixed := HOST_LABELS.get(label.casefold()):
+            species.append(fixed[0])
+        else:
+            species.extend([scientific_name for scientific_name, _ in named_hosts(piece)] or [label])
     return [s for s in species if s]
 
 
