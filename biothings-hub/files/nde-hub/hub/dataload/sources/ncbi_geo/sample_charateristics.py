@@ -474,7 +474,9 @@ def parse_sample_characteristics(output, value, sample_mapping, nde_mapping, sex
         # Split by ":", strip whitespace, and only split on the first ":"
         parts = [p.strip() for p in v.split(":", 1)]
         if len(parts) != 2:
-            logger.warning(f"Invalid sample characteristic format: {v}")
+            # A line without a tag, as in samples submitted before 2009.
+            if parts[0]:
+                add_extra(output, "characteristics", parts[0])
             continue
 
         subproperty, field_value = parts[0], parts[1]
