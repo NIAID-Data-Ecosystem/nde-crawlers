@@ -50,6 +50,10 @@ def harvest_urls(last_updated=None):
     ]
 
 
+class BadResumptionToken(RuntimeError):
+    pass
+
+
 def read_page(response):
     """The parsed ListRecords answer. Raises unless it is a page of the list or noRecordsMatch."""
     if response.status_code != 200:
@@ -60,8 +64,10 @@ def read_page(response):
         raise RuntimeError(f"No OAI-PMH answer from {response.url}")
     error = oai.get("error")
     if error is not None:
-        if not (isinstance(error, dict) and error.get("@code") == "noRecordsMatch"):
-            raise RuntimeError(f"OAI-PMH error {error} from {response.url}")
+        code = error.get("@code") if isinstance(error, dict) else None
+        if code != "noRecordsMatch":
+            error_class = BadResumptionToken if code == "badResumptionToken" else RuntimeError
+            raise error_class(f"OAI-PMH error {error} from {response.url}")
     elif "ListRecords" not in oai:
         raise RuntimeError(f"No ListRecords in the answer from {response.url}")
     return response_dict
@@ -131,19 +137,29 @@ def oai_helper(last_updated=None):
             logger.info(response_dict)
             continue
 
+        restarts = 0
         # We will repeat the above since we do not have the resumptionToken defined until AFTER the first request
         while True:
             logger.info("Continuing to next page...")
             try:
                 # With the resumptionToken defined we can now start looping through each request
                 now = datetime.now()
-                response = s.get(f"https://api.figshare.com/v2/oai?verb=ListRecords&resumptionToken={resumptionToken}")
+                page_url = f"https://api.figshare.com/v2/oai?verb=ListRecords&resumptionToken={resumptionToken}"
+                response = s.get(page_url if resumptionToken else url)
 
                 logger.info("Response size: %s", len(response.content))
                 logger.info("Response status: %s", response.status_code)
 
                 response_string = response.text
-                response_dict = read_page(response)
+                try:
+                    response_dict = read_page(response)
+                except BadResumptionToken:
+                    # Figshare's tokens expire an hour after issue: harvest the window again, at most 3 times.
+                    if (restarts := restarts + 1) > 3:
+                        raise
+                    logger.warning("Bad resumptionToken; restarting %s (%s/3)", url, restarts)
+                    resumptionToken = None
+                    continue
 
                 try:
                     records = response_dict["OAI-PMH"]["ListRecords"]["record"]
