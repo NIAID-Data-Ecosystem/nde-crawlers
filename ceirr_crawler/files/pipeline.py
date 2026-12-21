@@ -450,9 +450,13 @@ class CeirrItemProcessorPipeline:
         origin = clean_value(item.get("origin"))
         if host and host != origin:
             species = {"@type": "DefinedTerm", "name": host}
-            if host_id := HOST_TAXA.get(host.casefold()) or clean_value(item.get("host_identifier")):
-                species["identifier"] = host_id
+            if taxon := HOST_TAXA.get(host.casefold()):
+                species["identifier"] = taxon
             insert_value(output, "species", species)
+
+        # The individual host ("M001", "NDRI2605-03661"), not a taxon.
+        if (host_id := clean_value(item.get("host_identifier"))) and host_id.casefold() != "u":
+            add_additional_property(output, "Host Identifier", host_id)
 
         if sex := clean_value(item.get("host_sex")):
             sex_map = {"M": "Male", "F": "Female"}
