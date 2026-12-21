@@ -28,6 +28,22 @@ CREDIT_TEXT = (
     "database issue 2025. https://doi.org/10.1093/nar/gkae959"
 )
 
+# measurementTechnique names as the "mt mappings" sheet's bacdive_new tab lists them. Each subsection of
+# these sections is one, an API kit "<kit> test strip".
+TECHNIQUE_SECTIONS = ("Morphology", "Culture and growth conditions", "Physiology and metabolism")
+TECHNIQUE_RENAMES = {"antibiogram V2": "antibiogram"}
+CELL_TESTS = {"gram stain": "Gram staining", "motility": "motility"}
+METABOLITE_TESTS = {
+    "methylred-test": "methyl red test",
+    "voges-proskauer-test": "Voges-Proskauer test",
+    "indole test": "indole test",
+}
+SEQUENCE_TECHNIQUES = {
+    "16S sequences": "16S rRNA gene sequencing",
+    "Genome sequences": "whole genome sequencing",
+    "GC content": "GC content",
+}
+
 def insert_value(d, key, value, extend=False):
     """ Insert a value into a dictionary, handling existing keys by converting to lists or extending strings as needed.
     """
@@ -153,6 +169,24 @@ def _to_iso_date(val):
     if first.day != second.day:
         return f"{first.year:04d}-{first.month:02d}"
     return first.date().isoformat()
+
+
+def _techniques(record):
+    """measurementTechnique names for what BacDive recorded about the strain."""
+    names = []
+    for section in TECHNIQUE_SECTIONS:
+        for key, value in (record.get(section) or {}).items():
+            if value:
+                names.append(f"{key} test strip" if key.startswith("API ") else TECHNIQUE_RENAMES.get(key, key))
+    for cell in _as_list((record.get("Morphology") or {}).get("cell morphology")):
+        names.extend(name for key, name in CELL_TESTS.items() if cell.get(key))
+    for test in _as_list((record.get("Physiology and metabolism") or {}).get("metabolite tests")):
+        names.extend(name for key, name in METABOLITE_TESTS.items() if test.get(key))
+    sequences = record.get("Sequence information") or {}
+    names.extend(name for key, name in SEQUENCE_TECHNIQUES.items() if sequences.get(key))
+    # GC-content methods: "thermal denaturation, midpoint method (Tm)", "fluorimetric" ...
+    names.extend(gc["method"] for gc in _as_list(sequences.get("GC content")) if gc.get("method"))
+    return list(dict.fromkeys(names))
 
 
 def parse():
@@ -384,6 +418,10 @@ def parse():
 
         if len(sample) > 1:
             output["sample"] = sample
+
+        # The hub maps the names with the bacdive_new tab
+        if techniques := _techniques(record):
+            output["measurementTechnique"] = [{"@type": "DefinedTerm", "name": name} for name in techniques]
 
         count += 1
         yield output
