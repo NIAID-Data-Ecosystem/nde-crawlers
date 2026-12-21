@@ -49,6 +49,9 @@ class NDJsonWriterPipeline:
     def close_spider(self):
         spider = self.crawler.spider
         self.fd.close()
+        if problem := spider.crawl_problem():
+            spider.logger.error(problem)
+            self._valid = False
         # data is invalid, just remove and leave the scene
         if not self._valid:
             spider.logger.warning(
