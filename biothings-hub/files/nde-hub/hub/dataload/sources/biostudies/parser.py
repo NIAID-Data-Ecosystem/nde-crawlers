@@ -68,6 +68,12 @@ SAMPLE_FIELDS = {
     "modeltype": "sampleType",
 }
 SEX_KEYS = {"sex", "patientsex"}
+# Age (ArrayExpress), Patient Age (CancerModels.org)
+AGE_KEYS = {"age", "patientage"}
+# "5 year", "10 days", "40 - 49", "0 - 23 months"; an ArrayExpress age without a unit is left out
+AGE_VALUE = re.compile(
+    r"(\d+(?:\.\d+)?)(?:\s*(?:-|to)\s*(\d+(?:\.\d+)?))?\s*(?:(year|month|week|day|hour)s?)?", re.IGNORECASE
+)
 EBI_TERMS_OF_USE = "https://www.ebi.ac.uk/about/terms-of-use/"
 # link Type -> URL of the linked record
 LINK_URLS = {
@@ -130,6 +136,19 @@ def _add_term(output, field, name):
     if any(term.get("name", "").casefold() == name.casefold() for term in output.get(field, [])):
         return
     output.setdefault(field, []).append({"@type": "DefinedTerm", "name": name})
+
+
+def _age(key, value):
+    """An age as (low, high, unit), or None; CancerModels.org bins ages without a unit in years ("40 - 49")."""
+    if not (match := AGE_VALUE.fullmatch(value)):
+        return None
+    low, high, unit = match.groups()
+    if not unit and key != "patientage":
+        return None
+    low, high = float(low), float(high or low)
+    if low > high:
+        return None
+    return low, high, f"{(unit or 'year').casefold()}s"
 
 
 def _fix_encoding(value):
@@ -251,6 +270,8 @@ def parse_nested(section, accno, output):
     """Files, experimental factors and sample characteristics at any depth of the study section."""
     element = {}
     sample_count = None
+    # unit -> [lowest, highest] age
+    ages = {}
     for subsection in _sections(section):
         for file in _items(subsection.get("files")):
             if path := file.get("path"):
@@ -289,6 +310,19 @@ def parse_nested(section, accno, output):
                     element["sex"] = list(dict.fromkeys(element.get("sex", []) + sexes))
             elif describes_samples and (field := SAMPLE_FIELDS.get(key)):
                 _add_term(element, field, value)
+            # Source Characteristics lists at most 15 values; its Characteristics Table rows can hold more
+            elif key in AGE_KEYS and (describes_samples or section_type == "characteristics table"):
+                if age := _age(key, value):
+                    low, high, unit = age
+                    bounds = ages.setdefault(unit, [low, high])
+                    bounds[:] = [min(bounds[0], low), max(bounds[1], high)]
+            elif section_type == "image acquisition" and key == "imaginginstrument":
+                _add_term(element, "instrument", value)
+
+    for unit, bounds in ages.items():
+        low, high = (int(n) if n.is_integer() else n for n in bounds)
+        amount = {"value": low} if low == high else {"minValue": low, "maxValue": high}
+        element.setdefault("developmentalStage", []).append({"@type": "QuantitativeValue", **amount, "unitText": unit})
 
     if element or sample_count:
         sample = {"@type": "SampleCollection"}
