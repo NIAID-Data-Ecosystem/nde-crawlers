@@ -210,6 +210,9 @@ def parse():
     for bid, record in iter_bacdive_records():
         general = record.get("General") or {}
         natc = record.get("Name and taxonomic classification") or {}
+        # BacDive's merged duplicates: empty but for the id
+        if not natc:
+            continue
         isolation_root = record.get("Isolation, sampling and environmental information") or {}
         sequence_info = record.get("Sequence information") or {}
         literature = record.get("Literature") or {}
