@@ -50,6 +50,29 @@ def harvest_urls(last_updated=None):
     ]
 
 
+def read_page(response):
+    """The parsed ListRecords answer. Raises unless it is a page of the list or noRecordsMatch."""
+    if response.status_code != 200:
+        raise RuntimeError(f"HTTP {response.status_code} from {response.url}")
+    response_dict = xmltodict.parse(response.text, dict_constructor=dict)
+    oai = response_dict.get("OAI-PMH")
+    if not isinstance(oai, dict):
+        raise RuntimeError(f"No OAI-PMH answer from {response.url}")
+    error = oai.get("error")
+    if error is not None:
+        if not (isinstance(error, dict) and error.get("@code") == "noRecordsMatch"):
+            raise RuntimeError(f"OAI-PMH error {error} from {response.url}")
+    elif "ListRecords" not in oai:
+        raise RuntimeError(f"No ListRecords in the answer from {response.url}")
+    return response_dict
+
+
+def resumption_token(response_dict):
+    """The resumption token, or None where the list ends: no token, an empty one, or noRecordsMatch."""
+    token = (response_dict["OAI-PMH"].get("ListRecords") or {}).get("resumptionToken")
+    return (token.get("#text") if isinstance(token, dict) else token) or None
+
+
 def oai_helper(last_updated=None):
     for url in harvest_urls(last_updated):
         logger.info("Fetching %s", url)
@@ -70,7 +93,7 @@ def oai_helper(last_updated=None):
         logger.info("Response status: %s", response.status_code)
 
         response_string = response.text
-        response_dict = xmltodict.parse(response_string, dict_constructor=dict)
+        response_dict = read_page(response)
 
         # Check if records exist
         try:
@@ -78,7 +101,7 @@ def oai_helper(last_updated=None):
         except (KeyError, TypeError):
             logger.info("Could not find records in response")
             logger.info(response_dict)
-            continue
+            records = []
 
         if not isinstance(records, list):
             records = [records]
@@ -102,9 +125,8 @@ def oai_helper(last_updated=None):
                 yield (identifier, json.dumps(doc))
         end = datetime.now()
         logger.info("Time taken to request and store response: %s", end - now)
-        try:
-            resumptionToken = response_dict["OAI-PMH"]["ListRecords"]["resumptionToken"]["#text"]
-        except (KeyError, TypeError):
+        resumptionToken = resumption_token(response_dict)
+        if not resumptionToken:
             logger.info("Could not find resumptionToken in response")
             logger.info(response_dict)
             continue
@@ -121,7 +143,7 @@ def oai_helper(last_updated=None):
                 logger.info("Response status: %s", response.status_code)
 
                 response_string = response.text
-                response_dict = xmltodict.parse(response_string, dict_constructor=dict)
+                response_dict = read_page(response)
 
                 try:
                     records = response_dict["OAI-PMH"]["ListRecords"]["record"]
@@ -129,14 +151,11 @@ def oai_helper(last_updated=None):
                     logger.info("Could not find records in response")
                     logger.info(response_dict)
                     logger.info("Checking if there is another page")
-                    try:
-                        resumptionToken = response_dict["OAI-PMH"]["ListRecords"]["resumptionToken"]["#text"]
+                    if resumptionToken := resumption_token(response_dict):
                         logger.info("Found resumptionToken: %s", resumptionToken)
                         continue
-                    except (KeyError, TypeError):
-                        logger.info("Could not find resumptionToken in response")
-                        logger.info(response_dict)
-                        break
+                    logger.info("Could not find resumptionToken in response")
+                    break
                 if not isinstance(records, list):
                     records = [records]
 
@@ -175,14 +194,13 @@ def oai_helper(last_updated=None):
                     logger.info("Sleeping for 1 second")
                     logger.info("Retrieved %s records", count)
 
-                try:
-                    logger.info("Getting resumptionToken...")
-                    resumptionToken = response_dict["OAI-PMH"]["ListRecords"]["resumptionToken"]["#text"]
-                    logger.info("Found resumptionToken: %s", resumptionToken)
-                except (KeyError, TypeError):
+                logger.info("Getting resumptionToken...")
+                resumptionToken = resumption_token(response_dict)
+                if not resumptionToken:
                     logger.info("Could not find resumptionToken in response")
                     logger.info(response_dict)
                     break
+                logger.info("Found resumptionToken: %s", resumptionToken)
 
             except StopIteration:
                 logger.info("Finished retrieving %s records", count)
