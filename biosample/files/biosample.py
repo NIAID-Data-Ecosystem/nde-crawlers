@@ -257,7 +257,7 @@ def get_all_addtype_records():
     handle.close()
 
     retmax = 10000
-    idlist = []
+    idlist = set()
     for retstart in range(0, total, retmax):
         handle = Entrez.esearch(
             db="biosample",
@@ -269,7 +269,7 @@ def get_all_addtype_records():
         )
         record = json.load(handle)
         handle.close()
-        idlist.extend(record["esearchresult"]["idlist"])
+        idlist.update(record["esearchresult"]["idlist"])
         logger.info(f"Fetched {min(retstart + retmax, total)} of {total} records")
     return idlist
 
