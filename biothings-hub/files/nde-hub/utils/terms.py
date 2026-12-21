@@ -232,6 +232,17 @@ def lookup_item(original_name, data_dict):
     return None
 
 
+def _lookup_for(entry, lookup_dict, species):
+    """The lookup term for an entry's name, unless the entry gives an identifier the term doesn't have."""
+    term = lookup_item(entry.get("name"), lookup_dict)
+    if not term or not entry.get("identifier"):
+        return term
+    if species:
+        given = _entry_taxon_id(entry)
+        return term if not given or given == normalize_taxon_id(term.get("identifier")) else None
+    return term if str(entry["identifier"]).strip() == str(term.get("identifier") or "").strip() else None
+
+
 # ---------------------------------------------------------------------------
 # Ontology lookups for health conditions
 # ---------------------------------------------------------------------------
@@ -588,7 +599,7 @@ def _scan_doc(doc, species_dict, unstandardized):
                 continue
             if should_filter_term(name, entry.get("identifier")):
                 continue
-            if lookup_item(name, species_dict):
+            if _lookup_for(entry, species_dict, species=True):
                 continue
 
             if key := name.lower().strip():
@@ -945,7 +956,7 @@ def _standardize_section(section, lookup_dict, is_species_section=False):
             logger.debug("Filtering out '%s' from species section", original_name)
             continue
 
-        new_obj = lookup_item(original_name, lookup_dict)
+        new_obj = _lookup_for(original_obj, lookup_dict, species=is_species_section)
         if not new_obj:
             new_section.append(original_obj)
             continue
