@@ -130,6 +130,9 @@ def parse():
                 urls.append("https://data.mendeley.com/public-api/datasets/" + relation[0].split("/")[-1])
 
         except StopIteration:
+            # Sickle also ends the list on a page with no records, no error and no token.
+            if records.oai_response.xml.find(".//" + sickle.oai_namespace + "ListRecords") is None:
+                raise RuntimeError(f"OAI-PMH page without ListRecords after {count - 1} records")
             logger.info("Finished Retrieving ids. Total ids: %s", count)
             # if StopIteration is raised, break from loop
             break
