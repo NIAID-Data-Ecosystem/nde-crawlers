@@ -410,6 +410,20 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
     fold_locations(output)
 
 
+def tidy_species(output):
+    """Drop the name-only species entries that name a taxon the record already gives with its id."""
+    entries = output.get("species")
+    entries = entries if isinstance(entries, list) else [entries] if entries else []
+    names = {entry["name"].strip().casefold() for entry in entries if entry.get("identifier") and entry.get("name")}
+    kept = [
+        entry
+        for entry in entries
+        if entry.get("identifier") or (entry.get("name") or "").strip().casefold() not in names
+    ]
+    if kept:
+        output["species"] = kept[0] if len(kept) == 1 else kept
+
+
 def build_record(uid, sample, id_list, sample_mapping, nde_mapping):
     """Build one NDE Sample document from an esummary record. Returns None without an accession."""
     if not sample.get("accession"):
@@ -475,6 +489,7 @@ def build_record(uid, sample, id_list, sample_mapping, nde_mapping):
     sample_dict = xmltodict.parse(xml_string) if xml_string else {}
     if sample_dict:
         parse_xml(sample_dict, output, sample_mapping, nde_mapping)
+    tidy_species(output)
     return output
 
 
