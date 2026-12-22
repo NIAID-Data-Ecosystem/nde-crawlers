@@ -2,7 +2,7 @@ import os.path
 
 import biothings
 import config
-from biothings.hub.dataload.dumper import DockerContainerDumper
+from hub.dataload.crawler_dumper import CrawlerDumper
 from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
@@ -13,7 +13,7 @@ from config import DATA_ARCHIVE_ROOT
 disable_warnings(InsecureRequestWarning)
 
 
-class BV_BRC_Dumper(DockerContainerDumper):
+class BV_BRC_Dumper(CrawlerDumper):
     SRC_NAME = "bv_brc"
     SRC_ROOT_FOLDER = os.path.join(DATA_ARCHIVE_ROOT, SRC_NAME)
     SCHEDULE = "0 8 * * 6"  # Every Saturday at 8:00 AM

@@ -2,13 +2,13 @@ import os.path
 
 import biothings
 import config
-from biothings.hub.dataload.dumper import KubernetesJobDumper
+from hub.dataload.crawler_dumper import CrawlerDumper
 
 biothings.config_for_app(config)
 from config import DATA_ARCHIVE_ROOT
 
 
-class VDJ_Dumper(KubernetesJobDumper):
+class VDJ_Dumper(CrawlerDumper):
     SRC_NAME = "vdj"
     SRC_ROOT_FOLDER = os.path.join(DATA_ARCHIVE_ROOT, SRC_NAME)
     SCHEDULE = "0 20 * * 6"  # Every Saturday at 8:00 PM

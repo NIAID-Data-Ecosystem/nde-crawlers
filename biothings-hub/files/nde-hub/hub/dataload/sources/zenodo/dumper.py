@@ -3,7 +3,7 @@ import os.path
 
 import biothings
 import config
-from biothings.hub.dataload.dumper import DockerContainerDumper
+from hub.dataload.crawler_dumper import CrawlerDumper
 from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
@@ -14,7 +14,7 @@ from config import DATA_ARCHIVE_ROOT
 disable_warnings(InsecureRequestWarning)
 
 
-class ZenodoDumper(DockerContainerDumper):
+class ZenodoDumper(CrawlerDumper):
     SRC_NAME = "zenodo"
     SRC_ROOT_FOLDER = os.path.join(DATA_ARCHIVE_ROOT, SRC_NAME)
     SCHEDULE = "0 17 1 1,4,7,10 *"  # 1st day of Jan, Apr, Jul, Oct at 17:00 UTC
