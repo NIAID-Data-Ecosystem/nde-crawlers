@@ -110,6 +110,8 @@ class TestSourceFiles:
             assert params["image"] == f"nde-crawlers-{src}-crawler"
             assert params["container_name"] == f"{src}_dumper"
         else:
+            assert parsed.netloc == world.config.KUBERNETES_CONNECTION
+            assert params["namespace"] == world.config.KUBERNETES_NAMESPACE
             assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template"
 
     @pytest.mark.parametrize("src", [s for s in crawler_sources() if s not in K8S_SOURCES])
@@ -118,3 +120,11 @@ class TestSourceFiles:
         world.config.DOCKER_CONNECTION = "made-up-docker-server"
         (url,) = source_class(world.load_source(src), src).SRC_URLS
         assert url.startswith("docker://made-up-docker-server?image=")
+
+    @pytest.mark.parametrize("src", sorted(K8S_SOURCES))
+    def test_a_k8s_source_takes_its_cluster_and_namespace_from_the_config(self, world, src):
+        """No file may hard-code the cluster or the namespace: made-up values must reach every URL."""
+        world.config.KUBERNETES_CONNECTION = "made-up-cluster"
+        world.config.KUBERNETES_NAMESPACE = "made-up-namespace"
+        (url,) = source_class(world.load_source(src), src).SRC_URLS
+        assert url.startswith("k8s://made-up-cluster?namespace=made-up-namespace&podtemplate=")

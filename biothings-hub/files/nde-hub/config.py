@@ -147,6 +147,14 @@ KUBERNETES_CONFIG = {
     "in-cluster": {"in_cluster": True},
 }
 
+# Cluster and namespace that run the crawlers of the k8s:// sources. KUBERNETES_CONNECTION is the name of an entry of
+# KUBERNETES_CONFIG; the namespace holds the PodTemplates of the crawlers. The dumpers put both in their connection
+# string as k8s://{KUBERNETES_CONNECTION}?namespace={KUBERNETES_NAMESPACE}&...
+# Override them in config_local.py. Not the same as KUBERNETES_HOST, a biothings setting that replaces the
+# connection of every Kubernetes dumper.
+KUBERNETES_CONNECTION = "in-cluster"
+KUBERNETES_NAMESPACE = "nde-hub-nonprod"
+
 # Allow to override any default settings with a config_local.py file
 try:
     from config_local import *  # noqa

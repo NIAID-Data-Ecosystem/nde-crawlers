@@ -61,7 +61,13 @@ def world(monkeypatch):
         DockerContainerDumper=FakeDockerContainerDumper,
         KubernetesJobDumper=FakeKubernetesJobDumper,
     )
-    config = _stub("config", DATA_ARCHIVE_ROOT="/archive", DOCKER_CONNECTION="su07")
+    config = _stub(
+        "config",
+        DATA_ARCHIVE_ROOT="/archive",
+        DOCKER_CONNECTION="su07",
+        KUBERNETES_CONNECTION="in-cluster",
+        KUBERNETES_NAMESPACE="nde-hub-nonprod",
+    )
     fakes = {
         "config": config,
         "biothings": _stub("biothings", config_for_app=lambda cfg: None),
