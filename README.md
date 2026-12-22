@@ -81,6 +81,40 @@ need to set `SRC_NAME` and `name` as class variables. Import your dumper and
 uploader in the newly created `__init__.py`. Re-build and re-start the
 `biothings-hub` container with your new image. Everything should be ready.
 
+### Choosing where a crawler runs
+
+A dumper that runs its crawler in a container subclasses `CrawlerDumper`
+(`biothings-hub/files/nde-hub/hub/dataload/crawler_dumper.py`) and keeps the connection string in `SRC_URLS`:
+
+```python
+class ARK_Dumper(CrawlerDumper):
+    SRC_NAME = "ark"
+    SRC_URLS = [
+        f"k8s://in-cluster?namespace=nde-hub-nonprod&podtemplate={SRC_NAME}-crawler-template&path=/data/{SRC_NAME}_crawled/data.ndjson"
+    ]
+```
+
+The scheme of the string picks the real dumper: `docker://` gives a `DockerContainerDumper`, `k8s://` a
+`KubernetesJobDumper`. A bad scheme fails when the Hub imports the source.
+
+To move a source to the other runtime, rewrite its string with the parameters of that runtime. Both read
+`/data/<source>_crawled/data.ndjson`:
+
+| | Docker | Kubernetes |
+|---|---|---|
+| Connection | `docker://su07` (`DOCKER_CONFIG`) | `k8s://in-cluster` (`KUBERNETES_CONFIG`) |
+| Runs the crawler | `image`, `tag`, `dump_command`, `container_name`, `volumes` | the PodTemplate named by `podtemplate`, in `namespace` |
+
+The PodTemplate comes from the `nde-crawler` chart in `biothings-infra` and is named `<source>-crawler-template`, with
+`_` written as `-` (`ncbi_sra` gives `ncbi-sra-crawler-template`). It has to carry what `dump_command` and `volumes` set
+on Docker. The parameters of each runtime are listed in the docstrings of `DockerContainerDumper` and
+`KubernetesJobDumper` in `biothings.hub.dataload.dumper`.
+
+`KubernetesJobDumper` is imported only when a `k8s://` source is defined, so `docker://` sources keep working with a
+biothings release that does not have it yet.
+
+Run the tests with `pytest biothings-hub/tests`. They need nothing but pytest.
+
 ## Current Issues
 1. Due to the data transformation being incomplete. While data can be dumped and
 uploaded in the Hub, it cannot be indexed to Elasticsearch as it conflicts with
