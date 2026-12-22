@@ -43,6 +43,9 @@ ORGANISM_TAXA = {
     "sars-related coronavirus 2": "2697049",
 }
 
+# "Organism:" values that name no organism. MPN is the compound NR-4016.
+NOT_ORGANISMS = {"chemical", "mpn"}
+
 
 def species_term(name):
     """DefinedTerm for an "Organism:" or "Taxonomy:" name, with its taxon id when ORGANISM_TAXA has one."""
@@ -50,6 +53,11 @@ def species_term(name):
     if taxon_id := ORGANISM_TAXA.get(name.strip().casefold()):
         term["identifier"] = taxon_id
     return term
+
+
+def is_chemical(organism, title):
+    """True when "Organism:" holds a compound: BEI titles these "Chemical, Maraviroc" or "Ritonavir, Chemical"."""
+    return organism.strip().casefold() in NOT_ORGANISMS or title.strip().casefold().endswith(", chemical")
 
 
 def storage_temperature(text):
@@ -109,7 +117,7 @@ class BeiItemProcessorPipeline:
                 {"@type": "CreativeWork", "identifier": accession, "url": url} for url, accession in links.items()
             ]
 
-        if name := item.get("Organism:"):
+        if (name := item.get("Organism:")) and not is_chemical(name, item.get("title", "")):
             insert_value(output, "species", species_term(name))
 
         # Page title is the catalog number followed by the product title.
