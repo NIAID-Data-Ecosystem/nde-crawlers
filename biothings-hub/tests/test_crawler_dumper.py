@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
@@ -78,13 +79,11 @@ class TestOlderBiothings:
 
 
 SOURCES_DIR = Path(__file__).resolve().parents[1] / "files" / "nde-hub" / "hub" / "dataload" / "sources"
+DOCKER_HEADER = "# Previous Docker setup (DockerContainerDumper):"
 
 
 def crawler_sources():
     return sorted(p.parent.name for p in SOURCES_DIR.glob("*/dumper.py") if "crawler_dumper" in p.read_text())
-
-
-K8S_SOURCES = {"ark", "vdj"}  # their dumper files have a k8s:// string, all the others a docker:// one
 
 
 def source_class(module, src):
@@ -92,39 +91,51 @@ def source_class(module, src):
     return cls
 
 
+def commented_docker_url(src, namespace):
+    """Evaluate the commented-out Docker string of a source, the way it reads once uncommented."""
+    lines = (SOURCES_DIR / src / "dumper.py").read_text().splitlines()
+    (header,) = [i for i, line in enumerate(lines) if line.strip() == DOCKER_HEADER]
+    code = []
+    for line in lines[header + 1 :]:
+        if not line.strip().startswith("# "):
+            break
+        code.append(line.strip()[2:])
+    return eval("(" + "\n".join(code) + ")", {"json": json, "SRC_NAME": src, **namespace})
+
+
 class TestSourceFiles:
     def test_the_sources_were_found(self):
-        assert K8S_SOURCES <= set(crawler_sources()) and len(crawler_sources()) >= 50
+        assert {"ark", "vdj"} <= set(crawler_sources()) and len(crawler_sources()) >= 50
 
     @pytest.mark.parametrize("src", crawler_sources())
-    def test_a_source_dumper_gets_the_base_of_its_url(self, world, src):
+    def test_a_source_runs_its_crawler_on_kubernetes(self, world, src):
         cls = source_class(world.load_source(src), src)
         (url,) = cls.SRC_URLS
         parsed = urlparse(url)
         params = dict(parse_qsl(parsed.query))
-        assert parsed.scheme == ("k8s" if src in K8S_SOURCES else "docker")
-        assert cls.__bases__ == ({"docker": world.docker, "k8s": world.k8s}[parsed.scheme],)
+        assert parsed.scheme == "k8s"
+        assert cls.__bases__ == (world.k8s,)
+        assert parsed.netloc == world.config.KUBERNETES_CONNECTION
+        assert params["namespace"] == world.config.KUBERNETES_NAMESPACE
+        assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template"
         assert params["path"] == f"/data/{src}_crawled/data.ndjson"
-        if parsed.scheme == "docker":
-            assert parsed.netloc == world.config.DOCKER_CONNECTION
-            assert params["image"] == f"nde-crawlers-{src}-crawler"
-            assert params["container_name"] == f"{src}_dumper"
-        else:
-            assert parsed.netloc == world.config.KUBERNETES_CONNECTION
-            assert params["namespace"] == world.config.KUBERNETES_NAMESPACE
-            assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template"
 
-    @pytest.mark.parametrize("src", [s for s in crawler_sources() if s not in K8S_SOURCES])
-    def test_a_docker_source_takes_its_server_from_DOCKER_CONNECTION(self, world, src):
-        """No file may hard-code the Docker server: a made-up connection name must reach every URL."""
-        world.config.DOCKER_CONNECTION = "made-up-docker-server"
-        (url,) = source_class(world.load_source(src), src).SRC_URLS
-        assert url.startswith("docker://made-up-docker-server?image=")
-
-    @pytest.mark.parametrize("src", sorted(K8S_SOURCES))
-    def test_a_k8s_source_takes_its_cluster_and_namespace_from_the_config(self, world, src):
+    @pytest.mark.parametrize("src", crawler_sources())
+    def test_a_source_takes_its_cluster_and_namespace_from_the_config(self, world, src):
         """No file may hard-code the cluster or the namespace: made-up values must reach every URL."""
         world.config.KUBERNETES_CONNECTION = "made-up-cluster"
         world.config.KUBERNETES_NAMESPACE = "made-up-namespace"
         (url,) = source_class(world.load_source(src), src).SRC_URLS
         assert url.startswith("k8s://made-up-cluster?namespace=made-up-namespace&podtemplate=")
+
+    @pytest.mark.parametrize("src", crawler_sources())
+    def test_the_docker_setup_is_kept_as_a_comment_that_names_no_server(self, world, src):
+        cls = source_class(world.load_source(src), src)
+        assert "su07" not in (SOURCES_DIR / src / "dumper.py").read_text()
+        namespace = {"DOCKER_CONNECTION": "made-up-docker-server", "VOLUMES": vars(cls).get("VOLUMES")}
+        url = urlparse(commented_docker_url(src, namespace))
+        params = dict(parse_qsl(url.query))
+        assert (url.scheme, url.netloc) == ("docker", "made-up-docker-server")
+        assert params["image"] == f"nde-crawlers-{src}-crawler"
+        assert params["container_name"] == f"{src}_dumper"
+        assert params["path"] == f"/data/{src}_crawled/data.ndjson"

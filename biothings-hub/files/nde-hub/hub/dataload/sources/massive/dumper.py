@@ -8,7 +8,7 @@ from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
 biothings.config_for_app(config)
-from config import DATA_ARCHIVE_ROOT, DOCKER_CONNECTION
+from config import DATA_ARCHIVE_ROOT, KUBERNETES_CONNECTION, KUBERNETES_NAMESPACE
 
 # Disable InsecureRequestWarning: Unverified HTTPS request is being made to host
 disable_warnings(InsecureRequestWarning)
@@ -21,7 +21,10 @@ class MassiveDumper(CrawlerDumper):
     UNCOMPRESS = True
     # Keep the crawler's SQL and dataset-page caches on the host. In the container's own
     # volume they are deleted with the container after every successful dump.
+    # Docker setup only (see SRC_URLS): on Kubernetes the PodTemplate declares the volumes.
     VOLUMES = {"/opt/nde/cache": {"bind": "/cache", "mode": "rw"}}
     SRC_URLS = [
-        f'docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&keep_container=false&volumes={json.dumps(VOLUMES)}'
+        f"k8s://{KUBERNETES_CONNECTION}?namespace={KUBERNETES_NAMESPACE}&podtemplate={SRC_NAME}-crawler-template&path=/data/{SRC_NAME}_crawled/data.ndjson"
+        # Previous Docker setup (DockerContainerDumper):
+        # f'docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&keep_container=false&volumes={json.dumps(VOLUMES)}'
     ]
