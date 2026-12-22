@@ -135,6 +135,12 @@ MDC_GOOGLE_CREDENTIALS = None
 GOOGLE_SERVICE_ACCOUNT_FILE = None
 LOOKUP_SPREADSHEETS = {}
 
+# Docker server that runs the crawlers of the docker:// sources: the name of an entry of DOCKER_CONFIG, which
+# config_local.py defines. The dumpers put it in their connection string as docker://{DOCKER_CONNECTION}?...
+# Set it to "localhost" in config_local.py to run the crawlers on the Docker of the machine of the Hub.
+# Not the same as DOCKER_HOST, a biothings setting that replaces the connection of every Docker dumper.
+DOCKER_CONNECTION = "su07"
+
 # Used by KubernetesJobDumper. The Hub runs in the same cluster as the crawlers,
 # so it authenticates with its pod ServiceAccount; no kubeconfig needed.
 KUBERNETES_CONFIG = {

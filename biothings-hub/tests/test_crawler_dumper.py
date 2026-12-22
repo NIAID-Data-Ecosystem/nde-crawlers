@@ -84,21 +84,37 @@ def crawler_sources():
     return sorted(p.parent.name for p in SOURCES_DIR.glob("*/dumper.py") if "crawler_dumper" in p.read_text())
 
 
+K8S_SOURCES = {"ark", "vdj"}  # their dumper files have a k8s:// string, all the others a docker:// one
+
+
+def source_class(module, src):
+    (cls,) = [v for v in vars(module).values() if isinstance(v, type) and getattr(v, "SRC_NAME", None) == src]
+    return cls
+
+
 class TestSourceFiles:
     def test_the_sources_were_found(self):
-        assert {"ark", "vdj"} <= set(crawler_sources()) and len(crawler_sources()) >= 50
+        assert K8S_SOURCES <= set(crawler_sources()) and len(crawler_sources()) >= 50
 
     @pytest.mark.parametrize("src", crawler_sources())
     def test_a_source_dumper_gets_the_base_of_its_url(self, world, src):
-        module = world.load_source(src)
-        (cls,) = [v for v in vars(module).values() if isinstance(v, type) and getattr(v, "SRC_NAME", None) == src]
+        cls = source_class(world.load_source(src), src)
         (url,) = cls.SRC_URLS
         parsed = urlparse(url)
         params = dict(parse_qsl(parsed.query))
+        assert parsed.scheme == ("k8s" if src in K8S_SOURCES else "docker")
         assert cls.__bases__ == ({"docker": world.docker, "k8s": world.k8s}[parsed.scheme],)
         assert params["path"] == f"/data/{src}_crawled/data.ndjson"
         if parsed.scheme == "docker":
+            assert parsed.netloc == world.config.DOCKER_CONNECTION
             assert params["image"] == f"nde-crawlers-{src}-crawler"
             assert params["container_name"] == f"{src}_dumper"
         else:
             assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template"
+
+    @pytest.mark.parametrize("src", [s for s in crawler_sources() if s not in K8S_SOURCES])
+    def test_a_docker_source_takes_its_server_from_DOCKER_CONNECTION(self, world, src):
+        """No file may hard-code the Docker server: a made-up connection name must reach every URL."""
+        world.config.DOCKER_CONNECTION = "made-up-docker-server"
+        (url,) = source_class(world.load_source(src), src).SRC_URLS
+        assert url.startswith("docker://made-up-docker-server?image=")

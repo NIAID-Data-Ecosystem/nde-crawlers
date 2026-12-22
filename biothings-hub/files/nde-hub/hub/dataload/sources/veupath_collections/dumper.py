@@ -7,7 +7,7 @@ from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
 biothings.config_for_app(config)
-from config import DATA_ARCHIVE_ROOT
+from config import DATA_ARCHIVE_ROOT, DOCKER_CONNECTION
 
 # Disable InsecureRequestWarning: Unverified HTTPS request is being made to host
 disable_warnings(InsecureRequestWarning)
@@ -20,5 +20,5 @@ class VEuPathCollections_Dumper(CrawlerDumper):
     UNCOMPRESS = True
 
     SRC_URLS = [
-        f'docker://su07?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&keep_container=false'
+        f'docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&keep_container=false'
     ]

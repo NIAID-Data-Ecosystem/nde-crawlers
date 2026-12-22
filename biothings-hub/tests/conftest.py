@@ -27,9 +27,10 @@ class FakeKubernetesJobDumper:
 class World:
     """What a test gets: the loaded module, the fake biothings dumper module and the fake base classes."""
 
-    def __init__(self, module, dumper_module):
+    def __init__(self, module, dumper_module, config):
         self.module = module
         self.dumper_module = dumper_module
+        self.config = config
         self.docker = FakeDockerContainerDumper
         self.k8s = FakeKubernetesJobDumper
 
@@ -60,8 +61,9 @@ def world(monkeypatch):
         DockerContainerDumper=FakeDockerContainerDumper,
         KubernetesJobDumper=FakeKubernetesJobDumper,
     )
+    config = _stub("config", DATA_ARCHIVE_ROOT="/archive", DOCKER_CONNECTION="su07")
     fakes = {
-        "config": _stub("config", DATA_ARCHIVE_ROOT="/archive"),
+        "config": config,
         "biothings": _stub("biothings", config_for_app=lambda cfg: None),
         "biothings.hub": _stub("biothings.hub"),
         "biothings.hub.dataload": _stub("biothings.hub.dataload"),
@@ -76,6 +78,6 @@ def world(monkeypatch):
 
     for name in own_modules():
         monkeypatch.delitem(sys.modules, name)
-    yield World(importlib.import_module("hub.dataload.crawler_dumper"), dumper_module)
+    yield World(importlib.import_module("hub.dataload.crawler_dumper"), dumper_module, config)
     for name in own_modules():
         del sys.modules[name]
