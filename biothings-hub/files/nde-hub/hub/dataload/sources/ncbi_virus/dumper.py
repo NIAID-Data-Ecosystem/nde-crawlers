@@ -3,12 +3,12 @@ import os.path
 
 import biothings
 import config
-from hub.dataload.crawler_dumper import CrawlerDumper
+from hub.dataload.crawler_dumper import CrawlerDumper, kubernetes_crawler_url
 from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
 biothings.config_for_app(config)
-from config import DATA_ARCHIVE_ROOT, KUBERNETES_CONNECTION, KUBERNETES_NAMESPACE
+from config import DATA_ARCHIVE_ROOT
 
 disable_warnings(InsecureRequestWarning)
 
@@ -21,8 +21,7 @@ class NCBI_VIRUS_Dumper(CrawlerDumper):
     # Docker setup only (see SRC_URLS): on Kubernetes the PodTemplate declares the volumes.
     VOLUMES = {"/opt/nde/cache": {"bind": "/cache", "mode": "rw"}}
     SRC_URLS = [
-        # A Kubernetes name cannot contain "_": the PodTemplate is named after the source with "-".
-        f"k8s://{KUBERNETES_CONNECTION}?namespace={KUBERNETES_NAMESPACE}&podtemplate=ncbi-virus-crawler-template&path=/data/{SRC_NAME}_crawled/data.ndjson"
+        kubernetes_crawler_url(SRC_NAME)
         # Previous Docker setup (DockerContainerDumper):
         # f"docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest"
         # f"&path=/data/{SRC_NAME}_crawled/data.ndjson"

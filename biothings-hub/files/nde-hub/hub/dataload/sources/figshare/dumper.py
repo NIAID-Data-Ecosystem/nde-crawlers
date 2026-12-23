@@ -3,12 +3,12 @@ import os.path
 
 import biothings
 import config
-from hub.dataload.crawler_dumper import CrawlerDumper
+from hub.dataload.crawler_dumper import CrawlerDumper, kubernetes_crawler_url
 from urllib3 import disable_warnings
 from urllib3.exceptions import InsecureRequestWarning
 
 biothings.config_for_app(config)
-from config import DATA_ARCHIVE_ROOT, KUBERNETES_CONNECTION, KUBERNETES_NAMESPACE
+from config import DATA_ARCHIVE_ROOT
 
 # Disable InsecureRequestWarning: Unverified HTTPS request is being made to host
 disable_warnings(InsecureRequestWarning)
@@ -22,7 +22,7 @@ class FigshareDumper(CrawlerDumper):
     # Docker setup only (see SRC_URLS): on Kubernetes the PodTemplate declares the volumes.
     VOLUMES = {"/opt/nde/cache": {"bind": "/cache", "mode": "rw"}}
     SRC_URLS = [
-        f"k8s://{KUBERNETES_CONNECTION}?namespace={KUBERNETES_NAMESPACE}&podtemplate={SRC_NAME}-crawler-template&path=/data/{SRC_NAME}_crawled/data.ndjson"
+        kubernetes_crawler_url(SRC_NAME)
         # Previous Docker setup (DockerContainerDumper):
         # f'docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&volumes={json.dumps(VOLUMES)}'
     ]

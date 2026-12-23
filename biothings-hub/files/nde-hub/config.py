@@ -116,6 +116,12 @@ USE_RELOADER = True  # so no need to restart hub when a datasource has changed
 
 MAX_QUEUED_JOBS = 1
 
+# Image of the crawlers of the k8s:// sources: one repository holds every crawler, tagged <SRC_NAME>-<tag>. On EKS the
+# nde-hub chart of biothings-infra sets both variables, with the tag of the nde-crawlers commit the Hub runs. Left
+# empty, a source runs whatever image and command its PodTemplate names (see KUBERNETES_CONFIG below).
+CRAWLER_IMAGE_REPOSITORY = os.environ.get("CRAWLER_IMAGE_REPOSITORY", "")
+CRAWLER_IMAGE_TAG = os.environ.get("CRAWLER_IMAGE_TAG", "")
+
 
 # cleanup config namespace
 del os, urllib, setup_default_log, mongo_host, mongo_parsed
@@ -154,6 +160,10 @@ KUBERNETES_CONFIG = {
 # connection of every Kubernetes dumper.
 KUBERNETES_CONNECTION = "in-cluster"
 KUBERNETES_NAMESPACE = "nde-hub-nonprod"
+
+# PodTemplate shared by every crawler (nde-crawler chart of biothings-infra). A source with its own settings there
+# gets its own PodTemplate, <SRC_NAME>-crawler-template with "_" written as "-", which is tried first.
+CRAWLER_POD_TEMPLATE = "nde-crawler-template"
 
 # Allow to override any default settings with a config_local.py file
 try:

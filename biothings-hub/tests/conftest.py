@@ -67,6 +67,9 @@ def world(monkeypatch):
         DOCKER_CONNECTION="su07",
         KUBERNETES_CONNECTION="in-cluster",
         KUBERNETES_NAMESPACE="nde-hub-nonprod",
+        CRAWLER_IMAGE_REPOSITORY="123.dkr.ecr.us-east-2.amazonaws.com/biothings/nde-crawlers",
+        CRAWLER_IMAGE_TAG="abc1234",
+        CRAWLER_POD_TEMPLATE="nde-crawler-template",
     )
     fakes = {
         "config": config,

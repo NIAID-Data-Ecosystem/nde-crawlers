@@ -63,6 +63,39 @@ class TestBaseSelection:
             world.module.CrawlerDumper()
 
 
+class TestKubernetesCrawlerUrl:
+    def params(self, url):
+        return dict(parse_qsl(urlparse(url).query))
+
+    def test_the_source_own_pod_template_comes_before_the_shared_one(self, world):
+        url = world.module.kubernetes_crawler_url("ncbi_sra")
+        assert self.params(url)["podtemplate"] == "ncbi-sra-crawler-template,nde-crawler-template"
+
+    def test_the_source_runs_its_own_image_at_the_configured_tag(self, world):
+        params = self.params(world.module.kubernetes_crawler_url("ncbi_sra"))
+        assert params["image"] == world.config.CRAWLER_IMAGE_REPOSITORY
+        assert params["tag"] == "ncbi_sra-abc1234"
+
+    def test_the_command_is_a_json_list(self, world):
+        params = self.params(world.module.kubernetes_crawler_url("bei", command=world.module.SPIDER_COMMAND))
+        assert json.loads(params["command"]) == ["/home/biothings/venv/bin/scrapy", "runspider", "spider.py"]
+        params = self.params(world.module.kubernetes_crawler_url("ark"))
+        assert json.loads(params["command"]) == ["/home/biothings/venv/bin/python3.10", "ndjson.py"]
+
+    @pytest.mark.parametrize("unset", ["CRAWLER_IMAGE_REPOSITORY", "CRAWLER_IMAGE_TAG"])
+    def test_without_an_image_the_pod_template_sets_image_and_command(self, world, unset):
+        setattr(world.config, unset, "")
+        params = self.params(world.module.kubernetes_crawler_url("ark"))
+        assert not {"image", "tag", "command"} & set(params)
+        assert params["podtemplate"] == "ark-crawler-template,nde-crawler-template"
+
+    def test_the_url_keeps_the_cluster_namespace_and_path(self, world):
+        url = urlparse(world.module.kubernetes_crawler_url("ark"))
+        assert (url.scheme, url.netloc) == ("k8s", "in-cluster")
+        assert self.params(url.geturl())["namespace"] == "nde-hub-nonprod"
+        assert self.params(url.geturl())["path"] == "/data/ark_crawled/data.ndjson"
+
+
 class TestOlderBiothings:
     """su11 pins a biothings release that has no KubernetesJobDumper."""
 
@@ -117,8 +150,24 @@ class TestSourceFiles:
         assert cls.__bases__ == (world.k8s,)
         assert parsed.netloc == world.config.KUBERNETES_CONNECTION
         assert params["namespace"] == world.config.KUBERNETES_NAMESPACE
-        assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template"
+        assert params["podtemplate"] == f"{src.replace('_', '-')}-crawler-template,nde-crawler-template"
         assert params["path"] == f"/data/{src}_crawled/data.ndjson"
+        assert params["image"] == world.config.CRAWLER_IMAGE_REPOSITORY
+        assert params["tag"] == f"{src}-{world.config.CRAWLER_IMAGE_TAG}"
+
+    @pytest.mark.parametrize("src", crawler_sources())
+    def test_a_source_runs_the_program_its_docker_setup_ran(self, world, src):
+        """run-spider.sh runs scrapy, run-api-crawler.sh runs ndjson.py: the Kubernetes command must match."""
+        cls = source_class(world.load_source(src), src)
+        (url,) = cls.SRC_URLS
+        command = json.loads(dict(parse_qsl(urlparse(url).query))["command"])
+        namespace = {"DOCKER_CONNECTION": "x", "VOLUMES": vars(cls).get("VOLUMES")}
+        docker_command = dict(parse_qsl(urlparse(commented_docker_url(src, namespace)).query))["dump_command"]
+        expected = {
+            '"/home/biothings/run-spider.sh"': world.module.SPIDER_COMMAND,
+            '"/home/biothings/run-api-crawler.sh"': world.module.API_COMMAND,
+        }[docker_command]
+        assert command == expected
 
     @pytest.mark.parametrize("src", crawler_sources())
     def test_a_source_takes_its_cluster_and_namespace_from_the_config(self, world, src):
@@ -127,6 +176,14 @@ class TestSourceFiles:
         world.config.KUBERNETES_NAMESPACE = "made-up-namespace"
         (url,) = source_class(world.load_source(src), src).SRC_URLS
         assert url.startswith("k8s://made-up-cluster?namespace=made-up-namespace&podtemplate=")
+
+    @pytest.mark.parametrize("src", crawler_sources())
+    def test_a_source_takes_its_image_from_the_config(self, world, src):
+        world.config.CRAWLER_IMAGE_REPOSITORY = "made-up-registry/crawlers"
+        world.config.CRAWLER_IMAGE_TAG = "made-up-tag"
+        (url,) = source_class(world.load_source(src), src).SRC_URLS
+        params = dict(parse_qsl(urlparse(url).query))
+        assert (params["image"], params["tag"]) == ("made-up-registry/crawlers", f"{src}-made-up-tag")
 
     @pytest.mark.parametrize("src", crawler_sources())
     def test_the_docker_setup_is_kept_as_a_comment_that_names_no_server(self, world, src):

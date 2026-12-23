@@ -19,13 +19,53 @@ DockerContainerDumper and KubernetesJobDumper in biothings.hub.dataload.dumper l
 
 The runtime class is imported only when a source of that scheme is defined. A biothings release that predates
 KubernetesJobDumper still runs every docker:// source.
+
+A Kubernetes source builds its string with `kubernetes_crawler_url`, which needs nothing per source outside this repo:
+
+    SRC_URLS = [kubernetes_crawler_url(SRC_NAME)]                         # crawler run by ndjson.py
+    SRC_URLS = [kubernetes_crawler_url(SRC_NAME, command=SPIDER_COMMAND)]  # scrapy crawler run by spider.py
+
+The Job runs the source's own image, CRAWLER_IMAGE_REPOSITORY:<SRC_NAME>-CRAWLER_IMAGE_TAG, from the PodTemplate
+<SRC_NAME>-crawler-template if the cluster has one, otherwise from the shared CRAWLER_POD_TEMPLATE.
 """
 
 import importlib
+import json
 from urllib.parse import urlparse
 
 # URL scheme -> name of the dumper class in biothings.hub.dataload.dumper that runs the crawler.
 RUNTIMES = {"docker": "DockerContainerDumper", "k8s": "KubernetesJobDumper"}
+
+# What runs a crawler in its image: the same programs as run-api-crawler.sh and run-spider.sh, which the Docker setup
+# execs. Those wrappers exist for a long-running cron container (a lock, su to biothings, output sent to PID 1); a
+# Kubernetes Job runs the crawler as its only process, so it runs the program itself.
+API_COMMAND = ["/home/biothings/venv/bin/python3.10", "ndjson.py"]
+SPIDER_COMMAND = ["/home/biothings/venv/bin/scrapy", "runspider", "spider.py"]
+
+
+def kubernetes_name(src_name):
+    """Return SRC_NAME as Kubernetes writes it in object names: "_" is not allowed there (ncbi_sra -> ncbi-sra)."""
+    return src_name.lower().replace("_", "-")
+
+
+def kubernetes_crawler_url(src_name, command=API_COMMAND):
+    """
+    Return the k8s:// string of a source whose crawler runs on Kubernetes.
+
+    The cluster, namespace, image and shared PodTemplate come from config.py, so no source names them. The source's
+    own PodTemplate is listed first: KubernetesJobDumper uses the first that exists, so a source gets its own settings
+    once the cluster has a <source>-crawler-template, and the shared one until then.
+    """
+    import config
+
+    templates = f"{kubernetes_name(src_name)}-crawler-template,{config.CRAWLER_POD_TEMPLATE}"
+    url = f"k8s://{config.KUBERNETES_CONNECTION}?namespace={config.KUBERNETES_NAMESPACE}&podtemplate={templates}"
+    if config.CRAWLER_IMAGE_REPOSITORY and config.CRAWLER_IMAGE_TAG:
+        url += (
+            f"&image={config.CRAWLER_IMAGE_REPOSITORY}&tag={src_name}-{config.CRAWLER_IMAGE_TAG}"
+            f"&command={json.dumps(command, separators=(',', ':'))}"
+        )
+    return url + f"&path=/data/{src_name}_crawled/data.ndjson"
 
 
 def _runtime_base(name, urls):
