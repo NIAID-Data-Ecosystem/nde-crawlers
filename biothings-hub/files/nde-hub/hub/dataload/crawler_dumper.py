@@ -24,6 +24,7 @@ A Kubernetes source builds its string with `kubernetes_crawler_url`, which needs
 
     SRC_URLS = [kubernetes_crawler_url(SRC_NAME)]                         # crawler run by ndjson.py
     SRC_URLS = [kubernetes_crawler_url(SRC_NAME, command=SPIDER_COMMAND)]  # scrapy crawler run by spider.py
+    SRC_URLS = [kubernetes_crawler_url(SRC_NAME, memory="4Gi")]            # crawler that needs more memory
 
 The Job runs the source's own image, CRAWLER_IMAGE_REPOSITORY:<SRC_NAME>-CRAWLER_IMAGE_TAG, from the PodTemplate
 <SRC_NAME>-crawler-template if the cluster has one, otherwise from the shared CRAWLER_POD_TEMPLATE.
@@ -48,13 +49,16 @@ def kubernetes_name(src_name):
     return src_name.lower().replace("_", "-")
 
 
-def kubernetes_crawler_url(src_name, command=API_COMMAND):
+def kubernetes_crawler_url(src_name, command=API_COMMAND, memory=None):
     """
     Return the k8s:// string of a source whose crawler runs on Kubernetes.
 
     The cluster, namespace, image and shared PodTemplate come from config.py, so no source names them. The source's
     own PodTemplate is listed first: KubernetesJobDumper uses the first that exists, so a source gets its own settings
     once the cluster has a <source>-crawler-template, and the shared one until then.
+
+    `memory`, like "4Gi" or "512Mi", is reserved for the crawl and is also its limit. It replaces the memory of the
+    PodTemplate. Without it, the crawl gets what the PodTemplate says.
     """
     import config
 
@@ -65,6 +69,8 @@ def kubernetes_crawler_url(src_name, command=API_COMMAND):
             f"&image={config.CRAWLER_IMAGE_REPOSITORY}&tag={src_name}-{config.CRAWLER_IMAGE_TAG}"
             f"&command={json.dumps(command, separators=(',', ':'))}"
         )
+    if memory:
+        url += f"&memory={memory}"
     return url + f"&path=/data/{src_name}_crawled/data.ndjson"
 
 

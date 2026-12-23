@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
@@ -88,6 +89,12 @@ class TestKubernetesCrawlerUrl:
         params = self.params(world.module.kubernetes_crawler_url("ark"))
         assert not {"image", "tag", "command"} & set(params)
         assert params["podtemplate"] == "ark-crawler-template,nde-crawler-template"
+
+    @pytest.mark.parametrize("repository", ["made-up-registry/crawlers", ""])
+    def test_the_memory_is_in_the_url_only_when_set(self, world, repository):
+        world.config.CRAWLER_IMAGE_REPOSITORY = repository
+        assert self.params(world.module.kubernetes_crawler_url("ark", memory="4Gi"))["memory"] == "4Gi"
+        assert "memory" not in self.params(world.module.kubernetes_crawler_url("ark"))
 
     def test_the_url_keeps_the_cluster_namespace_and_path(self, world):
         url = urlparse(world.module.kubernetes_crawler_url("ark"))
@@ -184,6 +191,17 @@ class TestSourceFiles:
         (url,) = source_class(world.load_source(src), src).SRC_URLS
         params = dict(parse_qsl(urlparse(url).query))
         assert (params["image"], params["tag"]) == ("made-up-registry/crawlers", f"{src}-made-up-tag")
+
+    def test_mendeley_reserves_more_memory_than_the_shared_pod_template(self, world):
+        (url,) = source_class(world.load_source("mendeley"), "mendeley").SRC_URLS
+        assert dict(parse_qsl(urlparse(url).query))["memory"] == "4Gi"
+
+    @pytest.mark.parametrize("src", crawler_sources())
+    def test_a_memory_is_written_as_the_dumper_accepts_it(self, world, src):
+        """KubernetesJobDumper takes a whole number of Mi or Gi. A wrong value fails here, not at the next dump."""
+        (url,) = source_class(world.load_source(src), src).SRC_URLS
+        memory = dict(parse_qsl(urlparse(url).query)).get("memory")
+        assert memory is None or re.fullmatch(r"[1-9][0-9]*(Mi|Gi)", memory)
 
     @pytest.mark.parametrize("src", crawler_sources())
     def test_the_docker_setup_is_kept_as_a_comment_that_names_no_server(self, world, src):

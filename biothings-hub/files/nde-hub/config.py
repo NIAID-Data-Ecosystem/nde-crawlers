@@ -116,6 +116,10 @@ USE_RELOADER = True  # so no need to restart hub when a datasource has changed
 
 MAX_QUEUED_JOBS = 1
 
+# True: the Hub registers no dumper schedule, so a dump only starts when someone asks for it. For test Hubs, which
+# would otherwise start most crawlers every Saturday. The nde-hub chart of biothings-infra sets the variable.
+SKIP_DUMPER_SCHEDULE = os.environ.get("SKIP_DUMPER_SCHEDULE", "").lower() == "true"
+
 # Image of the crawlers of the k8s:// sources: one repository holds every crawler, tagged <SRC_NAME>-<tag>. On EKS the
 # nde-hub chart of biothings-infra sets both variables, with the tag of the nde-crawlers commit the Hub runs. Left
 # empty, a source runs whatever image and command its PodTemplate names (see KUBERNETES_CONFIG below).

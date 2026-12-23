@@ -38,6 +38,9 @@ _STANDARDIZED_FLAGS = ("curatedBy", "fromPMID", "fromEXTRACT")
 
 _TAXID_RE = re.compile(r"^\d+$")
 
+# text2term's ontology caches, in the working directory. The nde-hub chart of biothings-infra mounts a volume here.
+_ONTOLOGY_CACHE_DIR = "cache"
+
 # Place names commonly mistaken for organisms.
 DROP_LIST_TERMS = {
     "sonoma": {"id": "1535511"},
@@ -528,11 +531,15 @@ def _resolve_via_text2term(names, resolved):
     """Map names to ncbitaxon with text2term, then resolve the hits via UniProt."""
     import text2term
 
-    if not os.path.exists("cache/ncbitaxon"):
+    # Name the folder in every call: text2term's own default is ".cache", so a check of another path rebuilds the
+    # cache each time. The pickle is all map_terms reads; the folder alone can be left by a build that was killed.
+    if not os.path.exists(os.path.join(_ONTOLOGY_CACHE_DIR, "ncbitaxon", "ncbitaxon-term-details.pickle")):
         logger.info("Building text2term ncbitaxon ontology cache...")
-        text2term.cache_ontology("https://purl.obolibrary.org/obo/ncbitaxon.owl", "ncbitaxon")
+        text2term.cache_ontology(
+            "https://purl.obolibrary.org/obo/ncbitaxon.owl", "ncbitaxon", cache_folder=_ONTOLOGY_CACHE_DIR
+        )
 
-    results = text2term.map_terms(names, "ncbitaxon", use_cache=True)
+    results = text2term.map_terms(names, "ncbitaxon", use_cache=True, cache_folder=_ONTOLOGY_CACHE_DIR)
     # When text2term maps nothing it returns a frame without columns, which sort_values can't sort.
     rows = []
     if not results.empty:

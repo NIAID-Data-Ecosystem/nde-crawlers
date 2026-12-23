@@ -19,7 +19,8 @@ class MendeleyDumper(CrawlerDumper):
     SCHEDULE = "0 16 * * 6"  # Every Saturday at 4:00 PM
     UNCOMPRESS = True
     SRC_URLS = [
-        kubernetes_crawler_url(SRC_NAME)
+        # With the shared 1Gi reserved, the crawl was killed halfway on a 2 GiB machine (2026-12-23)
+        kubernetes_crawler_url(SRC_NAME, memory="4Gi")
         # Previous Docker setup (DockerContainerDumper):
         # f'docker://{DOCKER_CONNECTION}?image=nde-crawlers-{SRC_NAME}-crawler&tag=latest&path=/data/{SRC_NAME}_crawled/data.ndjson&dump_command="/home/biothings/run-api-crawler.sh"&container_name={SRC_NAME}_dumper&keep_container=false'
     ]
