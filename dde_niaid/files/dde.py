@@ -610,7 +610,9 @@ def parse():
             hit.pop("_meta", None)
             hit.pop("_score", None)
             hit.pop("@context", None)
-            hit.pop("version", None)
+            # The schema gives a version, as text, to these types only.
+            if hit["@type"] not in ("Dataset", "ResourceCatalog", "DataCollection") or not isinstance(hit.get("version"), str):
+                hit.pop("version", None)
 
             yield hit
 
