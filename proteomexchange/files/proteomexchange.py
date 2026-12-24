@@ -157,6 +157,26 @@ def _identifier_date(dataset):
     return min(dates) if dates else None
 
 
+def _published_date(dataset, announce_date):
+    """The date of first release: announceDate, or the first announcement in the history when that is earlier.
+
+    A repository that announces a dataset again moves announceDate to that day (PRIDE did so for
+    some 14,000 datasets on 2024-10-22). The history keeps the first announcement. It gives it in
+    UTC, so it can fall a day before the announceDate of the same event, which is then the one kept.
+    """
+    announced = _parse_date(announce_date) if announce_date else None
+    firsts = [
+        date for entry in dataset.get("datasetHistory") or [] if (date := _parse_date(entry.get("submissionDate")))
+    ]
+    first = min(firsts) if firsts else None
+    if first and (
+        not announced
+        or datetime.date.fromisoformat(announced) - datetime.date.fromisoformat(first) > datetime.timedelta(days=1)
+    ):
+        return first
+    return announced
+
+
 def _parent_dataset(terms):
     """The dataset a reanalysis was derived from, as an isBasedOn entry, or None."""
     for term_name, (catalog, url_template) in PARENT_DATASETS.items():
@@ -653,8 +673,7 @@ def _parse_dataset(dataset):
     ftp_location = _get_term(links, "Dataset FTP location")
 
     # ── Dates ────────────────────────────────────────────────────────
-    announce_date = summary.get("announceDate")
-    date_published = _parse_date(announce_date) if announce_date else None
+    date_published = _published_date(dataset, summary.get("announceDate"))
 
     history = _get_latest_history(dataset)
 
