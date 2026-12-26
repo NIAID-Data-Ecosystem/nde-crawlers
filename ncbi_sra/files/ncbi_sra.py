@@ -83,6 +83,8 @@ STUDY_COLUMNS = [
     "BioProject",
     "ReplacedBy",
 ]
+# The list's Updated value that a cache entry was fetched with: the entry ends with its list row
+FTP_UPDATED = re.compile(r'"ftp_updated": "([^"]*)"')
 # A request that NCBI refuses or fails is asked this many times in all
 REQUEST_TRIES = 3
 # An update that could not ask NCBI for this share of its studies (and more than a handful) is not saved
@@ -433,9 +435,9 @@ class NCBI_SRA(NDEDatabase):
 
     # API
     def query_sra(self, study_info):
-        """(accession, JSON of the study's runs and its list row) for the cache; the JSON is null when
-        NCBI has no run for the study. None when NCBI could not be asked, so that nothing is cached:
-        a study without a cache entry is asked for again at the next crawl."""
+        """(accession, JSON of the study's runs followed by its list row) for the cache. A study NCBI
+        has no run for is cached with its list row alone. None when NCBI could not be asked, so that
+        nothing is cached: the next crawl asks again."""
         study_acc = study_info[0]
         logger.debug(f"Current Study: {study_acc}")
         if study_acc == "-":
@@ -443,35 +445,32 @@ class NCBI_SRA(NDEDatabase):
 
         bio_project = study_info[7] if len(study_info) > 7 else None
 
+        ftp_info = {}
+        if study_info[0] != "-":
+            ftp_info["ftp_acc"] = study_info[0]
+        if study_info[1] != "-":
+            ftp_info["ftp_type"] = study_info[1]
+        if study_info[3] != "-":
+            ftp_info["ftp_updated"] = study_info[3]
+        if study_info[4] != "-":
+            ftp_info["ftp_published"] = study_info[4]
+        if study_info[5] != "-":
+            ftp_info["ftp_experiment"] = study_info[5]
+        if study_info[6] != "-":
+            ftp_info["ftp_sample"] = study_info[6]
+        if study_info[7] != "-":
+            ftp_info["ftp_bioProject"] = study_info[7]
+        if study_info[8] != "-":
+            ftp_info["ftp_replacedBy"] = study_info[8]
+
         try:
             data = self._fetch_study_metadata(study_acc, bio_project)
-
-            if not data:
-                return (study_acc, json.dumps(None))
-
-            ftp_info = {}
-            if study_info[0] != "-":
-                ftp_info["ftp_acc"] = study_info[0]
-            if study_info[1] != "-":
-                ftp_info["ftp_type"] = study_info[1]
-            if study_info[3] != "-":
-                ftp_info["ftp_updated"] = study_info[3]
-            if study_info[4] != "-":
-                ftp_info["ftp_published"] = study_info[4]
-            if study_info[5] != "-":
-                ftp_info["ftp_experiment"] = study_info[5]
-            if study_info[6] != "-":
-                ftp_info["ftp_sample"] = study_info[6]
-            if study_info[7] != "-":
-                ftp_info["ftp_bioProject"] = study_info[7]
-            if study_info[8] != "-":
-                ftp_info["ftp_replacedBy"] = study_info[8]
-            data.append(ftp_info)
-
-            return (study_acc, json.dumps(data))
         except Exception as e:
             logger.error(f"Error for {study_acc}: {e}")
             return None
+
+        # The list row tells the next crawl which state of the study the entry was fetched in
+        return (study_acc, json.dumps((data or []) + [ftp_info]))
 
     def read_live_studies(self):
         """The live STUDY rows of SRA_Accessions.tab.
@@ -498,11 +497,18 @@ class NCBI_SRA(NDEDatabase):
         self.study_access = dict(zip(studies["Accession"], zip(studies["Visibility"], studies["Received"])))
         return studies
 
-    def _cached_accessions(self):
-        """The accessions that have a cache entry, with runs or without."""
+    def _fetched_with(self):
+        """accession -> the list's Updated value that its cache entry was fetched with.
+
+        Read from the end of each entry, where its list row is. "" for an entry without one: a
+        study cached as "no run" before such entries kept their list row.
+        """
         con = sqlite3.connect(self.path + "/" + self.SQL_DB)
         try:
-            return {row[0] for row in con.execute("SELECT _id FROM cache")}
+            return {
+                accession: (found[-1] if (found := FTP_UPDATED.findall(tail)) else "")
+                for accession, tail in con.execute("SELECT _id, substr(data, -1000) FROM cache")
+            }
         finally:
             con.close()
 
@@ -561,9 +567,10 @@ class NCBI_SRA(NDEDatabase):
 
             study_metadata = json.loads(study[1])
 
+            # No run: null in older entries, the list row alone in newer ones
             if study_metadata is None:
                 continue
-            if len(study_metadata) == 0:
+            if len(study_metadata) < 2:
                 continue
 
             logger.debug(f"Study: {study[0]} - {len(study_metadata) - 1} runs")
@@ -942,8 +949,6 @@ class NCBI_SRA(NDEDatabase):
         logger.info(f"Total large documents: {too_big}")
 
     def update_cache(self):
-        last_updated = self.retreive_last_updated()
-
         fileloc = "https://ftp.ncbi.nlm.nih.gov/sra/reports/Metadata/SRA_Accessions.tab"
         self._download_file(fileloc, "SRA_Accessions.tab")
 
@@ -951,18 +956,21 @@ class NCBI_SRA(NDEDatabase):
 
         filtered = self.read_live_studies()
 
-        # A study is fetched when NCBI changed it since the list was last read, or when the cache
-        # has no entry for it. NCBI adds many released studies to the list weeks later, with the
-        # dates of their release, so a new study's Updated can be older than the last crawl.
-        changed = filtered["Updated"] > last_updated
-        uncached = ~filtered["Accession"].isin(self._cached_accessions())
-        accession_list = filtered[changed | uncached][STUDY_COLUMNS].values.tolist()
+        # A study is fetched when it has no cache entry, or when the list gives it a later Updated
+        # than the one its entry was fetched with. NCBI adds studies and changes to the list weeks
+        # late, dated as of the event, so "later than the last crawl" would miss them. Studies
+        # without an entry come first: a crawl that is stopped has at least those.
+        fetched_with = filtered["Accession"].map(self._fetched_with())
+        new = fetched_with.isna()
+        changed = ~new & (filtered["Updated"] > fetched_with.fillna(""))
+        accession_list = (
+            filtered[new][STUDY_COLUMNS].values.tolist() + filtered[changed][STUDY_COLUMNS].values.tolist()
+        )
         logger.info(
-            "Total Studies Found: %s (%s changed since %s, %s more not in the cache)",
+            "Total Studies Found: %s (%s without a cache entry, %s changed since they were fetched)",
             len(accession_list),
+            new.sum(),
             changed.sum(),
-            last_updated,
-            (uncached & ~changed).sum(),
         )
 
         if self.DATA_LIMIT:
@@ -970,11 +978,9 @@ class NCBI_SRA(NDEDatabase):
 
         yield from self._fetch_studies(accession_list)
 
-        # The studies fetched are in the cache by now. Without the rest the crawl is not saved, and
-        # the next one asks again for everything changed since the last list that was read in full.
+        # The studies fetched are in the cache by now, and the next crawl asks only for the rest.
+        # Without too many of them this crawl is not saved.
         if self.failed > max(MIN_FAILED, MAX_FAILED_SHARE * len(accession_list)):
             raise RuntimeError(f"NCBI could not be asked for {self.failed} of {len(accession_list)} studies")
 
-        # The next crawl asks for what changed since NCBI wrote this list
-        if not self.DATA_LIMIT:
-            self.insert_last_updated(self.list_day)
+        self.insert_last_updated(self.list_day)
