@@ -240,7 +240,10 @@ def _lookup_for(entry, lookup_dict, species):
     if species:
         given = _entry_taxon_id(entry)
         return term if not given or given == normalize_taxon_id(term.get("identifier")) else None
-    return term if str(entry["identifier"]).strip() == str(term.get("identifier") or "").strip() else None
+    # A source writes a condition's id as the lookup holds it ("0005148") or with its ontology first ("MONDO:0005148").
+    given = str(entry["identifier"]).strip().upper()
+    term_id = str(term.get("identifier") or "").strip().upper()
+    return term if given in (term_id, f"{term.get('inDefinedTermSet')}:{term_id}".upper()) else None
 
 
 # ---------------------------------------------------------------------------
