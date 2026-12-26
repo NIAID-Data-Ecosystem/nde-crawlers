@@ -38,9 +38,7 @@ import copy
 import datetime as dt
 import json
 import logging
-import os
 import re
-import sqlite3
 import time
 import urllib.parse
 import urllib.request
@@ -97,6 +95,10 @@ LINEAGE_MIN_COLS = 12
 # The genomes of a collection are those its page on bv-brc.org lists, which
 # leaves out the ones BV-BRC has deprecated.
 GENOME_QUERY = "*:* -genome_status:Deprecated"
+# The roots of the lineages a genome collection comes from: Bacteria, Archaea
+# and Viruses. BV-BRC also files sequences under a host or as a construct
+# ("Homo sapiens", "synthetic construct"), which are none of their genomes.
+DOMAIN_TAXON_IDS = frozenset({"2", "2157", "10239"})
 # What a genome collection is built from.
 GENOME_FIELDS = (
     "taxon_id",
@@ -410,8 +412,8 @@ SUBTYPE_TAXON_SUFFIX = " subtype"
 # What the records give for no country or no host, whole or as the start of
 # a longer note ("not available: not collected"). A sample taken from the
 # environment ("ENV", "Environmental surface", "Enviornment") has no host
-# either.
-PLACEHOLDER_VALUES = frozenset({"none", "unknown", "u", "na", "n/a", "missing", "env"})
+# either, and neither has a sequence taken from a patent ("Patent").
+PLACEHOLDER_VALUES = frozenset({"none", "unknown", "u", "na", "n/a", "missing", "env", "patent"})
 PLACEHOLDER_STARTS = ("not ", "envi")
 # The program a contributing institution of the serology records is tagged
 # with, as in "St. Jude Children's Research Hospital-CEIRS2"; the digit is
@@ -805,8 +807,9 @@ def _aggregate_genomes() -> tuple[
     taxon_id.
 
     An influenza A genome that has a subtype is aggregated under
-    "<taxon_id>_<subtype>" instead. A genome without a lineage is left out;
-    more than MAX_MISSING of them raise.
+    "<taxon_id>_<subtype>" instead. A genome without a lineage is left out,
+    and more than MAX_MISSING of them raise. A genome whose lineage is outside
+    DOMAIN_TAXON_IDS is left out too.
 
     Returns:
         taxa: dict of taxon_id -> {
@@ -836,6 +839,7 @@ def _aggregate_genomes() -> tuple[
     group_lineages: dict[str, str] = {}
     subtype_taxa: dict[str, list[str]] = {}
     unplaced = 0
+    other_domains = 0
 
     for genome in _iter_genomes():
         source_taxon_id = str(genome.get("taxon_id", ""))
@@ -845,6 +849,9 @@ def _aggregate_genomes() -> tuple[
         # bv-brc.org no page that lists it.
         if not source_taxon_id or not lineage_ids:
             unplaced += 1
+            continue
+        if DOMAIN_TAXON_IDS.isdisjoint(genome["taxon_lineage_ids"]):
+            other_domains += 1
             continue
 
         group_id, group_name, is_species = _species_group_from_lineage(
@@ -915,7 +922,11 @@ def _aggregate_genomes() -> tuple[
 
     group_names.update(species_names)
     placed = sum(entry["genome_count"] for entry in taxa.values())
-    logger.info("genome aggregation complete: %d genomes in %d taxa, %d without a lineage", placed, len(taxa), unplaced)
+    logger.info(
+        "genome aggregation complete: %d genomes in %d taxa, %d without a lineage, "
+        "%d outside bacteria, archaea and viruses",
+        placed, len(taxa), unplaced, other_domains,
+    )
     if unplaced > MAX_MISSING * (placed + unplaced):
         raise RuntimeError(f"{unplaced} of {placed + unplaced} genomes have no lineage")
     return dict(taxa), group_names, group_lineages, subtype_taxa
@@ -1441,31 +1452,13 @@ def _build_data_collection(
 
 class BvBrc(NDEDatabase):
     SQL_DB = "bv_brc_solar.db"
-    EXPIRE = dt.timedelta(days=30)
+    # BV-BRC is read in full at every crawl, so that a collection has the size
+    # its link shows. A cache kept between crawls held the sizes for 30 days.
+    NO_CACHE = True
 
     def __init__(self):
         super().__init__()
         self._version = ""
-
-    def _expire_cache(self):
-        """Date the cache as expired, so that the next run downloads everything again."""
-        con = sqlite3.connect(os.path.join(self.path, self.SQL_DB))
-        try:
-            con.execute("UPDATE metadata SET date = '1970-01-01' WHERE name = 'date_created'")
-            con.commit()
-        except sqlite3.Error as error:
-            logger.warning("Could not expire the BV-BRC cache: %s", error)
-        finally:
-            con.close()
-
-    def upload(self):
-        """As NDEDatabase.upload. A download that fails leaves a cache dated today
-        with nothing in it, which the next run would parse as a crawl of no records."""
-        try:
-            return super().upload()
-        except Exception:
-            self._expire_cache()
-            raise
 
     def load_cache(self):
         """Read BV-BRC's genome records from the data API, count the other record
@@ -1643,5 +1636,4 @@ class BvBrc(NDEDatabase):
         )
         if not count:
             # Raising discards this crawl's file, and the hub keeps the last one.
-            self._expire_cache()
             raise RuntimeError("No BV-BRC record was parsed")
