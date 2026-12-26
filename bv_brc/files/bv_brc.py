@@ -10,15 +10,14 @@ resistance phenotype records each make a DataCollection of their own.
 
 Data source
 -----------
-Bulk genome metadata is downloaded from the BV-BRC FTPS server:
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/bacteria/genome_metadata
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/bacteria/genome_summary
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/bacteria/genome_lineage
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/genome_metadata
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/genome_summary
-    ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/genome_lineage
+The genome records are read from the BV-BRC data API, 25,000 a request,
+without those BV-BRC has deprecated, which bv-brc.org does not list either:
+    https://www.bv-brc.org/api/genome/
 
-Taxon names and species-level roll-ups are resolved from genome_lineage.
+Their taxon names and species-level roll-ups are resolved from the genomes'
+own lineages. The release files on the BV-BRC FTPS server have the same
+columns, but BV-BRC last wrote them in September 2024 (viruses) and July
+2025 (bacteria).
 
 The other record types are counted per taxon by the BV-BRC data API, one
 request for each type. The release files have none of them but the AMR
@@ -27,6 +26,12 @@ phenotypes measured in a laboratory (bacteria/PATRIC_genomes_AMR.txt):
     https://www.bv-brc.org/api/serology/
     https://www.bv-brc.org/api/sequence_feature/
     https://www.bv-brc.org/api/genome_amr/
+
+Their taxon names and species-level roll-ups still come from the lineage
+files of the release. The surveillance records are filed by its older
+taxonomy, under species such as Rhinovirus A that the genomes no longer have:
+    ftps://ftp.bv-brc.org/RELEASE_NOTES/bacteria/genome_lineage
+    ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/genome_lineage
 """
 
 import copy
@@ -36,7 +41,6 @@ import logging
 import os
 import re
 import sqlite3
-import sys
 import time
 import urllib.parse
 import urllib.request
@@ -75,30 +79,9 @@ FTP_HOST = "ftp.bv-brc.org"
 FTP_USER = "anonymous"
 FTP_PASS = "guest"
 BULK_RELEASE_DIRS = ("RELEASE_NOTES/bacteria", "RELEASE_NOTES/viruses")
-GENOME_METADATA_PATHS = tuple(
-    f"{release_dir}/genome_metadata" for release_dir in BULK_RELEASE_DIRS
-)
-GENOME_SUMMARY_PATHS = tuple(
-    f"{release_dir}/genome_summary" for release_dir in BULK_RELEASE_DIRS
-)
 GENOME_LINEAGE_PATHS = tuple(
     f"{release_dir}/genome_lineage" for release_dir in BULK_RELEASE_DIRS
 )
-
-# genome_metadata column indices (0-based)
-META_GENOME_ID = 0
-META_TAXON_ID = 3
-META_SEROVAR = 6
-META_COMPLETION_DATE = 13
-META_COLLECTION_DATE = 37
-META_ISOLATION_COUNTRY = 38
-META_HOST_NAME = 45
-META_DISEASE = 63
-
-# genome_summary column indices (0-based)
-SUMMARY_GENOME_ID = 0
-SUMMARY_TAXON_ID = 2
-SUMMARY_DATE_MODIFIED = 19
 
 # genome_lineage column indices (0-based)
 LINEAGE_TAXON_ID = 2
@@ -106,6 +89,37 @@ LINEAGE_SPECIES = 9
 LINEAGE_LINEAGE_IDS = 10
 LINEAGE_LINEAGE_NAMES = 11
 LINEAGE_MIN_COLS = 12
+
+# ---------------------------------------------------------------------------
+# Genome export
+# ---------------------------------------------------------------------------
+
+# The genomes of a collection are those its page on bv-brc.org lists, which
+# leaves out the ones BV-BRC has deprecated.
+GENOME_QUERY = "*:* -genome_status:Deprecated"
+# What a genome collection is built from.
+GENOME_FIELDS = (
+    "taxon_id",
+    "species",
+    "taxon_lineage_ids",
+    "taxon_lineage_names",
+    "subtype",
+    "completion_date",
+    "collection_date",
+    "isolation_country",
+    "host_name",
+    "disease",
+    "date_modified",
+)
+# Genomes a request, which is the most rows the data API gives an RQL query.
+GENOME_PAGE_SIZE = 25000
+# The export is hundreds of requests in a row. One that fails is asked again
+# for about 40 minutes, the waits doubling, before the crawl gives up.
+GENOME_RETRIES = 9
+# The share of the genomes the API counts that the collections may go without:
+# BV-BRC adds and withdraws genomes while the export runs, and 0.02% have no
+# lineage to place them by.
+MAX_MISSING = 0.01
 
 # ---------------------------------------------------------------------------
 # Curated / static metadata
@@ -200,15 +214,13 @@ ENCODING_FORMAT = [
 
 HOWTO_STEPS = [
     (
-        "Step 1: Download bulk genome data from the BV-BRC FTPS server "
-        "(ftps://ftp.bv-brc.org/RELEASE_NOTES/bacteria/ and "
-        "ftps://ftp.bv-brc.org/RELEASE_NOTES/viruses/). Stream and "
-        "aggregate three tab-separated files: 'genome_metadata' for per-taxon "
-        "genome counts, isolation countries, host organisms, diseases, "
-        "collection dates, earliest completion dates, and the subtype "
-        "('serovar') of influenza A genomes; "
-        "'genome_summary' for the latest date_modified per taxon; and "
-        "'genome_lineage' for species names and species-level taxon grouping."
+        "Step 1: Retrieve the genome records from the BV-BRC data API "
+        "(https://www.bv-brc.org/api/genome/), leaving out those BV-BRC has "
+        "deprecated, and aggregate them per taxon: genome counts, isolation "
+        "countries, host organisms, diseases, collection dates, earliest "
+        "completion dates, the latest date_modified, and the subtype of "
+        "influenza A genomes. Take species names and the species-level taxon "
+        "grouping from the genomes' lineages."
     ),
     (
         "Step 2: Parse the aggregated records to generate an organism-"
@@ -218,8 +230,8 @@ HOWTO_STEPS = [
         "DataCollection. A group of fewer than 5 genomes gets no "
         "DataCollection. Use "
         "the latest "
-        "'date_modified' from genome_summary for 'dateModified' and "
-        "the earliest 'completion_date' from genome_metadata for "
+        "'date_modified' for 'dateModified' and "
+        "the earliest 'completion_date' for "
         "'dateCreated'. Generate 'temporalCoverage' from the "
         "'collection_date' values across all records for that organism. "
         "Use the count of genome records for 'collectionSize'. Generate "
@@ -389,9 +401,9 @@ PHAGE_LINEAGE_NAMES = frozenset({
     "Corticoviridae",
 })
 PHAGE_NAME = re.compile(r"phages?(?![a-z])", re.IGNORECASE)
-# Influenza A genomes are grouped by subtype. genome_metadata gives it in the
-# serovar column, also as "H1N1pdm09" or "H3N2v"; the lineage goes through
-# NCBI's taxon for the subtype ("H1N1 subtype") for fewer than half of them.
+# Influenza A genomes are grouped by subtype. A genome gives it in `subtype`,
+# also as "H1N1pdm09" or "H3N2v"; the lineage goes through NCBI's taxon for
+# the subtype ("H1N1 subtype") for fewer than half of them.
 INFLUENZA_A_GENUS = "Alphainfluenzavirus"
 INFLUENZA_SUBTYPE = re.compile(r"H(\d+)N(\d+)(?:pdm09|v)?", re.IGNORECASE)
 SUBTYPE_TAXON_SUFFIX = " subtype"
@@ -632,7 +644,6 @@ def _extract_taxon_groups_ftp() -> tuple[
     dict[str, str],
     dict[str, str],
     set[str],
-    dict[str, list[str]],
 ]:
     """
     Stream genome_lineage files and infer species-level grouping.
@@ -646,14 +657,11 @@ def _extract_taxon_groups_ftp() -> tuple[
         species_ids: the species-level taxon_ids that are the species entry
             of a lineage. The others stand in for one: the genus or family
             of a genome without a species, or a genome's own taxon.
-        subtype_taxa: influenza A subtype -> [taxon_id, name] of NCBI's
-            taxon for it.
     """
     taxon_groups: dict[str, str] = {}
     group_names: dict[str, str] = {}
     group_lineages: dict[str, str] = {}
     species_ids: set[str] = set()
-    subtype_taxa: dict[str, list[str]] = {}
     line_count = 0
     group_count = 0
     start_time = time.time()
@@ -702,15 +710,6 @@ def _extract_taxon_groups_ftp() -> tuple[
                     group_id, fields[LINEAGE_LINEAGE_NAMES],
                 )
 
-                subtype_taxon = _subtype_taxon_from_lineage(
-                    fields[LINEAGE_LINEAGE_IDS],
-                    fields[LINEAGE_LINEAGE_NAMES],
-                )
-                if subtype_taxon:
-                    subtype_taxa.setdefault(
-                        subtype_taxon[0], list(subtype_taxon[1:]),
-                    )
-
                 group_count += 1
                 file_line_count += 1
                 line_count += 1
@@ -741,204 +740,185 @@ def _extract_taxon_groups_ftp() -> tuple[
         "%d roll-up taxa, %d group names in %.0fs",
         line_count, group_count, len(taxon_groups), len(group_names), elapsed,
     )
-    return taxon_groups, group_names, group_lineages, species_ids, subtype_taxa
+    return taxon_groups, group_names, group_lineages, species_ids
 
 
 def _group_taxon_id(taxon_id: str, taxon_groups: dict[str, str]) -> str:
     return taxon_groups.get(taxon_id, taxon_id)
 
 
-def _aggregate_genome_metadata(
-    taxon_groups: dict[str, str],
-    influenza_groups: set[str],
-) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """
-    Stream genome_metadata from FTP and aggregate per species-level taxon_id.
+# ---------------------------------------------------------------------------
+# Genome export and local aggregation
+# ---------------------------------------------------------------------------
 
-    A genome of a taxon in `influenza_groups` that has a subtype is
-    aggregated under "<taxon_id>_<subtype>" instead.
+
+def _iter_genomes():
+    """Yield the genome records of the data API, with GENOME_FIELDS.
+
+    One request follows the other along a Solr cursor, in the order of the
+    genome IDs. Raises when the genomes read come more than MAX_MISSING short
+    of the API's count.
+    """
+    cursor = "*"
+    pages = 0
+    count = 0
+    total = 0
+    start_time = time.time()
+    while True:
+        answer = _fetch_json(
+            f"{API_BASE}/genome/",
+            retries=GENOME_RETRIES,
+            form={
+                "q": GENOME_QUERY,
+                "fl": ",".join(GENOME_FIELDS),
+                "sort": "genome_id asc",
+                "rows": str(GENOME_PAGE_SIZE),
+                "cursorMark": cursor,
+            },
+        )
+        genomes = answer["response"]["docs"]
+        yield from genomes
+        pages += 1
+        count += len(genomes)
+        total = max(total, answer["response"]["numFound"])
+        if pages % 40 == 0:
+            logger.info("genome export: %d of %d genomes (%.0fs)", count, total, time.time() - start_time)
+        # Past the last genome the API returns the cursor it was given.
+        if not genomes or answer["nextCursorMark"] == cursor:
+            break
+        cursor = answer["nextCursorMark"]
+
+    logger.info("genome export complete: %d of %d genomes in %.0fs", count, total, time.time() - start_time)
+    if total - count > MAX_MISSING * total:
+        raise RuntimeError(f"The genome export ended after {count} of {total} genomes")
+
+
+def _aggregate_genomes() -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, str],
+    dict[str, str],
+    dict[str, list[str]],
+]:
+    """
+    Read the genome records from the data API, infer the species-level
+    grouping from their lineages and aggregate them per species-level
+    taxon_id.
+
+    An influenza A genome that has a subtype is aggregated under
+    "<taxon_id>_<subtype>" instead. A genome without a lineage is left out;
+    more than MAX_MISSING of them raise.
 
     Returns:
         taxa: dict of taxon_id -> {
             genome_count, countries, hosts, diseases,
-            collection_years, earliest_completion
+            collection_years, earliest_completion, latest_modified
         }
-        genome_groups: genome_id -> "<taxon_id>_<subtype>" of the genomes
-            aggregated by subtype. genome_summary has no serovar column to
-            tell them by.
+        group_names: species-level taxon_id -> species/display name.
+        group_lineages: species-level taxon_id -> the lineage names of its
+            first genome, joined with ";" as in the lineage files.
+        subtype_taxa: influenza A subtype -> [taxon_id, name] of NCBI's
+            taxon for it.
     """
-    taxa: dict[str, dict[str, Any]] = defaultdict(lambda: {
-        "genome_count": 0,
-        "countries": set(),
-        "hosts": set(),
-        "diseases": set(),
-        "collection_years": set(),
-        "earliest_completion": None,
-    })
-    genome_groups: dict[str, str] = {}
+    taxa: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {
+            "genome_count": 0,
+            "countries": set(),
+            "hosts": set(),
+            "diseases": set(),
+            "collection_years": set(),
+            "earliest_completion": None,
+            "latest_modified": None,
+        }
+    )
+    taxon_groups: dict[str, str] = {}
+    group_names: dict[str, str] = {}
+    species_names: dict[str, str] = {}
+    group_lineages: dict[str, str] = {}
+    subtype_taxa: dict[str, list[str]] = {}
+    unplaced = 0
 
-    line_count = 0
-    start_time = time.time()
+    for genome in _iter_genomes():
+        source_taxon_id = str(genome.get("taxon_id", ""))
+        lineage_ids = ";".join(genome.get("taxon_lineage_ids", ()))
+        lineage_names = ";".join(genome.get("taxon_lineage_names", ()))
+        # A genome whose taxon BV-BRC's taxonomy lacks has no lineage, and
+        # bv-brc.org no page that lists it.
+        if not source_taxon_id or not lineage_ids:
+            unplaced += 1
+            continue
 
-    for path in GENOME_METADATA_PATHS:
-        ftp = _connect_ftp()
-        file_line_count = 0
-        logger.info("Streaming genome_metadata from %s", path)
+        group_id, group_name, is_species = _species_group_from_lineage(
+            source_taxon_id,
+            genome.get("species", ""),
+            lineage_ids,
+            lineage_names,
+        )
+        # As with the lineage files, the first genome of a taxon that is
+        # rolled up says where all of them go: a few genomes are filed under
+        # an older taxonomy than the others of their taxon.
+        if group_id != source_taxon_id:
+            taxon_groups.setdefault(source_taxon_id, group_id)
+        # A genome that names a species its lineage lacks stands in under its
+        # own taxon by that name, "Escherichia coli" for a Shigella sonnei.
+        # The name a taxon has as the species entry of a lineage comes first.
+        if is_species:
+            species_names.setdefault(group_id, group_name)
+        else:
+            group_names.setdefault(group_id, group_name)
+        group_lineages.setdefault(group_id, lineage_names)
 
-        try:
-            for line in _stream_ftp_lines(ftp, path):
-                if file_line_count == 0:
-                    file_line_count += 1
-                    line_count += 1
-                    continue  # skip header
+        subtype_taxon = _subtype_taxon_from_lineage(lineage_ids, lineage_names)
+        if subtype_taxon:
+            subtype_taxa.setdefault(subtype_taxon[0], list(subtype_taxon[1:]))
 
-                fields = line.split("\t")
-                if len(fields) <= META_DISEASE:
-                    file_line_count += 1
-                    line_count += 1
-                    continue
+        taxon_id = _group_taxon_id(source_taxon_id, taxon_groups)
+        subtype = _influenza_subtype(genome.get("subtype", ""))
+        if subtype and INFLUENZA_A_GENUS in _split_lineage_field(group_lineages[taxon_id]):
+            taxon_id = f"{taxon_id}_{subtype}"
+        entry = taxa[taxon_id]
+        entry["genome_count"] += 1
 
-                source_taxon_id = fields[META_TAXON_ID].strip()
-                if not source_taxon_id:
-                    file_line_count += 1
-                    line_count += 1
-                    continue
+        country = genome.get("isolation_country", "").strip()
+        if country:
+            entry["countries"].add(country)
 
-                taxon_id = _group_taxon_id(source_taxon_id, taxon_groups)
-                if taxon_id in influenza_groups:
-                    subtype = _influenza_subtype(fields[META_SEROVAR])
-                    if subtype:
-                        # Interned: a million genomes share these few keys.
-                        taxon_id = sys.intern(f"{taxon_id}_{subtype}")
-                        genome_groups[fields[META_GENOME_ID].strip()] = taxon_id
-                entry = taxa[taxon_id]
-                entry["genome_count"] += 1
+        host = genome.get("host_name", "").strip()
+        if host and not _is_placeholder(host):
+            entry["hosts"].add(host)
 
-                country = fields[META_ISOLATION_COUNTRY].strip()
-                if country:
-                    entry["countries"].add(country)
+        for disease_raw in genome.get("disease", ()):
+            for d in disease_raw.split(";"):
+                d = d.strip()
+                if d:
+                    entry["diseases"].add(d)
 
-                host = fields[META_HOST_NAME].strip()
-                if host and not _is_placeholder(host):
-                    entry["hosts"].add(host)
-
-                disease_raw = fields[META_DISEASE].strip()
-                if disease_raw:
-                    for d in disease_raw.split(";"):
-                        d = d.strip()
-                        if d:
-                            entry["diseases"].add(d)
-
-                coll_date = fields[META_COLLECTION_DATE].strip()
-                if coll_date:
-                    try:
-                        year = int(coll_date[:4])
-                        if 1000 <= year <= 2100:
-                            entry["collection_years"].add(year)
-                    except (ValueError, IndexError):
-                        pass
-
-                comp_date = fields[META_COMPLETION_DATE].strip()
-                if comp_date and not comp_date.startswith("1900"):
-                    cur = entry["earliest_completion"]
-                    if cur is None or comp_date < cur:
-                        entry["earliest_completion"] = comp_date
-
-                file_line_count += 1
-                line_count += 1
-                if line_count % 2_000_000 == 0:
-                    elapsed = time.time() - start_time
-                    logger.info(
-                        "genome_metadata: %dM lines, %d taxa (%.0fs)",
-                        line_count // 1_000_000, len(taxa), elapsed,
-                    )
-        finally:
+        coll_date = genome.get("collection_date", "").strip()
+        if coll_date:
             try:
-                ftp.quit()
-            except Exception:
+                year = int(coll_date[:4])
+                if 1000 <= year <= 2100:
+                    entry["collection_years"].add(year)
+            except (ValueError, IndexError):
                 pass
 
-        logger.info(
-            "genome_metadata file complete: %s, %d lines",
-            path, file_line_count,
-        )
+        comp_date = genome.get("completion_date", "")
+        if comp_date and not comp_date.startswith("1900"):
+            cur = entry["earliest_completion"]
+            if cur is None or comp_date < cur:
+                entry["earliest_completion"] = comp_date
 
-    elapsed = time.time() - start_time
-    logger.info(
-        "genome_metadata complete: %d lines, %d unique taxa in %.0fs",
-        line_count, len(taxa), elapsed,
-    )
-    return dict(taxa), genome_groups
+        date_mod = genome.get("date_modified", "")
+        if date_mod:
+            cur = entry["latest_modified"]
+            if cur is None or date_mod > cur:
+                entry["latest_modified"] = date_mod
 
-
-def _aggregate_genome_summary(
-    taxon_groups: dict[str, str],
-    genome_groups: dict[str, str],
-) -> dict[str, str]:
-    """
-    Stream genome_summary from FTP and return the latest date_modified
-    per species-level taxon_id, or per subtype for the genomes in
-    `genome_groups`.
-    """
-    latest_modified: dict[str, str] = {}
-
-    line_count = 0
-    start_time = time.time()
-
-    for path in GENOME_SUMMARY_PATHS:
-        ftp = _connect_ftp()
-        file_line_count = 0
-        logger.info("Streaming genome_summary from %s", path)
-
-        try:
-            for line in _stream_ftp_lines(ftp, path):
-                if file_line_count == 0:
-                    file_line_count += 1
-                    line_count += 1
-                    continue  # skip header
-
-                fields = line.split("\t")
-                if len(fields) <= SUMMARY_DATE_MODIFIED:
-                    file_line_count += 1
-                    line_count += 1
-                    continue
-
-                source_taxon_id = fields[SUMMARY_TAXON_ID].strip()
-                taxon_id = genome_groups.get(
-                    fields[SUMMARY_GENOME_ID].strip()
-                ) or _group_taxon_id(source_taxon_id, taxon_groups)
-                date_mod = fields[SUMMARY_DATE_MODIFIED].strip()
-
-                if taxon_id and date_mod:
-                    cur = latest_modified.get(taxon_id)
-                    if cur is None or date_mod > cur:
-                        latest_modified[taxon_id] = date_mod
-
-                file_line_count += 1
-                line_count += 1
-                if line_count % 2_000_000 == 0:
-                    elapsed = time.time() - start_time
-                    logger.info(
-                        "genome_summary: %dM lines (%.0fs)",
-                        line_count // 1_000_000, elapsed,
-                    )
-        finally:
-            try:
-                ftp.quit()
-            except Exception:
-                pass
-
-        logger.info(
-            "genome_summary file complete: %s, %d lines",
-            path, file_line_count,
-        )
-
-    elapsed = time.time() - start_time
-    logger.info(
-        "genome_summary complete: %d lines, %d taxa with dates in %.0fs",
-        line_count, len(latest_modified), elapsed,
-    )
-    return latest_modified
+    group_names.update(species_names)
+    placed = sum(entry["genome_count"] for entry in taxa.values())
+    logger.info("genome aggregation complete: %d genomes in %d taxa, %d without a lineage", placed, len(taxa), unplaced)
+    if unplaced > MAX_MISSING * (placed + unplaced):
+        raise RuntimeError(f"{unplaced} of {placed + unplaced} genomes have no lineage")
+    return dict(taxa), group_names, group_lineages, subtype_taxa
 
 
 # ---------------------------------------------------------------------------
@@ -1488,8 +1468,8 @@ class BvBrc(NDEDatabase):
             raise
 
     def load_cache(self):
-        """Download BV-BRC genome data via FTP bulk files, count the other record
-        types with the data API and yield (_id, json_str) tuples."""
+        """Read BV-BRC's genome records from the data API, count the other record
+        types with it and yield (_id, json_str) tuples."""
         overall_start = time.time()
 
         # Fetch the API version
@@ -1497,36 +1477,26 @@ class BvBrc(NDEDatabase):
         if self._version:
             logger.info("BV-BRC API version: %s", self._version)
 
-        # Step 1 — Download genome_lineage for species-level grouping
-        logger.info(
-            "Step 1/4: Downloading genome_lineage from FTP for taxon grouping..."
-        )
-        (
-            taxon_groups, taxon_names, group_lineages, species_ids, subtype_taxa,
-        ) = _extract_taxon_groups_ftp()
+        # Step 1 — Download genome_lineage for the species-level grouping of
+        # the other record types
+        logger.info("Step 1/3: Downloading genome_lineage from FTP for taxon grouping...")
+        taxon_groups, taxon_names, group_lineages, species_ids = _extract_taxon_groups_ftp()
+
+        # Step 2 — Read and aggregate the genome records of the data API
+        logger.info("Step 2/3: Reading the genome records from the data API...")
+        meta_agg, genome_names, genome_lineages, subtype_taxa = _aggregate_genomes()
+        if not meta_agg:
+            raise RuntimeError("No genome records found in the data API.")
         influenza_groups = {
-            taxon_id for taxon_id, lineage in group_lineages.items()
+            taxon_id
+            for taxon_id, lineage in genome_lineages.items()
             if INFLUENZA_A_GENUS in _split_lineage_field(lineage)
         }
 
-        # Step 2 — Download and aggregate genome_metadata from FTP
-        logger.info(
-            "Step 2/4: Downloading genome_metadata from FTP (%s)...", FTP_HOST
-        )
-        meta_agg, genome_groups = _aggregate_genome_metadata(
-            taxon_groups, influenza_groups,
-        )
-        if not meta_agg:
-            raise RuntimeError("No genome records found in FTP genome_metadata file.")
-
-        # Step 3 — Download and aggregate genome_summary for date_modified
-        logger.info("Step 3/4: Downloading genome_summary from FTP...")
-        date_mods = _aggregate_genome_summary(taxon_groups, genome_groups)
-
-        # Step 4 — Count the other record types with the data API. Before the
+        # Step 3 — Count the other record types with the data API. Before the
         # first entry is cached: a request that fails must not leave a cache
         # of genome collections only.
-        logger.info("Step 4/4: Counting the other record types with the data API...")
+        logger.info("Step 3/3: Counting the other record types with the data API...")
         api_aggs = {
             kind: _aggregate_api_records(
                 kind, taxon_groups, taxon_names, group_lineages, species_ids,
@@ -1543,14 +1513,14 @@ class BvBrc(NDEDatabase):
             agg = meta_agg[taxon_id]
             # An influenza A subtype is aggregated under "<taxon_id>_<subtype>".
             code, _, subtype = taxon_id.partition("_")
-            taxon_name = taxon_names.get(code, f"Organism {code}")
+            taxon_name = genome_names.get(code, f"Organism {code}")
 
             earliest = agg["earliest_completion"]
             if earliest:
                 parsed = _parse_datetime(earliest)
                 earliest = _iso_date(parsed)
 
-            latest = date_mods.get(taxon_id)
+            latest = agg["latest_modified"]
             if latest:
                 parsed = _parse_datetime(latest)
                 latest = _iso_date(parsed)
@@ -1567,9 +1537,7 @@ class BvBrc(NDEDatabase):
                 "collection_years": sorted(agg["collection_years"]),
                 "diseases": sorted(agg["diseases"]),
                 "record_count": agg["genome_count"],
-                "lineage_names": _split_lineage_field(
-                    group_lineages.get(code, "")
-                ),
+                "lineage_names": _split_lineage_field(genome_lineages.get(code, "")),
             }
             if subtype:
                 cache_entry["subtype"] = subtype
