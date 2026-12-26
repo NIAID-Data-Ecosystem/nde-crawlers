@@ -160,13 +160,13 @@ class NDEDatabase:
 
         return last_updated
 
-    def insert_last_updated(self):
-        """Helper method for update_cache. Changes the date_updated in the metadata table to today"""
+    def insert_last_updated(self, day=None):
+        """Helper method for update_cache. Changes the date_updated in the metadata table to `day`, by default today"""
         # connect to database
         con = sqlite3.connect(self.path + "/" + self.SQL_DB)
         c = con.cursor()
 
-        today = datetime.date.today().isoformat()
+        today = day or datetime.date.today().isoformat()
         # upsert date_updated to today
         c.execute(
             """INSERT INTO metadata VALUES(?, ?)
