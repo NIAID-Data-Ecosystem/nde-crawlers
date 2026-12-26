@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -87,6 +88,12 @@ STUDY_COLUMNS = [
 FTP_UPDATED = re.compile(r'"ftp_updated": "([^"]*)"')
 # A request that NCBI refuses or fails is asked this many times in all
 REQUEST_TRIES = 3
+# Without an API key NCBI allows three requests a second: three threads, each waiting 1.1 s before
+# a request. With a key it allows ten, and the threads share a clock that lets this many requests
+# start a second. The GEO dumper uses the same key for a few searches.
+THREADS = 3
+KEYED_THREADS = 6
+KEYED_REQUESTS_PER_SECOND = 6
 # An update that could not ask NCBI for this share of its studies (and more than a handful) is not saved
 MAX_FAILED_SHARE = 0.05
 MIN_FAILED = 100
@@ -179,6 +186,9 @@ class NCBI_SRA(NDEDatabase):
         self.list_day = None
         # The studies that this run could not ask NCBI for
         self.failed = 0
+        # When the next request may start, for the threads of a crawl that has an API key
+        self._pace_lock = threading.Lock()
+        self._next_request = 0.0
         self.ncbi_api_key = os.environ.get("NCBI_API_KEY")
         if not self.ncbi_api_key:
             try:
@@ -197,10 +207,14 @@ class NCBI_SRA(NDEDatabase):
 
     def _request_delay(self):
         """Sleep to respect NCBI rate limits. 3 req/s without key, 10 req/s with key."""
-        if self.ncbi_api_key:
-            sleep(0.34)
-        else:
+        if not self.ncbi_api_key:
             sleep(1.1)
+            return
+        with self._pace_lock:
+            now = time.monotonic()
+            start = max(now, self._next_request)
+            self._next_request = start + 1 / KEYED_REQUESTS_PER_SECOND
+        sleep(start - now)
 
     def _download_file(self, url, dest, max_retries=10):
         """Download a file with progress logging and retry logic."""
@@ -521,7 +535,7 @@ class NCBI_SRA(NDEDatabase):
         logger.info("Retrieving Individual Study Metadata from API")
 
         start = time.time()
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=KEYED_THREADS if self.ncbi_api_key else THREADS) as pool:
             data = pool.map(self.query_sra, accession_list)
             for item in data:
                 if item is None:
@@ -529,6 +543,10 @@ class NCBI_SRA(NDEDatabase):
                 else:
                     yield item
                 count += 1
+                # NCBI is down, or refuses the API key: do not go through the whole list that way
+                if count == MIN_FAILED and self.failed == count:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise RuntimeError(f"NCBI could not be asked for any of the first {count} studies")
                 if count % 1000 == 0:
                     end = time.time()
                     logger.info("Retrieved {} Studies, 1000 in {} seconds".format(count, end - start))
