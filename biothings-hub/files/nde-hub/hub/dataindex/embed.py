@@ -832,6 +832,11 @@ def run_embeddings(es_hosts, index_name, cache_index_name=None, log=None):
                 cache_index_name,
                 log,
             )
+    except Exception as exc:
+        # This runs in the hub's process pool, which pickles an error to send it back. Some can't be
+        # rebuilt on the other side (elasticsearch's ApiError needs `meta` and `body`), and then the
+        # pool breaks and every job running in it is killed. Send back a plain error instead.
+        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
     finally:
         if sqlite_cache:
             sqlite_cache.close()
@@ -1438,7 +1443,9 @@ def _embed_documents(
 
     def _scan_for_updates(scan_query, verify_current_hash):
         nonlocal checked, skip_count, unchanged
-        for doc in helpers.scan(es, query=scan_query, index=index_name, size=SCAN_BATCH_SIZE):
+        # The default 5-minute scroll expires when one worker's embeddings for a page take longer
+        # (a slower GPU, or a page with few cached embeddings), which fails the whole run.
+        for doc in helpers.scan(es, query=scan_query, index=index_name, size=SCAN_BATCH_SIZE, scroll="30m"):
             doc_id = doc["_id"]
             if doc_id in seen_doc_ids:
                 continue

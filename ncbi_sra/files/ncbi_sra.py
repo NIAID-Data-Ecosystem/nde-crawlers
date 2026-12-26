@@ -1,8 +1,12 @@
+import csv
 import datetime
+import email.utils
 import json
 import logging
 import os
 import re
+import sqlite3
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -80,6 +84,19 @@ STUDY_COLUMNS = [
     "BioProject",
     "ReplacedBy",
 ]
+# The list's Updated value that a cache entry was fetched with: the entry ends with its list row
+FTP_UPDATED = re.compile(r'"ftp_updated": "([^"]*)"')
+# A request that NCBI refuses or fails is asked this many times in all
+REQUEST_TRIES = 3
+# Without an API key NCBI allows three requests a second: three threads, each waiting 1.1 s before
+# a request. With a key it allows ten, and the threads share a clock that lets this many requests
+# start a second. The GEO dumper uses the same key for a few searches.
+THREADS = 3
+KEYED_THREADS = 6
+KEYED_REQUESTS_PER_SECOND = 6
+# An update that could not ask NCBI for this share of its studies (and more than a handful) is not saved
+MAX_FAILED_SHARE = 0.05
+MIN_FAILED = 100
 RUN_SELECTOR_URL = "https://www.ncbi.nlm.nih.gov/Traces/study/?acc={}"
 DBGAP_STUDY_URL = "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={}"
 # Like isBasedOn, distribution lists at most this many runs
@@ -141,6 +158,18 @@ def file_size(size):
     return f"{int(size)} bytes" if unit == "bytes" else f"{size:.2f} {unit}"
 
 
+class FetchFailed(Exception):
+    """NCBI could not be asked for a study: a refused or failed request, or an unreadable answer."""
+
+
+def _http_day(value):
+    """The day of an HTTP date ("Thu, 24 Dec 2026 10:16:46 GMT") as YYYY-MM-DD, or None."""
+    try:
+        return email.utils.parsedate_to_datetime(value).date().isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
 class NCBI_SRA(NDEDatabase):
     # override variables
     SQL_DB = "ncbi_sra.db"
@@ -153,6 +182,13 @@ class NCBI_SRA(NDEDatabase):
         super().__init__(*args, **kwargs)
         # accession -> (Visibility, Received) from this run's SRA_Accessions.tab, for every live study
         self.study_access = {}
+        # The day NCBI wrote this run's SRA_Accessions.tab
+        self.list_day = None
+        # The studies that this run could not ask NCBI for
+        self.failed = 0
+        # When the next request may start, for the threads of a crawl that has an API key
+        self._pace_lock = threading.Lock()
+        self._next_request = 0.0
         self.ncbi_api_key = os.environ.get("NCBI_API_KEY")
         if not self.ncbi_api_key:
             try:
@@ -171,10 +207,14 @@ class NCBI_SRA(NDEDatabase):
 
     def _request_delay(self):
         """Sleep to respect NCBI rate limits. 3 req/s without key, 10 req/s with key."""
-        if self.ncbi_api_key:
-            sleep(0.34)
-        else:
+        if not self.ncbi_api_key:
             sleep(1.1)
+            return
+        with self._pace_lock:
+            now = time.monotonic()
+            start = max(now, self._next_request)
+            self._next_request = start + 1 / KEYED_REQUESTS_PER_SECOND
+        sleep(start - now)
 
     def _download_file(self, url, dest, max_retries=10):
         """Download a file with progress logging and retry logic."""
@@ -184,6 +224,7 @@ class NCBI_SRA(NDEDatabase):
                 logger.info(f"Starting download: {url}")
                 with requests.get(url, stream=True, timeout=300) as r:
                     r.raise_for_status()
+                    self.list_day = _http_day(r.headers.get("last-modified"))
                     total = int(r.headers.get("content-length", 0))
                     if total:
                         logger.info(f"File size: {total / (1024**3):.2f} GB")
@@ -313,86 +354,104 @@ class NCBI_SRA(NDEDatabase):
 
         return results
 
+    def _ask(self, url, params, timeout, read):
+        """read(response) for a request to NCBI eutils.
+
+        A request that NCBI refuses or fails, or whose answer cannot be read, is repeated,
+        REQUEST_TRIES times in all; then FetchFailed is raised.
+        """
+        for attempt in range(1, REQUEST_TRIES + 1):
+            self._request_delay()
+            try:
+                res = requests.get(url, params=self._eutils_params(params), timeout=timeout)
+                res.raise_for_status()
+                return read(res)
+            except (requests.exceptions.RequestException, ET.ParseError, FetchFailed) as e:
+                if attempt == REQUEST_TRIES:
+                    raise FetchFailed(str(e)) from e
+                logger.warning(f"Request error, try {attempt} of {REQUEST_TRIES}: {e}")
+                sleep(5 * attempt)
+
+    @staticmethod
+    def _read_esearch(res):
+        """(count, WebEnv, query key) of an esearch answer."""
+        search_root = ET.fromstring(res.text)
+        if search_root.find("ERROR") is not None:
+            raise FetchFailed(f"esearch error: {search_root.find('ERROR').text}")
+        count_el = search_root.find("Count")
+        if count_el is None or int(count_el.text) == 0:
+            return 0, None, None
+        return int(count_el.text), search_root.find("WebEnv").text, search_root.find("QueryKey").text
+
+    def _runs_for_term(self, term):
+        """The run-level metadata NCBI eutils has for an esearch term: a list, empty when it finds none."""
+        count, webenv, query_key = self._ask(
+            ESEARCH_URL,
+            {
+                "db": "sra",
+                "term": term,
+                "retmax": 0,
+                "usehistory": "y",
+            },
+            60,
+            self._read_esearch,
+        )
+
+        all_data = []
+        retstart = 0
+        retmax = 500
+
+        while retstart < count:
+            # efetch sends text/xml with no charset, so res.text would decode the UTF-8 body as Latin-1
+            batch = self._ask(
+                EFETCH_URL,
+                {
+                    "db": "sra",
+                    "WebEnv": webenv,
+                    "query_key": query_key,
+                    "retstart": retstart,
+                    "retmax": retmax,
+                },
+                120,
+                lambda res: self._parse_efetch_xml(res.content),
+            )
+            all_data.extend(batch)
+            retstart += retmax
+
+        return all_data
+
     def _fetch_study_metadata(self, study_acc, bio_project=None):
         """Fetch run-level metadata for a study from NCBI eutils.
 
-        Tries the study accession first, falls back to BioProject if available.
+        Tries the study accession first, falls back to BioProject if available. Returns None when
+        NCBI has no run under either. Raises FetchFailed when neither gave a run and one of them
+        could not be asked: "no run" is cached, so it must not stand for a request that failed.
         """
         search_terms = [f"{study_acc}[Accession]"]
         if bio_project and bio_project != "-":
             search_terms.append(f"{bio_project}[BioProject]")
 
+        failure = None
         for term in search_terms:
             try:
-                self._request_delay()
-                res = requests.get(
-                    ESEARCH_URL,
-                    params=self._eutils_params(
-                        {
-                            "db": "sra",
-                            "term": term,
-                            "retmax": 0,
-                            "usehistory": "y",
-                        }
-                    ),
-                    timeout=60,
-                )
-                res.raise_for_status()
-
-                search_root = ET.fromstring(res.text)
-                if search_root.find("ERROR") is not None:
-                    logger.warning(
-                        f"esearch error for {study_acc} ({term}): "
-                        f"{search_root.find('ERROR').text}"
-                    )
-                    continue
-
-                count_el = search_root.find("Count")
-                if count_el is None or int(count_el.text) == 0:
-                    logger.debug(f"No results for {study_acc} with term: {term}")
-                    continue
-
-                count = int(count_el.text)
-                webenv = search_root.find("WebEnv").text
-                query_key = search_root.find("QueryKey").text
-
-                all_data = []
-                retstart = 0
-                retmax = 500
-
-                while retstart < count:
-                    self._request_delay()
-                    res = requests.get(
-                        EFETCH_URL,
-                        params=self._eutils_params(
-                            {
-                                "db": "sra",
-                                "WebEnv": webenv,
-                                "query_key": query_key,
-                                "retstart": retstart,
-                                "retmax": retmax,
-                            }
-                        ),
-                        timeout=120,
-                    )
-                    res.raise_for_status()
-                    # efetch sends text/xml with no charset, so res.text would decode the UTF-8 body as Latin-1
-                    batch = self._parse_efetch_xml(res.content)
-                    all_data.extend(batch)
-                    retstart += retmax
-
-                if all_data:
-                    return all_data
-
-            except requests.exceptions.RequestException as e:
+                all_data = self._runs_for_term(term)
+            except FetchFailed as e:
                 logger.warning(f"Request error for {study_acc} ({term}): {e}")
-            except ET.ParseError as e:
-                logger.warning(f"XML parse error for {study_acc}: {e}")
+                failure = e
+                continue
+            if all_data:
+                return all_data
+            logger.debug(f"No results for {study_acc} with term: {term}")
 
+        if failure:
+            raise FetchFailed(str(failure))
         return None
 
     # API
     def query_sra(self, study_info):
+        """(accession, JSON of the study's runs followed by its list row) for the cache. A study NCBI
+        has no run for is cached with its list row alone. None when NCBI could not be asked, so that
+        nothing is cached: the next crawl asks again."""
         study_acc = study_info[0]
         logger.debug(f"Current Study: {study_acc}")
         if study_acc == "-":
@@ -400,35 +459,32 @@ class NCBI_SRA(NDEDatabase):
 
         bio_project = study_info[7] if len(study_info) > 7 else None
 
+        ftp_info = {}
+        if study_info[0] != "-":
+            ftp_info["ftp_acc"] = study_info[0]
+        if study_info[1] != "-":
+            ftp_info["ftp_type"] = study_info[1]
+        if study_info[3] != "-":
+            ftp_info["ftp_updated"] = study_info[3]
+        if study_info[4] != "-":
+            ftp_info["ftp_published"] = study_info[4]
+        if study_info[5] != "-":
+            ftp_info["ftp_experiment"] = study_info[5]
+        if study_info[6] != "-":
+            ftp_info["ftp_sample"] = study_info[6]
+        if study_info[7] != "-":
+            ftp_info["ftp_bioProject"] = study_info[7]
+        if study_info[8] != "-":
+            ftp_info["ftp_replacedBy"] = study_info[8]
+
         try:
             data = self._fetch_study_metadata(study_acc, bio_project)
-
-            if not data:
-                return (study_acc, json.dumps(None))
-
-            ftp_info = {}
-            if study_info[0] != "-":
-                ftp_info["ftp_acc"] = study_info[0]
-            if study_info[1] != "-":
-                ftp_info["ftp_type"] = study_info[1]
-            if study_info[3] != "-":
-                ftp_info["ftp_updated"] = study_info[3]
-            if study_info[4] != "-":
-                ftp_info["ftp_published"] = study_info[4]
-            if study_info[5] != "-":
-                ftp_info["ftp_experiment"] = study_info[5]
-            if study_info[6] != "-":
-                ftp_info["ftp_sample"] = study_info[6]
-            if study_info[7] != "-":
-                ftp_info["ftp_bioProject"] = study_info[7]
-            if study_info[8] != "-":
-                ftp_info["ftp_replacedBy"] = study_info[8]
-            data.append(ftp_info)
-
-            return (study_acc, json.dumps(data))
         except Exception as e:
             logger.error(f"Error for {study_acc}: {e}")
-            return (study_acc, json.dumps(None))
+            return None
+
+        # The list row tells the next crawl which state of the study the entry was fetched in
+        return (study_acc, json.dumps((data or []) + [ftp_info]))
 
     def read_live_studies(self):
         """The live STUDY rows of SRA_Accessions.tab.
@@ -436,15 +492,67 @@ class NCBI_SRA(NDEDatabase):
         The file lists every SRA object (36 GB), so it is read in chunks and only the
         study rows are kept. Each study's Visibility and Received go to `study_access`
         rather than the cache, so that parse() has them for cached studies too.
+
+        NCBI writes the file without quoting, and a center name or alias can start with a
+        double quote. Read as a quoted field, such a value runs on over tabs and line ends
+        to the next double quote in the file, and every row in between is lost: 1.8 million
+        rows of the 2026-12-24 file, 4,205 live studies among them. So quoting is off.
         """
         studies = pd.concat(
             chunk[(chunk["Status"] == "live") & (chunk["Type"] == "STUDY")]
             for chunk in pd.read_csv(
-                "SRA_Accessions.tab", sep="\t", usecols=STUDY_COLUMNS + ["Received", "Visibility"], chunksize=1_000_000
+                "SRA_Accessions.tab",
+                sep="\t",
+                quoting=csv.QUOTE_NONE,
+                usecols=STUDY_COLUMNS + ["Received", "Visibility"],
+                chunksize=1_000_000,
             )
         )
         self.study_access = dict(zip(studies["Accession"], zip(studies["Visibility"], studies["Received"])))
         return studies
+
+    def _fetched_with(self):
+        """accession -> the list's Updated value that its cache entry was fetched with.
+
+        Read from the end of each entry, where its list row is. "" for an entry without one: a
+        study cached as "no run" before such entries kept their list row.
+        """
+        con = sqlite3.connect(self.path + "/" + self.SQL_DB)
+        try:
+            return {
+                accession: (found[-1] if (found := FTP_UPDATED.findall(tail)) else "")
+                for accession, tail in con.execute("SELECT _id, substr(data, -1000) FROM cache")
+            }
+        finally:
+            con.close()
+
+    def _fetch_studies(self, accession_list):
+        """Yield query_sra's cache entry for each study of the list. `self.failed` counts the
+        studies NCBI could not be asked for, which get no entry."""
+        self.failed = 0
+        count = 0
+
+        logger.info("Retrieving Individual Study Metadata from API")
+
+        start = time.time()
+        with ThreadPoolExecutor(max_workers=KEYED_THREADS if self.ncbi_api_key else THREADS) as pool:
+            data = pool.map(self.query_sra, accession_list)
+            for item in data:
+                if item is None:
+                    self.failed += 1
+                else:
+                    yield item
+                count += 1
+                # NCBI is down, or refuses the API key: do not go through the whole list that way
+                if count == MIN_FAILED and self.failed == count:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise RuntimeError(f"NCBI could not be asked for any of the first {count} studies")
+                if count % 1000 == 0:
+                    end = time.time()
+                    logger.info("Retrieved {} Studies, 1000 in {} seconds".format(count, end - start))
+                    start = time.time()
+
+        logger.info("Asked NCBI for %s studies, %s could not be fetched", count, self.failed)
 
     def load_cache(self):
         fileloc = "https://ftp.ncbi.nlm.nih.gov/sra/reports/Metadata/SRA_Accessions.tab"
@@ -460,20 +568,9 @@ class NCBI_SRA(NDEDatabase):
             accession_list = accession_list[: self.DATA_LIMIT]
 
         logger.info("Total Studies Found: {}".format(len(accession_list)))
-        count = 0
 
-        logger.info("Retrieving Individual Study Metadata from API")
-
-        start = time.time()
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            data = pool.map(self.query_sra, accession_list)
-            for item in data:
-                yield item
-                count += 1
-                if count % 1000 == 0:
-                    end = time.time()
-                    logger.info("Retrieved 1000 Studies in {} seconds".format(end - start))
-                    start = time.time()
+        # A study that could not be fetched has no entry, so the next crawl's update asks for it
+        yield from self._fetch_studies(accession_list)
 
     def parse(self, studies):
         logger.info("Parsing Individual Study Metadata")
@@ -488,9 +585,10 @@ class NCBI_SRA(NDEDatabase):
 
             study_metadata = json.loads(study[1])
 
+            # No run: null in older entries, the list row alone in newer ones
             if study_metadata is None:
                 continue
-            if len(study_metadata) == 0:
+            if len(study_metadata) < 2:
                 continue
 
             logger.debug(f"Study: {study[0]} - {len(study_metadata) - 1} runs")
@@ -869,11 +967,6 @@ class NCBI_SRA(NDEDatabase):
         logger.info(f"Total large documents: {too_big}")
 
     def update_cache(self):
-        RETRIEVE_METHOD = False
-        start = time.time()
-
-        last_updated = self.retreive_last_updated()
-
         fileloc = "https://ftp.ncbi.nlm.nih.gov/sra/reports/Metadata/SRA_Accessions.tab"
         self._download_file(fileloc, "SRA_Accessions.tab")
 
@@ -881,36 +974,31 @@ class NCBI_SRA(NDEDatabase):
 
         filtered = self.read_live_studies()
 
-        if RETRIEVE_METHOD == True:
-            last_record = self.retrieve_last_record()
-            logger.info(f"Last Record: {last_record}")
-            accession_list = filtered[STUDY_COLUMNS].values.tolist()
-            # ignore studies before last_record
-            for i, study in enumerate(accession_list):
-                if study[0] == last_record:
-                    logger.info(f"Found last record at {i} out of {len(accession_list)}")
-                    accession_list = accession_list[i:]
-                    break
-        else:
-            new_studies = filtered[filtered["Updated"] > last_updated]
-            accession_list = new_studies[STUDY_COLUMNS].values.tolist()
-            logger.info("Total Studies Found: {}".format(len(accession_list)))
+        # A study is fetched when it has no cache entry, or when the list gives it a later Updated
+        # than the one its entry was fetched with. NCBI adds studies and changes to the list weeks
+        # late, dated as of the event, so "later than the last crawl" would miss them. Studies
+        # without an entry come first: a crawl that is stopped has at least those.
+        fetched_with = filtered["Accession"].map(self._fetched_with())
+        new = fetched_with.isna()
+        changed = ~new & (filtered["Updated"] > fetched_with.fillna(""))
+        accession_list = (
+            filtered[new][STUDY_COLUMNS].values.tolist() + filtered[changed][STUDY_COLUMNS].values.tolist()
+        )
+        logger.info(
+            "Total Studies Found: %s (%s without a cache entry, %s changed since they were fetched)",
+            len(accession_list),
+            new.sum(),
+            changed.sum(),
+        )
 
         if self.DATA_LIMIT:
             accession_list = accession_list[: self.DATA_LIMIT]
 
-        count = 0
+        yield from self._fetch_studies(accession_list)
 
-        logger.info("Retrieving Individual Study Metadata from API")
+        # The studies fetched are in the cache by now, and the next crawl asks only for the rest.
+        # Without too many of them this crawl is not saved.
+        if self.failed > max(MIN_FAILED, MAX_FAILED_SHARE * len(accession_list)):
+            raise RuntimeError(f"NCBI could not be asked for {self.failed} of {len(accession_list)} studies")
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            data = pool.map(self.query_sra, accession_list)
-            for item in data:
-                yield item
-                count += 1
-                if count % 1000 == 0:
-                    end = time.time()
-                    logger.info("Retrieved {} Studies in {} seconds".format(count, end - start))
-                    start = time.time()
-
-        self.insert_last_updated()
+        self.insert_last_updated(self.list_day)

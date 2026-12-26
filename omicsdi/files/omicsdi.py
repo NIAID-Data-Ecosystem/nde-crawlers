@@ -3,7 +3,7 @@ import xml.etree.ElementTree as ET
 
 import requests
 from parse import parse
-from tenacity import RetryCallState, retry, retry_if_exception, stop_after_attempt, wait_fixed
+from tenacity import RetryCallState, retry, retry_if_exception, stop_after_attempt, wait_exponential, wait_fixed
 
 logging.basicConfig(
     format="%(asctime)s %(levelname)-8s %(name)s %(message)s",
@@ -51,6 +51,32 @@ def fetch_url(url):
     return response
 
 
+def log_listing_retry(retry_state: RetryCallState):
+    """
+    Log the listing page being retried, the attempt number and the error.
+    """
+    url = retry_state.args[0]
+    error = retry_state.outcome.exception()
+    logger.warning(f"Retrying listing page: {url} (Attempt {retry_state.attempt_number}) after error: {error}")
+
+
+@retry(
+    stop=stop_after_attempt(6),
+    wait=wait_exponential(multiplier=30, max=600),
+    reraise=True,
+    before_sleep=log_listing_retry,
+)
+def fetch_listing_page(url):
+    """
+    Fetch a page of dataset ids from the EBI Search API.
+    A page that still fails fails the whole crawl, so unlike fetch_url this retries on any
+    error, up to 6 attempts, waiting 30 seconds, then 1, 2, 4 and 8 minutes between them.
+    """
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    return response
+
+
 def get_dataset_names():
     """
     Fetch the dataset names from the XML file and return them as a list.
@@ -91,16 +117,18 @@ def get_dataset_ids(dataset_name):
     hits = 1
     while start < hits:
         size = 1000
-        response = fetch_url(
+        response = fetch_listing_page(
             f"https://www.ebi.ac.uk/ebisearch/ws/rest/{dataset_name}?query=*:*&size={size}&start={start}"
         )
 
         # Parse the XML content
         root = ET.fromstring(response.content)
 
+        # Extract the total number of hits from every page: the next page is only fetched once
+        # this one's datasets are, hours apart for a large repository, and the count can change
+        # meanwhile (asking for a start at or past it gets a 400)
+        hits = int(root.find(".//hitCount").text)
         if start == 0:
-            # Extract the total number of hits from the response
-            hits = int(root.find(".//hitCount").text)
             logger.info(f"Total hits for dataset {dataset_name}: {hits}")
 
         # Extract all 'id' attributes within 'entry' tags
@@ -113,6 +141,9 @@ def get_dataset_ids(dataset_name):
                     yield entry_id
             start += len(entry_ids)
             logger.info(f"Processed {start} entries for dataset: {dataset_name}")
+    # An empty page before the last hit ends the listing early
+    if start < hits:
+        raise RuntimeError(f"Listed only {start} of {hits} entries for dataset: {dataset_name}")
 
 
 def process_dataset_records(dataset_name, queue):

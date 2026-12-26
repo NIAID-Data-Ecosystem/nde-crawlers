@@ -1,6 +1,9 @@
 import datetime
+import http.client
 import logging
 import re
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -12,6 +15,20 @@ logger = logging.getLogger("bioproject-parser")
 BIOPROJECT_XML_URL = "https://ftp.ncbi.nlm.nih.gov/bioproject/bioproject.xml"
 BIOPROJECT_XML_PATH = "bioproject.xml"
 BIOPROJECT_SUMMARY_URL = "https://ftp.ncbi.nlm.nih.gov/bioproject/summary.txt"
+
+EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/{}.fcgi"
+# NCBI asks a client of its E-utilities to name itself; these are the names the SRA crawler gives.
+EUTILS_PARAMS = {"db": "bioproject", "retmode": "xml", "tool": "nde-crawlers", "email": "nde@scripps.edu"}
+# Without an API key NCBI allows three requests a second.
+EUTILS_DELAY = 0.5
+# Seconds to wait before each repeat of a failed request. A refusal for asking too fast is over
+# in seconds; an outage of an NCBI service has lasted hours, so the repeats take about six.
+EUTILS_WAITS = (2, 10, 60) + (600,) * 36
+# The ids asked of one search, which NCBI may answer with fewer, and the projects of one fetch.
+ESEARCH_PAGE = 100000
+EFETCH_BATCH = 200
+# How often the list of public projects is read before a list that does not add up fails the crawl.
+ESEARCH_READS = 3
 
 CATALOG = {"@type": "DataCatalog", "name": "NCBI BioProject", "url": "https://www.ncbi.nlm.nih.gov/bioproject/"}
 PROJECT_URL = "https://www.ncbi.nlm.nih.gov/bioproject/{}"
@@ -52,6 +69,26 @@ def _date(value):
     """The YYYY-MM-DD date that starts an XML date or dateTime, or None."""
     value = (value or "").strip()[:10]
     return value if DATE.fullmatch(value) else None
+
+
+def _compared(text):
+    """A project's title or name as the two are compared: lower case, no punctuation, single spaces."""
+    return " ".join(re.sub(r"[^\w\s]", "", text.casefold()).split())
+
+
+def _project_name(title, name):
+    """A record name from a project's Title and Name, which often repeat each other (#335)."""
+    title_words, name_words = _compared(title), _compared(name)
+    if not name_words or title_words == name_words:
+        return title or name
+    if not title_words:
+        return name
+    # One that holds the other as whole words says everything the other does.
+    if f" {name_words} " in f" {title_words} ":
+        return title
+    if f" {title_words} " in f" {name_words} ":
+        return name
+    return f"{title.rstrip('.')}. {name}"
 
 
 def _project_reference(accession):
@@ -166,8 +203,9 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
 
     A package's outer <Project> holds the project itself (an inner <Project>),
     its <Submission> (dates, submitting organization, access) and its <ProjectLinks>.
+    E-utilities serve a project as a <DocumentSummary> that holds the same three.
     """
-    project = package.find("Project")
+    project = package if package.tag == "DocumentSummary" else package.find("Project")
     project_elem = project.find("Project") if project is not None else None
     if project_elem is None:
         return None
@@ -193,13 +231,10 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
         output["url"] = PROJECT_URL.format(accession)
         output["includedInDataCatalog"]["archivedAt"] = output["url"]
 
-    # Extract title and name. Many projects repeat their title as their name (#335).
     title = (project_elem.findtext(".//ProjectDescr/Title") or "").strip()
     name = (project_elem.findtext(".//ProjectDescr/Name") or "").strip()
-    if title and name and " ".join(title.split()).casefold() != " ".join(name.split()).casefold():
-        output["name"] = f"{title}. {name}"
-    elif title or name:
-        output["name"] = title or name
+    if project_name := _project_name(title, name):
+        output["name"] = project_name
 
     # Extract description
     if desc := project_elem.findtext(".//ProjectDescr/Description"):
@@ -468,8 +503,85 @@ def parse_package(package: ET.Element, summary_data: Dict[str, Dict[str, str]]) 
     return output
 
 
+def _eutils(utility, params, whole):
+    """The XML that one of NCBI's E-utilities answers a POST of `params` with, asked for patiently.
+
+    A request that NCBI refuses for now (429) or fails (5xx), or that gets no answer or one that
+    is not `whole`, is repeated after each of EUTILS_WAITS; its last failure is raised.
+    """
+    data = urllib.parse.urlencode({**EUTILS_PARAMS, **params}).encode()
+    for wait in (*EUTILS_WAITS, None):
+        time.sleep(EUTILS_DELAY)
+        try:
+            with urllib.request.urlopen(EUTILS_URL.format(utility), data, timeout=300) as response:
+                answer = ET.fromstring(response.read())
+            if not whole(answer):
+                raise ValueError(f"NCBI's {utility} gave an incomplete answer")
+            return answer
+        except (OSError, http.client.HTTPException, ET.ParseError, ValueError) as error:
+            refused = isinstance(error, urllib.error.HTTPError) and error.code != 429 and error.code < 500
+            if refused or wait is None:
+                raise
+            logger.warning("NCBI's %s failed (%s), asking again in %d s", utility, error, wait)
+        time.sleep(wait)
+
+
+def missing_projects(dumped: set, summary_data: Dict[str, Dict[str, str]]) -> Generator[Dict[str, Any], None, None]:
+    """Yield the public projects that the bulk dump leaves out, fetched from NCBI's E-utilities.
+
+    The dump lacked 8,474 of NCBI's 1,131,741 public projects on 2026-12-24, 6,653 of them
+    registered in 2023 (PRJNA965110). Entrez lists every public project but the organism
+    overviews; those it lists that are not among `dumped`, the ids of the dump's packages,
+    are fetched and mapped as the dump's are. E-utilities serve a project's XML with runs of
+    whitespace collapsed, so its text can differ by a doubled space from what the dump would hold.
+    """
+
+    def listed(result):
+        # A search that failed inside NCBI can still be answered, with an error or a short list.
+        return result.find("ERROR") is None and int(result.findtext("Count", "0")) > len(dumped) / 2
+
+    # Entrez's list can change while its pages are read, so that they do not add up: it is then read again.
+    for _ in range(ESEARCH_READS):
+        ids = []
+        while True:
+            search = {"term": "all[filter]", "retstart": len(ids), "retmax": ESEARCH_PAGE}
+            result = _eutils("esearch", search, listed)
+            page = [uid.text for uid in result.iterfind("IdList/Id")]
+            ids += page
+            if not page or len(ids) >= int(result.findtext("Count")):
+                break
+        if len(set(ids)) == int(result.findtext("Count")):
+            break
+        logger.warning("Entrez listed %d of its %s projects, reading the list again", len(set(ids)), result.findtext("Count"))
+    else:
+        raise RuntimeError(f"Entrez listed {len(set(ids))} of its {result.findtext('Count')} projects")
+
+    missing = [uid for uid in ids if uid not in dumped]
+    logger.info("%d of the %d public projects in Entrez are not in the bulk dump", len(missing), len(ids))
+    # A dump that lacks a tenth of the projects is broken, and fetching that many would take hours.
+    if len(missing) > len(ids) / 10:
+        raise RuntimeError(f"The bulk dump lacks {len(missing)} of the {len(ids)} public projects")
+    count = 0
+    for start in range(0, len(missing), EFETCH_BATCH):
+        batch = missing[start : start + EFETCH_BATCH]
+        # A whole answer holds one <DocumentSummary> for each id.
+        records = _eutils(
+            "efetch", {"id": ",".join(batch)}, lambda answer: len(answer.findall("DocumentSummary")) == len(batch)
+        )
+        for record in records.iterfind("DocumentSummary"):
+            # The dump lists a project's links by the linked project's id, E-utilities in another order.
+            if (links := record.find("ProjectLinks")) is not None:
+                links[:] = sorted(
+                    links, key=lambda link: [int(ref.get("id")) for ref in link.iter() if (ref.get("id") or "").isdigit()]
+                )
+            if (output := parse_package(record, summary_data)) is not None:
+                count += 1
+                yield output
+    logger.info("Added %d of them from E-utilities", count)
+
+
 def parse() -> Generator[Dict[str, Any], None, None]:
-    """Parse BioProject XML and yield structured records."""
+    """Parse BioProject XML and yield structured records, then those of the public projects it lacks."""
     # Download the XML file
     download_bioproject_xml()
 
@@ -480,11 +592,14 @@ def parse() -> Generator[Dict[str, Any], None, None]:
     logger.info("Starting to parse BioProject XML")
     _, root = next(context)
     count = 0
+    dumped = set()
 
     for event, elem in context:
         if elem.tag != "Package":
             continue
 
+        if (archive_id := elem.find("Project/Project/ProjectID/ArchiveID")) is not None:
+            dumped.add(archive_id.get("id"))
         output = parse_package(elem, summary_data)
         elem.clear()
         root.clear()
@@ -497,3 +612,5 @@ def parse() -> Generator[Dict[str, Any], None, None]:
         yield output
 
     logger.info("Finished parsing %s BioProject records", count)
+
+    yield from missing_projects(dumped, summary_data)

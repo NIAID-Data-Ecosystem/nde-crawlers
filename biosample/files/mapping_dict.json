@@ -243,41 +243,20 @@
   "ngdc_sample_id": {
     "identifier": "value"
   },
-  "virus_identifier": {
-    "infectiousAgent": "value"
-  },
-  "gisaid_virus_name": {
-    "infectiousAgent": "value"
-  },
-  "serovar": {
-    "infectiousAgent": "value"
-  },
-  "serotype": {
-    "infectiousAgent": "value"
-  },
   "scientific_name": {
-    "species": "value",
-    "infectiousAgent": "value"
-  },
-  "strain": {
-    "species": "value",
-    "infectiousAgent": "value"
+    "species": "value"
   },
   "arrayexpress-species": {
-    "species": "value",
-    "infectiousAgent": "value"
+    "species": "value"
   },
   "sub_species": {
-    "species": "value",
-    "infectiousAgent": "value"
+    "species": "value"
   },
   "organism": {
-    "species": "value",
-    "infectiousAgent": "value"
+    "species": "value"
   },
   "species": {
-    "species": "value",
-    "infectiousAgent": "value"
+    "species": "value"
   },
   "derived_from": {
     "isBasedOn.identifier": "value"
@@ -413,9 +392,6 @@
     "species": "value"
   },
   "host_common_name": {
-    "species": "value"
-  },
-  "common_name": {
     "species": "value"
   },
   "cultivar": {

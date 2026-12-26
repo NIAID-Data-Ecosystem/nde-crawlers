@@ -300,6 +300,12 @@ EMPTY_CHUNK_LIMIT = int(os.getenv("EMPIAR_EMPTY_CHUNK_LIMIT", "3"))
 SLEEP = float(os.getenv("EMPIAR_SLEEP", "0.25"))
 TIMEOUT = int(os.getenv("EMPIAR_TIMEOUT", "120"))
 FETCH_FULL_RECORDS = os.getenv("EMPIAR_FETCH_FULL_RECORDS", "true").casefold() not in {"0", "false", "no"}
+# Seconds to wait before each further try of a failed request. EMPIAR's API has spells of HTTP 500 and
+# 503 that last minutes, up to a quarter of an hour; the tries outlast them.
+RETRY_WAITS = (15, 30, 60, 120, 240, 480)
+# An entry whose full record EMPIAR fails to serve, during the crawl and again at its end, keeps its
+# list record. More than this many such entries means the API is failing, and the crawl stops.
+MAX_LIST_ONLY = 10
 
 EMPIAR_ID_RE = re.compile(r"(\d+)$")
 DOI_IN_TEXT = re.compile(r"10\.\d{4,9}/[^\s\"<>]+")
@@ -402,31 +408,26 @@ def _entry_sort_key(accession):
         return 0
 
 
-def _fetch_entries(session, body, retries=3):
+def _fetch_entries(session, body):
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "nde-empiar-crawler/0.1",
     }
-    for attempt in range(1, retries + 1):
+    for wait in (*RETRY_WAITS, None):
         try:
             response = session.post(API_ENTRY_URL, data=str(body), headers=headers, timeout=TIMEOUT)
-            if response.status_code >= 500 and attempt < retries:
-                logger.warning("EMPIAR API returned %s for %s; retrying", response.status_code, body)
-                time.sleep(attempt)
-                continue
             response.raise_for_status()
             data = response.json()
             return data if isinstance(data, dict) else {}
         except requests.RequestException as exc:
-            if attempt == retries:
+            if wait is None:
                 raise
-            logger.warning("EMPIAR API request failed for %s: %s; retrying", body, exc)
-            time.sleep(attempt)
-    return {}
+            logger.warning("EMPIAR API request failed for %s: %s; retrying in %s s", body, exc, wait)
+            time.sleep(wait)
 
 
-def _fetch_entry(session, accession, retries=3):
+def _fetch_entry(session, accession, waits=RETRY_WAITS):
     headers = {
         "Accept": "application/json",
         "User-Agent": "nde-empiar-crawler/0.1",
@@ -435,13 +436,9 @@ def _fetch_entry(session, accession, retries=3):
     if not normalized_accession.startswith("EMPIAR-"):
         normalized_accession = f"EMPIAR-{_numeric_id(normalized_accession)}"
     url = GET_ENTRY_URL_TEMPLATE.format(accession=normalized_accession)
-    for attempt in range(1, retries + 1):
+    for wait in (*waits, None):
         try:
             response = session.get(url, headers=headers, timeout=TIMEOUT)
-            if response.status_code >= 500 and attempt < retries:
-                logger.warning("EMPIAR detail API returned %s for %s; retrying", response.status_code, normalized_accession)
-                time.sleep(attempt)
-                continue
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, dict):
@@ -452,19 +449,41 @@ def _fetch_entry(session, accession, retries=3):
                 return data[accession]
             return data if data.get("title") else {}
         except requests.RequestException as exc:
-            if attempt == retries:
+            if wait is None:
                 logger.warning("EMPIAR detail API request failed for %s: %s", normalized_accession, exc)
                 return {}
-            logger.warning("EMPIAR detail API request failed for %s: %s; retrying", normalized_accession, exc)
-            time.sleep(attempt)
-    return {}
+            logger.warning(
+                "EMPIAR detail API request failed for %s: %s; retrying in %s s", normalized_accession, exc, wait
+            )
+            time.sleep(wait)
 
 
-def _with_full_record(session, accession, record):
-    if not FETCH_FULL_RECORDS:
-        return record
-    full_record = _fetch_entry(session, accession)
-    return full_record or record
+def _full_records(session, entries, deferred):
+    """Yield each listed entry with its full record, which adds the entry DOI and the PDB links.
+
+    An entry EMPIAR serves no full record for is set aside in `deferred`, with its list record, for
+    another try at the end of the crawl. With more than MAX_LIST_ONLY set aside the crawl stops, so
+    that the hub keeps its previous load.
+    """
+    for accession in sorted(entries, key=_entry_sort_key):
+        if not FETCH_FULL_RECORDS:
+            yield accession, entries[accession]
+        elif full_record := _fetch_entry(session, accession):
+            yield accession, full_record
+        else:
+            deferred[accession] = entries[accession]
+            if len(deferred) > MAX_LIST_ONLY:
+                raise RuntimeError(f"EMPIAR served no full record for {len(deferred)} entries: {', '.join(deferred)}")
+            logger.warning("No full record for %s yet; it gets another try at the end of the crawl", accession)
+
+
+def _deferred_records(session, deferred):
+    """Yield each entry set aside, with its full record if one more request gets it, else with its list record."""
+    for accession, record in deferred.items():
+        full_record = _fetch_entry(session, accession, waits=())
+        if not full_record:
+            logger.warning("No full record for %s; keeping its list record, without entry DOI and PDB links", accession)
+        yield accession, full_record or record
 
 
 def _chunked(values, chunk_size):
@@ -544,15 +563,16 @@ def iter_empiar_records(
     crawl, scan numeric accession ranges and stop after several empty chunks.
     """
     session = requests.Session()
+    deferred = {}
 
     if ids is not None:
         normalized_ids = [str(value).replace("EMPIAR-", "").strip() for value in ids if str(value).strip()]
         for chunk in _chunked(normalized_ids, batch_size):
             body = ",".join(chunk)
             entries = _fetch_entries(session, body)
-            for accession in sorted(entries, key=_entry_sort_key):
-                yield accession, _with_full_record(session, accession, entries[accession])
+            yield from _full_records(session, entries, deferred)
             time.sleep(sleep)
+        yield from _deferred_records(session, deferred)
         return
 
     empty_chunks = 0
@@ -565,13 +585,13 @@ def iter_empiar_records(
         if entries:
             empty_chunks = 0
             logger.info("Fetched %d EMPIAR entries from %s", len(entries), body)
-            for accession in sorted(entries, key=_entry_sort_key):
-                yield accession, _with_full_record(session, accession, entries[accession])
+            yield from _full_records(session, entries, deferred)
         else:
             empty_chunks += 1
             logger.info("No EMPIAR entries found in %s (%d empty chunks)", body, empty_chunks)
         current = end + 1
         time.sleep(sleep)
+    yield from _deferred_records(session, deferred)
 
 
 def _person_from_author(raw_author, role=None):

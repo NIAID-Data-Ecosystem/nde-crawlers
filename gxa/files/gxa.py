@@ -69,13 +69,65 @@ HEALTH_CONDITION_SKIP_VALUES = {
 
 INFECTIOUS_AGENT_SKIP_VALUES = {
     "control",
+    "late control",
+    "microinjection with extracts of healthy plants",
+    "microinjection with extracts of nonviruliferous planthoppers",
     "mock",
+    "mock infected",
+    "mock infection",
+    "mock inoculated",
+    "mock retroviral transduction",
     "none",
     "normal",
     "not applicable",
     "not available",
+    "pbs control",
+    "sham infection",
+    "uninfected",
+    "uninfected control",
+    "uninjected",
     "untreated",
+    "vehicle",
+    # The control in comparisons such as "Fusarium pseudograminearum" vs "water".
+    "water",
 }
+
+# NCBI taxon ids for infection labels whose design file links no taxon, matched
+# case-insensitively from the start of the label. The hub resolves a label
+# without an id by the NCBI name it starts with, which drops the strain
+# ("Xanthomonas oryzae PXO99AME5" is a mutant of strain PXO99A), and knows
+# descriptions such as "virulent line of rice blast fungus" only while its
+# cached match of the name lasts.
+INFECTIOUS_AGENT_TAXA = [
+    (re.compile(pattern, re.IGNORECASE), taxon_id)
+    for pattern, taxon_id in (
+        (r"(?:a)?virulent (?:line of rice blast fungus|isolate of magnaporthe oryzae)$", "318829"),
+        (r"pseudomonas syringae pv\.? tomato (?:str\. )?dc3000\b", "223283"),
+        (r"streptococcus pneumoniae\b.*\btigr4\b", "170187"),
+        (r"streptococcus pneumoniae\b.*\bd39\b", "373153"),
+        (r"streptococcus pneumoniae\b.*\bg54\b", "512566"),
+        (r"xanthomonas oryzae pxo99a", "360094"),
+        (r"xanthomonas oryzae pv\.? oryzae\b", "64187"),
+        (r"human cytomegalovirus\b.*\btowne\b", "10363"),
+        (r"exserohilum turcicum et28a$", "671987"),
+        (r"e(?:\.|scherichia) coli op50\b", "637912"),
+        (r"escherichia coli o18\b", "1095706"),
+        (r"cystitis isolate uti89$", "364106"),
+        (r"staphylococcus aureus usa300$", "367830"),
+        (r"pr8 influenza virus$", "211044"),
+        # NCBI has no taxon for this strain: its subtype.
+        (r"influenza a virus \(a/scotland/20/1974\(h3n2\)\)$", "119210"),
+        (r"(?:infected with )?a/ca/04/2009 (?:influenza )?virus$", "641501"),
+        (r"(?:infected with )?a/nl/602/2009 virus$", "643212"),
+        (r"uv-inactivated sendai virus\b", "3052731"),
+        (r"m marinum-infected$", "1781"),
+        (r"herpes simplex virus g207$", "10298"),
+        (r"glv-1h153$", "10245"),
+        (r"microinjection with (?:insect|plant)-derived rice stripe virus$", "12331"),
+        # A synthetic construct of a bat SARS-like coronavirus: that virus.
+        (r"synthetic recombinant bat sars-like coronavirus$", "1508227"),
+    )
+]
 
 PROPERTY_NAME_ALIASES = {
     "development stage": "developmental stage",
@@ -791,6 +843,10 @@ def _infectious_agents(properties, design_terms, health_conditions):
                 continue
             term = _term_from_design(property_name, value, design_terms)
             if term:
+                if "identifier" not in term:
+                    taxon_id = next((taxon for pattern, taxon in INFECTIOUS_AGENT_TAXA if pattern.match(value)), None)
+                    if taxon_id:
+                        term["identifier"] = taxon_id
                 agents.append(term)
 
     conditions = health_conditions if isinstance(health_conditions, list) else [health_conditions]

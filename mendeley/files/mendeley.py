@@ -130,6 +130,9 @@ def parse():
                 urls.append("https://data.mendeley.com/public-api/datasets/" + relation[0].split("/")[-1])
 
         except StopIteration:
+            # Sickle also ends the list on a page with no records, no error and no token.
+            if records.oai_response.xml.find(".//" + sickle.oai_namespace + "ListRecords") is None:
+                raise RuntimeError(f"OAI-PMH page without ListRecords after {count - 1} records")
             logger.info("Finished Retrieving ids. Total ids: %s", count)
             # if StopIteration is raised, break from loop
             break
@@ -231,8 +234,13 @@ def parse():
             if publish_date := metadata.get("publish_date"):
                 output["datePublished"] = parser.parse(publish_date).strftime("%Y-%m-%d")
 
-            # Same text as the landing page's citation (JSON-LD citation.text).
-            if credit_names and all(credit_names) and (dataset_version := metadata.get("version")):
+            # Same text as the landing page's citation (JSON-LD citation.text); left out if a part is missing.
+            if (
+                credit_names
+                and all(credit_names)
+                and (dataset_version := metadata.get("version"))
+                and all(output.get(key) for key in ("datePublished", "name", "doi"))
+            ):
                 output["creditText"] = (
                     f"{'; '.join(credit_names)} ({output['datePublished'][:4]}), '{output['name']}', "
                     f"Mendeley Data, v{dataset_version}, http://doi.org/{output['doi']}"

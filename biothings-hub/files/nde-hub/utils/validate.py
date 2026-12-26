@@ -1,8 +1,9 @@
 """Per-document finishing touches applied to every record, by every source.
 
-These run at the tail of the upload pipeline, after the augmentation stages:
-clean the description, roll up `date`, score metadata completeness, drop
-placeholder terms and validate the document before it reaches MongoDB.
+Most run at the tail of the upload pipeline, after the augmentation stages:
+roll up `date`, drop placeholder terms, score metadata completeness and
+validate the document before it reaches MongoDB. Before the stages run
+`clean_description`, and `drop_placeholder_terms` on the term fields.
 """
 
 import datetime
@@ -40,11 +41,14 @@ from scores import (
 
 from .common import as_list
 from .schema_types import is_type_or_descendant
+from .taxonomy import PLACEHOLDER_TAXA
 
 AUGMENTED_FLAGS = ("fromPMID", "fromGPT", "fromEXTRACT", "fromNCT", "fromMDC")
 
 CONDITIONS_OF_ACCESS = ["Closed", "Open", "Restricted", "Embargoed", "Varied", "Unknown"]
 CREATIVE_WORK_STATUS = ["Bespoke", "Available", "Backordered", "Retired"]
+# The record types NDE_schema.jsonld gives a `version`, which is text.
+VERSIONED_TYPES = ("Dataset", "ResourceCatalog", "DataCollection")
 
 # Placeholders sources emit as terms; nothing upstream strips them.
 PLACEHOLDER_TERMS = frozenset(
@@ -73,8 +77,20 @@ PLACEHOLDER_TERMS = frozenset(
     }
 )
 
+# What sources give where an organism belongs for a sample taken from the environment and
+# not from a host. NCBI's "environmental samples" taxa name no organism either.
+NOT_ORGANISMS = frozenset({"env", "environment", "environmental", "environmental sample", "environmental samples"})
+
 # What a place named by a placeholder can still tell us; such a place loses only its name.
 _PLACE_DETAILS = ("geo", "identifier", "alternateName")
+
+# The fields drop_placeholder_terms cleans: all of them in finalize; before the stages, the
+# fields terms looks up, so a lookup can't turn "not specified" into a term.
+PLACEHOLDER_FIELDS = ("species", "infectiousAgent", "healthCondition", "measurementTechnique", "spatialCoverage")
+TERM_FIELDS = ("species", "infectiousAgent", "healthCondition")
+_TAXON_FIELDS = ("species", "infectiousAgent")
+# A taxon id as records give it: "32644", "NCBITaxon:32644", "NCBITaxon_32644".
+_TAXON_ID = re.compile(r"^(?:ncbitaxon[:_])?(\d+)$", re.IGNORECASE)
 
 _BREAK_TAGS = re.compile(
     r"(<br\s*/?>|</(?:p|div|h[1-6]|li|dt|dd|tr|td|th|blockquote|pre|table|ul|ol|section)\s*>)", re.IGNORECASE
@@ -148,14 +164,23 @@ def _strip_html(description) -> str:
     return html.fromstring(text).text_content()
 
 
-def drop_placeholder_terms(doc: Dict) -> Dict:
-    """Strip placeholder entries ("unknown", "not applicable") from the term fields and spatialCoverage."""
-    for field in ("species", "infectiousAgent", "healthCondition", "measurementTechnique", "spatialCoverage"):
+def drop_placeholder_terms(doc: Dict, fields=PLACEHOLDER_FIELDS) -> Dict:
+    """Strip placeholder entries from `fields`: the term fields and spatialCoverage by default.
+
+    A placeholder is named like "unknown" or "not applicable"; in species and
+    infectiousAgent, also a term for a taxon that names no organism
+    ("unidentified", "cellular organisms": `PLACEHOLDER_TAXA`), whether the
+    source gave it or a lookup made it from a word such as "biota" or "other",
+    and an entry named for the environment a sample came from (`NOT_ORGANISMS`).
+    """
+    for field in fields:
         if field not in doc:
             continue
         value = doc[field]
         kept = []
         for entry in as_list(value):
+            if field in _TAXON_FIELDS and (_is_placeholder_taxon(entry) or _is_not_organism(_entry_name(entry))):
+                continue
             if _is_placeholder_term(_entry_name(entry)):
                 if field != "spatialCoverage" or not any(entry.get(key) for key in _PLACE_DETAILS):
                     continue
@@ -176,6 +201,17 @@ def _is_placeholder_term(name):
     if not isinstance(name, str):
         return False
     return name.lower().strip() in PLACEHOLDER_TERMS
+
+
+def _is_not_organism(name):
+    return isinstance(name, str) and name.lower().replace("_", " ").strip() in NOT_ORGANISMS
+
+
+def _is_placeholder_taxon(entry):
+    if not isinstance(entry, dict):
+        return False
+    match = _TAXON_ID.match(str(entry.get("identifier") or "").strip())
+    return bool(match) and match.group(1) in PLACEHOLDER_TAXA
 
 
 # A year or year-month date, which `fromisoformat` rejects.
@@ -415,7 +451,11 @@ def check_schema(doc: Dict) -> Dict:
             "includedInDataCatalog.archivedAt is None in one or more items",
         )
 
-    check(doc.get("version", None) is None, "Remove version field")
+    version = doc.get("version")
+    check(
+        version is None or (isinstance(version, str) and doc.get("@type") in VERSIONED_TYPES),
+        "version is text, and only for %s" % ", ".join(VERSIONED_TYPES),
+    )
 
     if coa := doc.get("conditionsOfAccess"):
         check(

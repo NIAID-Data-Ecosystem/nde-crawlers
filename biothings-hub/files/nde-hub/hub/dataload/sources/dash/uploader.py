@@ -1,4 +1,7 @@
+import copy
+
 from hub.dataload.nde import NDESourceUploader
+from hub.dataload.sources.dbgap.uploader import HOMO_SAPIENS
 
 
 class dashUploader(NDESourceUploader):
@@ -13,3 +16,16 @@ class dashUploader(NDESourceUploader):
             }
         }
     }
+
+    def post_process(self, doc):
+        """Every NICHD DASH study is of people or of human specimens: of the 273 on 2026-12-24, 268
+        count participants by race, ethnicity or life stage, and the other five are of communities,
+        care programs, donor milk and trophoblast cells. Set here rather than in the crawler, as
+        for dbGaP, so the descriptions stage, which skips records that have species, still reads
+        infectious agents."""
+        species = doc.get("species", [])
+        if not isinstance(species, list):
+            species = [species]
+        others = [term for term in species if not (isinstance(term, dict) and term.get("identifier") == "9606")]
+        doc["species"] = [copy.deepcopy(HOMO_SAPIENS)] + others
+        return doc
