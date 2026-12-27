@@ -9,7 +9,8 @@ import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 from time import sleep
 from urllib.error import ContentTooShortError
 
@@ -530,30 +531,39 @@ class NCBI_SRA(NDEDatabase):
             con.close()
 
     def _fetch_studies(self, accession_list):
-        """Yield query_sra's cache entry for each study of the list. `self.failed` counts the
-        studies NCBI could not be asked for, which get no entry."""
+        """Yield query_sra's cache entry for each study of the list, as the studies are fetched.
+        `self.failed` counts the studies NCBI could not be asked for, which get no entry."""
         self.failed = 0
         count = 0
 
         logger.info("Retrieving Individual Study Metadata from API")
 
+        threads = KEYED_THREADS if self.ncbi_api_key else THREADS
+        studies = iter(accession_list)
         start = time.time()
-        with ThreadPoolExecutor(max_workers=KEYED_THREADS if self.ncbi_api_key else THREADS) as pool:
-            data = pool.map(self.query_sra, accession_list)
-            for item in data:
-                if item is None:
-                    self.failed += 1
-                else:
-                    yield item
-                count += 1
-                # NCBI is down, or refuses the API key: do not go through the whole list that way
-                if count == MIN_FAILED and self.failed == count:
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    raise RuntimeError(f"NCBI could not be asked for any of the first {count} studies")
-                if count % 1000 == 0:
-                    end = time.time()
-                    logger.info("Retrieved {} Studies, 1000 in {} seconds".format(count, end - start))
-                    start = time.time()
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            # Two studies a thread are under way or waiting, and an entry is yielded, and so cached,
+            # when its study is done. Taken in list order (pool.map), the entries of all the studies
+            # fetched after a slow one waited for it in memory, lost if the crawl stopped before.
+            pending = {pool.submit(self.query_sra, study) for study in islice(studies, 2 * threads)}
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                pending.update(pool.submit(self.query_sra, study) for study in islice(studies, len(done)))
+                for future in done:
+                    item = future.result()
+                    if item is None:
+                        self.failed += 1
+                    else:
+                        yield item
+                    count += 1
+                    # NCBI is down, or refuses the API key: do not go through the whole list that way
+                    if count == MIN_FAILED and self.failed == count:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        raise RuntimeError(f"NCBI could not be asked for any of the first {count} studies")
+                    if count % 1000 == 0:
+                        end = time.time()
+                        logger.info("Retrieved {} Studies, 1000 in {} seconds".format(count, end - start))
+                        start = time.time()
 
         logger.info("Asked NCBI for %s studies, %s could not be fetched", count, self.failed)
 
