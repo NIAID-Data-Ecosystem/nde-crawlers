@@ -102,6 +102,9 @@ RUN_SELECTOR_URL = "https://www.ncbi.nlm.nih.gov/Traces/study/?acc={}"
 DBGAP_STUDY_URL = "https://www.ncbi.nlm.nih.gov/projects/gap/cgi-bin/study.cgi?study_id={}"
 # Like isBasedOn, distribution lists at most this many runs
 MAX_RUN_FILES = 100
+# parse() builds a record from the last rows of a study's cache entry, at most this many, the
+# entry's list row among them. So no more of a study's runs than these are fetched.
+MAX_ENTRY_ROWS = 18_000
 MONTHS = {
     month: i
     for i, month in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)
@@ -388,7 +391,13 @@ class NCBI_SRA(NDEDatabase):
         return int(count_el.text), search_root.find("WebEnv").text, search_root.find("QueryKey").text
 
     def _runs_for_term(self, term):
-        """The run-level metadata NCBI eutils has for an esearch term: a list, empty when it finds none."""
+        """The run-level metadata NCBI eutils has for an esearch term: a list, empty when it finds none.
+
+        Of a study with more runs than parse() uses, only the ones it uses: the answer is read a
+        page at a time from its end, back to the page that completes the last MAX_ENTRY_ROWS rows
+        of the entry. Read whole, a study of 2.7 million experiments takes 5,400 requests and
+        more than a day, and its entry of 9 GB is more than the cache can store.
+        """
         count, webenv, query_key = self._ask(
             ESEARCH_URL,
             {
@@ -401,11 +410,14 @@ class NCBI_SRA(NDEDatabase):
             self._read_esearch,
         )
 
-        all_data = []
-        retstart = 0
+        pages = []
+        rows = 0
+        end = count
         retmax = 500
 
-        while retstart < count:
+        # The entry's last row is the list row, so parse() uses one run fewer than MAX_ENTRY_ROWS
+        while end > 0 and rows < MAX_ENTRY_ROWS - 1:
+            retstart = max(0, end - retmax)
             # efetch sends text/xml with no charset, so res.text would decode the UTF-8 body as Latin-1
             batch = self._ask(
                 EFETCH_URL,
@@ -414,15 +426,16 @@ class NCBI_SRA(NDEDatabase):
                     "WebEnv": webenv,
                     "query_key": query_key,
                     "retstart": retstart,
-                    "retmax": retmax,
+                    "retmax": end - retstart,
                 },
                 120,
                 lambda res: self._parse_efetch_xml(res.content),
             )
-            all_data.extend(batch)
-            retstart += retmax
+            pages.append(batch)
+            rows += len(batch)
+            end = retstart
 
-        return all_data
+        return [row for batch in reversed(pages) for row in batch]
 
     def _fetch_study_metadata(self, study_acc, bio_project=None):
         """Fetch run-level metadata for a study from NCBI eutils.
@@ -606,9 +619,9 @@ class NCBI_SRA(NDEDatabase):
 
             logger.debug(f"Study: {study[0]} - {len(study_metadata) - 1} runs")
 
-            if len(study_metadata) > 18000:
-                logger.info(f"{study[0]} has more than 18000 records: {len(study_metadata)}")
-                study_metadata = study_metadata[-18000:]
+            if len(study_metadata) > MAX_ENTRY_ROWS:
+                logger.info(f"{study[0]} has more than {MAX_ENTRY_ROWS} records: {len(study_metadata)}")
+                study_metadata = study_metadata[-MAX_ENTRY_ROWS:]
                 too_big += 1
 
             ftp_info = study_metadata.pop()
