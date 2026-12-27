@@ -367,9 +367,12 @@ class NCBI_SRA(NDEDatabase):
                 res.raise_for_status()
                 return read(res)
             except (requests.exceptions.RequestException, ET.ParseError, FetchFailed) as e:
+                # A request error quotes the address that was asked, and that address holds the API key.
+                # The error is not chained either: a traceback would print the original text.
+                error = str(e).replace(self.ncbi_api_key, "***") if self.ncbi_api_key else str(e)
                 if attempt == REQUEST_TRIES:
-                    raise FetchFailed(str(e)) from e
-                logger.warning(f"Request error, try {attempt} of {REQUEST_TRIES}: {e}")
+                    raise FetchFailed(error) from None
+                logger.warning(f"Request error, try {attempt} of {REQUEST_TRIES}: {error}")
                 sleep(5 * attempt)
 
     @staticmethod
