@@ -7,6 +7,7 @@
 
 import logging
 import re
+from urllib.parse import quote
 
 import requests
 import scrapy
@@ -67,7 +68,8 @@ class USIDNETSpider(scrapy.Spider):
     async def start(self):
         for catalog_id, doc in self.get_ids():
             yield scrapy.Request(
-                url=f"{PAGE_PREFIX}Sample_Detail.aspx?Ref={catalog_id}", callback=self.parse, meta={"doc": doc}
+                # some ids end in a space, and Coriell has their page only under the id with the space
+                url=f"{PAGE_PREFIX}Sample_Detail.aspx?Ref={quote(catalog_id)}", callback=self.parse, meta={"doc": doc}
             )
 
 
