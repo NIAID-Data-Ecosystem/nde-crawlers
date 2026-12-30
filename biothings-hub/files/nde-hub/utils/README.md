@@ -36,7 +36,7 @@ flowchart LR
     sheets["Google Sheets"] -.->|"drive_lookups"| files["curated lookup files"]
     files -.-> pipeline
     pipeline -.->|"requests"| apis["external APIs"]
-    pipeline -.->|"EXTRACT_URL"| tagger["EXTRACT tagger<br/>Docker container on the hub host"]
+    pipeline -.->|"EXTRACT_URL"| tagger["EXTRACT tagger<br/>our Docker container"]
 ```
 
 | Base class ([nde.py](../hub/dataload/nde.py)) | ES mapping | Sources |
@@ -179,7 +179,7 @@ flowchart LR
         idfiles["PMID / PMCID / DOI files<br/>Europe PMC, NCBI"]
         bq["Make Data Count<br/>BigQuery"]
         apis["external APIs"]
-        tagger["EXTRACT tagger<br/>container on the hub host"]
+        tagger["EXTRACT tagger<br/>our Docker container"]
         sheets["Google Sheets"]
         curators["curators"]
         ghrepo["nde-metadata-corrections<br/>GitHub"]
@@ -297,7 +297,7 @@ Hub sources load these into the Mongo src database. Stages read them through [lo
 
 ### EXTRACT tagger
 
-The descriptions stage finds species and diseases in a record's text with JensenLab's tagger, the engine and dictionary behind EXTRACT (tagger.jensenlab.org). The hub runs its own copy: the `nde-extract-tagger` Docker container on the hub host, built from [extract-tagger](../../../../extract-tagger/README.md). The dictionary is in the image, so tagging calls no outside service. The extract-tagger README covers building and running the container, and its extra stop list.
+The descriptions stage finds species and diseases in a record's text with JensenLab's tagger, the engine and dictionary behind EXTRACT (tagger.jensenlab.org). The hub runs its own copy: the `nde-extract-tagger` Docker container, on the hub host or another machine, built from [extract-tagger](../../../../extract-tagger/README.md). The dictionary is in the image, so tagging calls no outside service. The extract-tagger README covers building and running the container, and its extra stop list.
 
 - The stage sends one `POST` to `EXTRACT_URL` (default `http://localhost:8020/GetEntities`) for each record whose text has no stored answer: `document` is the text, `entity_types` is `-2` (species), `-26` (diseases) or both, and `format` is `tsv`.
 - Answers are kept in `extract_species` and `extract_disease`, keyed by the record's `_id` and a digest of its text, and never expire. A record is sent again only when its text changes.
@@ -306,7 +306,7 @@ The descriptions stage finds species and diseases in a record's text with Jensen
 
 ### External services
 
-The [EXTRACT tagger](#extract-tagger) runs on the hub host and isn't listed here.
+The [EXTRACT tagger](#extract-tagger) is our own container and isn't listed here.
 
 | Service | Endpoint | Used by | Answers kept in | Setting |
 |---|---|---|---|---|
@@ -363,7 +363,7 @@ Settings that utils and the lookup sources read from `config` ([config.py](../co
 | `MDC_GOOGLE_CREDENTIALS` | `mdc` dumper: service-account key file for BigQuery | `None`: dumper disabled |
 | `DATA_ARCHIVE_ROOT` | every source's dump folders, lookup sources included | `/data/nde-hub/datasources` |
 | `NDE_CONTACT_EMAIL` | `common.USER_AGENT`, sent to Crossref funders, UniProt, MyTaxon (terms) and the BioThings ontology APIs, and funding's Crossref `mailto` (polite pool): a project address API operators can write to | `None`: the User-Agent names the project and its URL only, and no `mailto` is sent |
-| `EXTRACT_URL` | descriptions: the `GetEntities` endpoint of the [EXTRACT tagger](#extract-tagger) container. A hub that runs in a container reaches the tagger by its container name instead ([extract-tagger](../../../../extract-tagger/README.md)). Not tagger.jensenlab.org: it refuses the hub's volume and long texts | `http://localhost:8020/GetEntities` |
+| `EXTRACT_URL` | descriptions: the `GetEntities` endpoint of the [EXTRACT tagger](#extract-tagger) container. Set it in `config_local.py` when the tagger runs on another machine, or when the hub runs in a container ([extract-tagger](../../../../extract-tagger/README.md)). Not tagger.jensenlab.org: it refuses the hub's volume and long texts | `http://localhost:8020/GetEntities` |
 
 Paths set in the modules: `cache.DB_PATH`, `measurement_technique.LOOKUP_DIR`, `nctid.CSV_FILE`, `disambiguating_description.LOOKUP_DIR`, `topic_category.LOOKUP_DIR` and `CACHE_DIR`, `additional_type.LOOKUP_DIR`, `catalog_identifier.LOOKUP_FILE`. They are fixed: they don't follow `DATA_FOLDER`. `nctid.CSV_FILE` is under `/nvme`, not `/data`.
 

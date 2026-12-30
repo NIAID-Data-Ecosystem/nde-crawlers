@@ -58,7 +58,7 @@ The counters are defined in the [pipeline.py](pipeline.py) docstring. Stages als
 | record size | BSON of 16 MiB or more | dropped in `finalize`; warning |
 | record size (mdc) | more than 300 new `citedBy` entries and BSON over 15 MiB | those entries removed, the counter kept; warning |
 
-Start the tagger and wait for `healthy` in `docker ps` before starting uploads. Don't replace it while uploads run.
+Start the tagger and wait for `healthy` in `docker ps`, on the machine it runs on, before starting uploads. Don't replace it while uploads run.
 
 ## After a change
 
