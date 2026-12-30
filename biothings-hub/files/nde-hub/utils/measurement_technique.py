@@ -4,7 +4,8 @@ Runs for records with a `measurementTechnique` when the source has a mapping
 CSV in `/data/nde-hub/standardizers/measurement_technique_lookup/`. Each row
 maps a repository technique to an ontology term, optionally routing it to a
 different field (`Field` column, e.g. `keywords`). A row whose manually mapped
-term is `DELETE` removes the repository technique instead.
+term is `DELETE` removes the repository technique instead, and one whose term
+is `NONE` leaves it as the repository gives it.
 
 The CSVs are curated in the "mt mappings" Google Sheet; when the hub is
 configured for it, each upload refreshes the source's CSV from its tab first
@@ -25,6 +26,8 @@ LOOKUP_DIR = "/data/nde-hub/standardizers/measurement_technique_lookup"
 
 # Curators map placeholder techniques ("Not available", "not known") to this.
 DELETE = "DELETE"
+# And a technique no ontology has a term for yet to this: it stays in the record, without a term.
+NO_TERM = "NONE"
 
 
 def lookup_file(source):
@@ -100,6 +103,9 @@ def load_mapping(source):
 
             if manually_mapped.upper() == DELETE:
                 mapping.setdefault(repo_technique, [])
+                continue
+            if manually_mapped.upper() == NO_TERM:
+                # Read as a term it would be named "NONE", which the placeholder cleanup then removes.
                 continue
 
             if not url:
