@@ -257,7 +257,7 @@ def get_all_addtype_records():
     handle.close()
 
     retmax = 10000
-    idlist = []
+    idlist = set()
     for retstart in range(0, total, retmax):
         handle = Entrez.esearch(
             db="biosample",
@@ -269,7 +269,7 @@ def get_all_addtype_records():
         )
         record = json.load(handle)
         handle.close()
-        idlist.extend(record["esearchresult"]["idlist"])
+        idlist.update(record["esearchresult"]["idlist"])
         logger.info(f"Fetched {min(retstart + retmax, total)} of {total} records")
     return idlist
 
@@ -410,6 +410,58 @@ def parse_xml(sample_dict, output, sample_mapping, nde_mapping):
     fold_locations(output)
 
 
+# Frequent host names that NCBI Taxonomy lists under one taxon only: (taxon id, scientific name).
+HOST_TAXA = {
+    "homo sapiens": ("9606", "Homo sapiens"),
+    "human": ("9606", "Homo sapiens"),
+    "mus musculus": ("10090", "Mus musculus"),
+    "house mouse": ("10090", "Mus musculus"),
+    "rattus norvegicus": ("10116", "Rattus norvegicus"),
+    "bos taurus": ("9913", "Bos taurus"),
+    "sus scrofa": ("9823", "Sus scrofa"),
+    "pig": ("9823", "Sus scrofa"),
+    "sus scrofa domesticus": ("9825", "Sus scrofa domesticus"),
+    "gallus gallus": ("9031", "Gallus gallus"),
+    "chicken": ("9031", "Gallus gallus"),
+    "macaca mulatta": ("9544", "Macaca mulatta"),
+    "canis lupus familiaris": ("9615", "Canis lupus familiaris"),
+    "dog": ("9615", "Canis lupus familiaris"),
+    "felis catus": ("9685", "Felis catus"),
+    "ovis aries": ("9940", "Ovis aries"),
+    "capra hircus": ("9925", "Capra hircus"),
+    "equus caballus": ("9796", "Equus caballus"),
+    "danio rerio": ("7955", "Danio rerio"),
+    "arabidopsis thaliana": ("3702", "Arabidopsis thaliana"),
+    "zea mays": ("4577", "Zea mays"),
+    "oryza sativa": ("4530", "Oryza sativa"),
+    "triticum aestivum": ("4565", "Triticum aestivum"),
+    "solanum lycopersicum": ("4081", "Solanum lycopersicum"),
+    "glycine max": ("3847", "Glycine max"),
+}
+
+
+def tidy_species(output):
+    """Give a name-only species entry in HOST_TAXA its taxon id, and drop one for a taxon the record already gives."""
+    entries = output.get("species")
+    entries = entries if isinstance(entries, list) else [entries] if entries else []
+    ids = {str(entry["identifier"]) for entry in entries if entry.get("identifier")}
+    names = {entry["name"].strip().casefold() for entry in entries if entry.get("identifier") and entry.get("name")}
+    kept = []
+    for entry in entries:
+        if not entry.get("identifier"):
+            name = (entry.get("name") or "").strip().casefold()
+            if name in names:
+                continue
+            if taxon := HOST_TAXA.get(name):
+                if taxon[0] in ids:
+                    continue
+                ids.add(taxon[0])
+                entry = {"@type": "DefinedTerm", "identifier": taxon[0], "name": taxon[1]}
+        kept.append(entry)
+    if kept:
+        output["species"] = kept[0] if len(kept) == 1 else kept
+
+
 def build_record(uid, sample, id_list, sample_mapping, nde_mapping):
     """Build one NDE Sample document from an esummary record. Returns None without an accession."""
     if not sample.get("accession"):
@@ -475,6 +527,7 @@ def build_record(uid, sample, id_list, sample_mapping, nde_mapping):
     sample_dict = xmltodict.parse(xml_string) if xml_string else {}
     if sample_dict:
         parse_xml(sample_dict, output, sample_mapping, nde_mapping)
+    tidy_species(output)
     return output
 
 

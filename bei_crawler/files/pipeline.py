@@ -36,6 +36,29 @@ def insert_value(d, key, value, extend=False):
 
 PMID_RE = re.compile(r"PubMed:\s*(\d+)")
 
+# NCBI taxon ids for organism names the hub would resolve to another taxon:
+# "SARS-Related Coronavirus 2" is SARS-CoV-2, but the hub reads it as NCBI's
+# "SARS-related coronavirus" species followed by a qualifier, "2".
+ORGANISM_TAXA = {
+    "sars-related coronavirus 2": "2697049",
+}
+
+# "Organism:" values that name no organism. MPN is the compound NR-4016.
+NOT_ORGANISMS = {"chemical", "mpn"}
+
+
+def species_term(name):
+    """DefinedTerm for an "Organism:" or "Taxonomy:" name, with its taxon id when ORGANISM_TAXA has one."""
+    term = {"@type": "DefinedTerm", "name": name}
+    if taxon_id := ORGANISM_TAXA.get(name.strip().casefold()):
+        term["identifier"] = taxon_id
+    return term
+
+
+def is_chemical(organism, title):
+    """True when "Organism:" holds a compound: BEI titles these "Chemical, Maraviroc" or "Ritonavir, Chemical"."""
+    return organism.strip().casefold() in NOT_ORGANISMS or title.strip().casefold().endswith(", chemical")
+
 
 def storage_temperature(text):
     """QuantitativeValue for "Store at:"; numbers only for "N°C" and "N°C or colder"."""
@@ -94,8 +117,8 @@ class BeiItemProcessorPipeline:
                 {"@type": "CreativeWork", "identifier": accession, "url": url} for url, accession in links.items()
             ]
 
-        if name := item.get("Organism:"):
-            insert_value(output, "species", {"@type": "DefinedTerm", "name": name})
+        if (name := item.get("Organism:")) and not is_chemical(name, item.get("title", "")):
+            insert_value(output, "species", species_term(name))
 
         # Page title is the catalog number followed by the product title.
         if name := re.sub(rf"^{re.escape(_id)}\s*", "", item.get("title", ""), flags=re.I):
@@ -184,7 +207,7 @@ class BeiItemProcessorPipeline:
 
         if not "Organism:" in item and "Taxonomy:" in item:
             name = item.get("Taxonomy:")
-            insert_value(output, "species", {"@type": "DefinedTerm", "name": name})
+            insert_value(output, "species", species_term(name))
 
         if additional_property := item.get("Growth Conditions:"):
             insert_value(output, "additionalProperty", {"@type": "PropertyValue", "name": "Growth Conditions", "value": additional_property})

@@ -34,8 +34,6 @@ HTML_DETAILS_CACHE_PATH = os.getenv("MASSIVE_HTML_DETAILS_CACHE", "/cache/massiv
 HTML_DETAIL_SLEEP = float(os.getenv("MASSIVE_HTML_DETAIL_SLEEP", "1.0"))
 HTML_CACHE_SAVE_INTERVAL = int(os.getenv("MASSIVE_HTML_CACHE_SAVE_INTERVAL", "100"))
 USE_SQL_CACHE = os.getenv("MASSIVE_USE_SQL_CACHE", "true").casefold() in {"1", "true", "yes", "y"}
-SQL_CACHE_EXPIRE_DAYS = int(os.getenv("MASSIVE_SQL_CACHE_EXPIRE_DAYS", "30"))
-UPDATE_KNOWN_PAGE_LIMIT = int(os.getenv("MASSIVE_UPDATE_KNOWN_PAGE_LIMIT", "1"))
 # The dataset history behind the dataset page's "Dataset History", for release and update dates.
 FETCH_HISTORY = os.getenv("MASSIVE_FETCH_HISTORY", "true").casefold() in {"1", "true", "yes", "y"}
 HISTORY_URL = f"{BASE_URL}/MassiveServlet"
@@ -688,7 +686,10 @@ def _validate_record_count(count, total_rows=None, skipped=0, expected_floor=Non
 
 class MassIVEDatabase(NDEDatabase):
     SQL_DB = "massive.db"
-    EXPIRE = dt.timedelta(days=SQL_CACHE_EXPIRE_DAYS)
+    # The listing is read in full at every crawl, a request per 1,000 datasets: a dataset can be
+    # made public long after it was created, so new ones are not all among the newest listed.
+    # The lookups per dataset (its page, its history) keep their own caches.
+    NO_CACHE = True
 
     def __init__(
         self,
@@ -702,19 +703,6 @@ class MassIVEDatabase(NDEDatabase):
         self.min_completion_ratio = min_completion_ratio
         self.loaded_total_rows = None
         self.loaded_expected_floor = None
-        self.update_cache_checked = False
-        self.updated_record_count = 0
-
-    def _cached_ids(self):
-        import sqlite3
-
-        with sqlite3.connect(self.db_path) as con:
-            c = con.cursor()
-            c.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='cache' COLLATE NOCASE""")
-            if not c.fetchone():
-                return set()
-            c.execute("SELECT _id FROM cache")
-            return {row[0] for row in c}
 
     def _cache_record_for_item(self, item, session, html_details_cache=None):
         identifier = item.get("dataset")
@@ -802,63 +790,6 @@ class MassIVEDatabase(NDEDatabase):
             self._upsert_metadata("expected_floor", str(self.loaded_expected_floor))
         super().mark_cache_complete()
 
-    def update_cache(self):
-        if UPDATE_KNOWN_PAGE_LIMIT <= 0:
-            logger.info(
-                "MassIVE SQL cache updates disabled by MASSIVE_UPDATE_KNOWN_PAGE_LIMIT=%s",
-                UPDATE_KNOWN_PAGE_LIMIT,
-            )
-            return None
-
-        cached_ids = self._cached_ids()
-        if not cached_ids:
-            yield from self.load_cache()
-            return
-
-        count = 0
-        skipped = 0
-        html_details_cache = load_html_details_cache() if self.fetch_html_details else None
-        saved_cache_size = len(html_details_cache) if html_details_cache is not None else 0
-
-        try:
-            with make_session() as session:
-                for page_number, (row_data, _page_total_rows) in enumerate(
-                    fetch_dataset_pages(session=session),
-                    start=1,
-                ):
-                    if page_number > UPDATE_KNOWN_PAGE_LIMIT:
-                        break
-
-                    for item in row_data:
-                        identifier = item.get("dataset")
-                        if not identifier:
-                            skipped += 1
-                            continue
-                        cache_id = identifier.lower()
-                        if cache_id in cached_ids:
-                            continue
-
-                        record = self._cache_record_for_item(item, session, html_details_cache=html_details_cache)
-                        if not record:
-                            skipped += 1
-                            continue
-
-                        cached_ids.add(cache_id)
-                        count += 1
-                        yield record
-
-                        saved_cache_size = self._save_html_details_cache_if_needed(
-                            html_details_cache,
-                            saved_cache_size,
-                        )
-        finally:
-            if html_details_cache is not None and len(html_details_cache) != saved_cache_size:
-                save_html_details_cache(html_details_cache)
-
-        self.update_cache_checked = True
-        self.updated_record_count = count
-        logger.info("Finished updating MassIVE cache: new=%s skipped=%s", count, skipped)
-
     def parse(self, records):
         count = 0
         skipped = 0
@@ -895,25 +826,6 @@ class MassIVEDatabase(NDEDatabase):
 
         _validate_record_count(count, total_rows=total_rows, skipped=skipped, expected_floor=expected_floor)
         logger.info("Finished MassIVE SQL cache parse: parsed=%s skipped=%s total_rows=%s", count, skipped, total_rows)
-
-    def upload(self):
-        if self.is_cache_expired() or self.NO_CACHE:
-            self.new_cache()
-            self.dump(self.load_cache())
-            self.mark_cache_complete()
-        else:
-            logger.info("Checking MassIVE SQL cache for new records.")
-            self.dump(self.update_cache())
-            if self.loaded_total_rows is not None:
-                self.mark_cache_complete()
-            elif self.update_cache_checked:
-                self.insert_last_updated()
-                if self.updated_record_count:
-                    logger.info("Updated MassIVE SQL cache with %s new records.", self.updated_record_count)
-                else:
-                    logger.info("No new MassIVE records found for SQL cache update.")
-
-        return self.parse(self.retreive_cache())
 
 
 def parse_live(

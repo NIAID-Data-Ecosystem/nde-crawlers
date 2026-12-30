@@ -28,6 +28,26 @@ class BeiSpider(scrapy.Spider):
 
     start_urls = ["https://www.beiresources.org/Catalog.aspx?f_instockflag=In+Stock%23%7e%23Temporarily+Out+of+Stock%23%7e%23Made%2bto%2bOrder%23%7e%23Discontinued&pagesize=100"]
 
+    # Share of the catalog's product count a crawl may miss and still be saved.
+    MAX_MISSING_SHARE = 0.005
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.catalog_total = None  # "Showing 1 to 100 of N Results" on the first results page
+        self.listed = set()
+        self.failed = 0
+        self.saved = 0
+
+    def crawl_problem(self):
+        """Why the crawl's file must not be saved, or None."""
+        if not self.catalog_total:
+            return "Found no product count on the first catalog results page"
+        if self.saved < self.catalog_total * (1 - self.MAX_MISSING_SHARE):
+            return (
+                f"Saved {self.saved} of the catalog's {self.catalog_total} products "
+                f"({len(self.listed)} listed, {self.failed} product pages failed)"
+            )
+
     def build_form_payload(self, response):
         form = response.xpath("//form[@id='Form']")
         if not form:
@@ -47,20 +67,27 @@ class BeiSpider(scrapy.Spider):
         return action_url, payload
 
     def parse(self, response):
-
-        if "error=An+unexpected+error+has+occurred" in response.url:
-            count = response.meta.get("count", 2)
-            logger.warning(f"Encountered an error page on page {count} of BEI search results.")
+        count = response.meta.get("count", 2)
+        # BEI's error page has no result count.
+        if not (showing := re.search(r"Showing \d+ to (\d+) of (\d+) Results", response.text)):
+            logger.error(f"Results page {count - 1} has no result count ({response.url}); the listing stops here.")
             return
+        if self.catalog_total is None:
+            self.catalog_total = int(showing[2])
 
         base_url = "https://www.beiresources.org"
 
         for link in response.xpath('//*[@class="resultsproductname"]/div[1]/a/@href'):
             _id = os.path.splitext(os.path.basename(link.get()))[0]
-            yield scrapy.Request(url=base_url + link.get(), callback=self.parse_dataset, meta={"id": _id})
+            self.listed.add(_id)
+            yield scrapy.Request(
+                url=base_url + link.get(), callback=self.parse_dataset, errback=self.fetch_failed, meta={"id": _id}
+            )
 
+        if int(showing[1]) >= int(showing[2]):
+            logger.info(f"Listed {len(self.listed)} products; the catalog says {self.catalog_total}.")
+            return
 
-        count = response.meta.get("count", 2)
         logger.info(f"Querying page {count} of BEI search results.")
 
         action_url, payload = self.build_form_payload(response)
@@ -112,7 +139,21 @@ class BeiSpider(scrapy.Spider):
             blocks.append("".join(current))
         return self.clean_texts(blocks)
 
+    def fetch_failed(self, failure):
+        self.failed += 1
+        logger.error(f"Failed to fetch {failure.request.url}: {failure.value!r}")
+
     def parse_dataset(self, response):
+        # An error page has no title.
+        if not (
+            title := self.clean_texts(
+                [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTitle"])').get()]
+            )
+        ):
+            self.failed += 1
+            logger.error(f"No product title for {response.meta['id']} at {response.url}")
+            return
+
         table1_keys = response.xpath(
             '//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_tblItemDetails"]'
             '//*[contains(@style, "float: right")]//text()[normalize-space()]'
@@ -141,10 +182,7 @@ class BeiSpider(scrapy.Spider):
             elif output[key] != value:
                 output[key] += " " + value
 
-        if title := self.clean_texts(
-            [response.xpath('string(//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblTitle"])').get()]
-        ):
-            output["title"] = title[0]
+        output["title"] = title[0]
 
         # Catalog section, shown as "(Bacteria)".
         if category := self.clean_texts(
@@ -164,4 +202,5 @@ class BeiSpider(scrapy.Spider):
         cells = response.xpath('//*[@id="dnn_ctr8620_CTiBEI_PopulateTemplates_ctl10_lblPublicationsValue"]')
         if publications := [block for cell in cells for block in self.cell_blocks(cell)]:
             output["publications"] = publications
+        self.saved += 1
         yield output

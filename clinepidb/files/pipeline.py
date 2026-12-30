@@ -238,7 +238,13 @@ def record_generator():
 
             record["conditionsOfAccess"] = cond_acc_dict[record["attributes"]["study_access"].lower()]
 
-            years = _split_csv(record["attributes"].pop("Years"))
+            # "2011, 2012, 2013" or a range, "2021 - 2022"
+            years = [
+                year
+                for part in _split_csv(record["attributes"].pop("Years"))
+                for year in re.split(r"\s*[-–]\s*", part)
+                if year
+            ]
             if years:
                 record["temporalCoverage"] = {"@type": "TemporalInterval", "startDate": years[0], "endDate": years[-1]}
 

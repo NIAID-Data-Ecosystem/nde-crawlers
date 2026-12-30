@@ -7,6 +7,7 @@ import os
 import re
 import time
 import zipfile
+from itertools import chain
 from typing import Iterable
 from urllib.parse import quote, urlencode, urljoin
 
@@ -29,6 +30,11 @@ MAX_EXPERIMENTS = int(os.getenv("GXA_MAX_EXPERIMENTS", "0")) or None
 MAX_RECORDS = int(os.getenv("GXA_MAX_RECORDS", "0")) or None
 SPECIES_FILTER = os.getenv("GXA_SPECIES", "").strip().casefold()
 FETCH_DESIGN_TERMS = os.getenv("GXA_FETCH_DESIGN_TERMS", "true").casefold() not in {"0", "false", "no"}
+# Seconds to wait before each repeat of a failed request. EBI has spells of hours in which it answers
+# HTTP 500 to every request again and again, for half a minute to six minutes at a time.
+RETRY_WAITS = (5, 15, 30, 60, 120, 240)
+# With more than this share of the experiments lost the crawl fails, so the hub keeps its last load.
+MAX_LOST_SHARE = 0.01
 
 RESULT_COLUMN_RE = re.compile(r"^(?P<contrast>.+?)\s*\.(?P<metric>foldChange|pValue)$")
 DESIGN_VALUE_COLUMN_RE = re.compile(r"^(?P<kind>Sample Characteristic|Factor Value)\[(?P<property>.+)]$")
@@ -69,13 +75,65 @@ HEALTH_CONDITION_SKIP_VALUES = {
 
 INFECTIOUS_AGENT_SKIP_VALUES = {
     "control",
+    "late control",
+    "microinjection with extracts of healthy plants",
+    "microinjection with extracts of nonviruliferous planthoppers",
     "mock",
+    "mock infected",
+    "mock infection",
+    "mock inoculated",
+    "mock retroviral transduction",
     "none",
     "normal",
     "not applicable",
     "not available",
+    "pbs control",
+    "sham infection",
+    "uninfected",
+    "uninfected control",
+    "uninjected",
     "untreated",
+    "vehicle",
+    # The control in comparisons such as "Fusarium pseudograminearum" vs "water".
+    "water",
 }
+
+# NCBI taxon ids for infection labels whose design file links no taxon, matched
+# case-insensitively from the start of the label. The hub resolves a label
+# without an id by the NCBI name it starts with, which drops the strain
+# ("Xanthomonas oryzae PXO99AME5" is a mutant of strain PXO99A), and knows
+# descriptions such as "virulent line of rice blast fungus" only while its
+# cached match of the name lasts.
+INFECTIOUS_AGENT_TAXA = [
+    (re.compile(pattern, re.IGNORECASE), taxon_id)
+    for pattern, taxon_id in (
+        (r"(?:a)?virulent (?:line of rice blast fungus|isolate of magnaporthe oryzae)$", "318829"),
+        (r"pseudomonas syringae pv\.? tomato (?:str\. )?dc3000\b", "223283"),
+        (r"streptococcus pneumoniae\b.*\btigr4\b", "170187"),
+        (r"streptococcus pneumoniae\b.*\bd39\b", "373153"),
+        (r"streptococcus pneumoniae\b.*\bg54\b", "512566"),
+        (r"xanthomonas oryzae pxo99a", "360094"),
+        (r"xanthomonas oryzae pv\.? oryzae\b", "64187"),
+        (r"human cytomegalovirus\b.*\btowne\b", "10363"),
+        (r"exserohilum turcicum et28a$", "671987"),
+        (r"e(?:\.|scherichia) coli op50\b", "637912"),
+        (r"escherichia coli o18\b", "1095706"),
+        (r"cystitis isolate uti89$", "364106"),
+        (r"staphylococcus aureus usa300$", "367830"),
+        (r"pr8 influenza virus$", "211044"),
+        # NCBI has no taxon for this strain: its subtype.
+        (r"influenza a virus \(a/scotland/20/1974\(h3n2\)\)$", "119210"),
+        (r"(?:infected with )?a/ca/04/2009 (?:influenza )?virus$", "641501"),
+        (r"(?:infected with )?a/nl/602/2009 virus$", "643212"),
+        (r"uv-inactivated sendai virus\b", "3052731"),
+        (r"m marinum-infected$", "1781"),
+        (r"herpes simplex virus g207$", "10298"),
+        (r"glv-1h153$", "10245"),
+        (r"microinjection with (?:insect|plant)-derived rice stripe virus$", "12331"),
+        # A synthetic construct of a bat SARS-like coronavirus: that virus.
+        (r"synthetic recombinant bat sars-like coronavirus$", "1508227"),
+    )
+]
 
 PROPERTY_NAME_ALIASES = {
     "development stage": "developmental stage",
@@ -274,7 +332,15 @@ def _absolute_url(path):
     return urljoin(API_ROOT + "/", path)
 
 
-def _request(session, url, response_type="json", required=True, retries=3):
+class RequestFailed(Exception):
+    """EBI failed a request at every try."""
+
+
+def _request(session, url, response_type="json", required=True):
+    """EBI's answer, or None for a URL that it does not have (400, 404) and that is not `required`.
+
+    A request that fails is repeated after each of RETRY_WAITS; then RequestFailed is raised.
+    """
     if response_type == "json":
         accept = "application/json"
     elif response_type == "bytes":
@@ -285,13 +351,9 @@ def _request(session, url, response_type="json", required=True, retries=3):
         "Accept": accept,
         "User-Agent": "nde-gxa-crawler/0.1",
     }
-    for attempt in range(1, retries + 1):
+    for wait in (*RETRY_WAITS, None):
         try:
             response = session.get(url, headers=headers, timeout=TIMEOUT)
-            if response.status_code in {429, 500, 502, 503, 504} and attempt < retries:
-                logger.warning("GXA API returned %s for %s; retrying", response.status_code, url)
-                time.sleep(attempt)
-                continue
             if response.status_code in {400, 404} and not required:
                 logger.warning("Skipping unavailable GXA URL %s: HTTP %s", url, response.status_code)
                 return None
@@ -302,14 +364,10 @@ def _request(session, url, response_type="json", required=True, retries=3):
                 return response.content
             return response.text
         except (requests.RequestException, ValueError) as exc:
-            if attempt == retries:
-                if required:
-                    raise
-                logger.warning("Skipping failed GXA URL %s: %s", url, exc)
-                return None
-            logger.warning("GXA request failed for %s: %s; retrying", url, exc)
-            time.sleep(attempt)
-    return None
+            if wait is None:
+                raise RequestFailed(f"GXA request failed for {url}: {exc}") from exc
+            logger.warning("GXA request failed for %s: %s; retrying in %s s", url, exc, wait)
+            time.sleep(wait)
 
 
 def _iter_experiment_summaries(session):
@@ -320,6 +378,8 @@ def _iter_experiment_summaries(session):
 
     data = _request(session, EXPERIMENTS_URL)
     experiments = data.get("experiments", []) if isinstance(data, dict) else []
+    if not experiments:
+        raise RuntimeError("GXA listed no experiments")
     yielded = 0
     for experiment in experiments:
         raw_type = clean_value(experiment.get("rawExperimentType")) or ""
@@ -791,6 +851,10 @@ def _infectious_agents(properties, design_terms, health_conditions):
                 continue
             term = _term_from_design(property_name, value, design_terms)
             if term:
+                if "identifier" not in term:
+                    taxon_id = next((taxon for pattern, taxon in INFECTIOUS_AGENT_TAXA if pattern.match(value)), None)
+                    if taxon_id:
+                        term["identifier"] = taxon_id
                 agents.append(term)
 
     conditions = health_conditions if isinstance(health_conditions, list) else [health_conditions]
@@ -1000,44 +1064,62 @@ def _build_doc(result, summary, experiment_payload, contrast, raw_type, design_t
     return doc
 
 
+def _taken_from(failed):
+    """Empty `failed` and yield what it held."""
+    again = failed.copy()
+    failed.clear()
+    yield from again
+
+
 def parse(experiment_accessions: Iterable[str] | None = None):
     session = requests.Session()
     yielded_records = 0
-    summaries = (
+    summaries = list(
         ({"experimentAccession": accession} for accession in experiment_accessions)
         if experiment_accessions is not None
         else _iter_experiment_summaries(session)
     )
 
-    for summary in summaries:
+    # The experiments that could not be fetched. They are asked for once more after all the others.
+    failed = []
+    for summary in chain(summaries, _taken_from(failed)):
         accession = clean_value(summary.get("experimentAccession"))
         if not accession:
             continue
 
         logger.info("Fetching GXA experiment %s", accession)
-        experiment_payload = _fetch_experiment(session, accession)
-        if not isinstance(experiment_payload, dict):
+        # Everything is fetched before the first record is made, so a failed experiment has made none
+        try:
+            experiment_payload = _fetch_experiment(session, accession)
+            if not isinstance(experiment_payload, dict):
+                continue
+
+            raw_type = _raw_experiment_type(summary, experiment_payload)
+            if not raw_type or "DIFFERENTIAL" not in raw_type:
+                logger.info("Skipping non-differential GXA experiment %s with type %s", accession, raw_type)
+                continue
+
+            contrast_by_name = {
+                clean_value(contrast.get("displayName")): contrast
+                for contrast in experiment_payload.get("columnHeaders") or []
+                if clean_value(contrast.get("displayName"))
+            }
+            if not contrast_by_name:
+                logger.warning("No contrasts found for GXA experiment %s", accession)
+                continue
+
+            result_texts = _download_results(session, accession, raw_type)
+            if not result_texts:
+                continue
+
+            design_terms = _fetch_design_terms(session, accession)
+        except RequestFailed as exc:
+            logger.warning("Could not fetch GXA experiment %s: %s", accession, exc)
+            failed.append(summary)
+            if len(failed) > MAX_LOST_SHARE * len(summaries):
+                raise RuntimeError(f"{len(failed)} of {len(summaries)} GXA experiments could not be fetched") from exc
             continue
 
-        raw_type = _raw_experiment_type(summary, experiment_payload)
-        if not raw_type or "DIFFERENTIAL" not in raw_type:
-            logger.info("Skipping non-differential GXA experiment %s with type %s", accession, raw_type)
-            continue
-
-        contrast_by_name = {
-            clean_value(contrast.get("displayName")): contrast
-            for contrast in experiment_payload.get("columnHeaders") or []
-            if clean_value(contrast.get("displayName"))
-        }
-        if not contrast_by_name:
-            logger.warning("No contrasts found for GXA experiment %s", accession)
-            continue
-
-        result_texts = _download_results(session, accession, raw_type)
-        if not result_texts:
-            continue
-
-        design_terms = _fetch_design_terms(session, accession)
         experiment_records = 0
         for result_text in result_texts:
             for result in _iter_tsv_results(result_text):
@@ -1054,3 +1136,7 @@ def parse(experiment_accessions: Iterable[str] | None = None):
 
         logger.info("Yielded %s inference records for GXA experiment %s", experiment_records, accession)
         time.sleep(SLEEP)
+
+    if failed:
+        lost = ", ".join(summary["experimentAccession"] for summary in failed)
+        logger.warning("%s of %s GXA experiments could not be fetched: %s", len(failed), len(summaries), lost)

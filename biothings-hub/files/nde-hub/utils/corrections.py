@@ -35,9 +35,15 @@ INDEX = Cache("corrections_index", normalize=False, max_age=86400)
 _INDEX_KEY = "index"
 
 # ---------------------------------------------------------------------------
-# Module-level cache, loaded once per uploader process
+# Module-level cache, loaded once per upload
 # ---------------------------------------------------------------------------
 _corrections_cache = None
+
+
+def reset_caches():
+    """Read the stored index again at the next upload, so a worker sees the daily refresh."""
+    global _corrections_cache
+    _corrections_cache = None
 
 
 # ---------------------------------------------------------------------------
@@ -268,7 +274,7 @@ def _load_or_build_corrections_index():
 
 
 def get_corrections_index():
-    """Return the corrections index, loading it once per process.
+    """Return the corrections index, loading it once per upload.
 
     The stored index is shared by uploader processes for a day. Until a
     refresh succeeds an empty index (or the stale stored one) is returned,

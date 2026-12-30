@@ -50,11 +50,25 @@ class NDEDatabase:
             date_created = datetime.date.fromisoformat(date_created[0][0])
             today = datetime.date.today()
             # compare if date is expired
-            if today - date_created < self.EXPIRE:
+            if today - date_created < self.EXPIRE and self._load_finished(c):
                 con.close()
                 return False
         con.close()
         return True
+
+    @staticmethod
+    def _load_finished(c):
+        """False if the last full load stopped before the end or left the cache empty.
+        A cache from before load_complete was recorded counts as finished if it has records."""
+        c.execute("""SELECT date FROM metadata WHERE name='load_complete'""")
+        load_complete = c.fetchone()
+        if load_complete and load_complete[0] != "true":
+            return False
+        c.execute("""SELECT name FROM sqlite_master WHERE type='table' AND name='cache'""")
+        if not c.fetchone():
+            return False
+        c.execute("""SELECT 1 FROM cache LIMIT 1""")
+        return c.fetchone() is not None
 
     def new_cache(self):
         """Creates a new tables: metadata and cache. Upserts two entries: date_created, date_updated in metadata table"""
@@ -93,6 +107,14 @@ class NDEDatabase:
                   """,
             ("date_updated", today),
         )
+
+        # set to true by mark_cache_complete() once load_cache() has finished
+        c.execute(
+            """INSERT INTO metadata VALUES(?, ?)
+                        ON CONFLICT(name) DO UPDATE SET date=excluded.date
+                  """,
+            ("load_complete", "false"),
+        )
         con.commit()
 
         c.execute("DROP TABLE IF EXISTS cache")
@@ -104,6 +126,13 @@ class NDEDatabase:
         )
         con.commit()
 
+        con.close()
+
+    def mark_cache_complete(self):
+        """Records that load_cache() finished, so that the next runs only update the cache"""
+        con = sqlite3.connect(self.path + "/" + self.SQL_DB)
+        con.execute("""UPDATE metadata SET date='true' WHERE name='load_complete'""")
+        con.commit()
         con.close()
 
     def load_cache(self):
@@ -159,6 +188,7 @@ class NDEDatabase:
         c = con.cursor()
 
         logger.info("Dumping records...")
+        count = 0
         for record in records:
             _id = record[0]
             data = record[1]
@@ -173,10 +203,12 @@ class NDEDatabase:
                 (_id, data),
             )
             con.commit()
+            count += 1
 
-        logger.info("Finished dumping records.")
+        logger.info("Finished dumping %s records.", count)
 
         con.close()
+        return count
 
     def retreive_cache(self):
         con = sqlite3.connect(self.path + "/" + self.SQL_DB)
@@ -203,8 +235,12 @@ class NDEDatabase:
             self.new_cache()
             # api request to get all the data in a generator. Each entry (_id, data) -> (str, str)
             records = self.load_cache()
-            # dumps all records into the cache table of sql database
-            self.dump(records)
+            # dumps all records into the cache table of sql database.
+            # A load that raises, or is stopped, leaves load_complete false, so the next run loads again
+            if not self.dump(records):
+                # Raising discards this crawl's file, and the hub keeps the last one.
+                raise RuntimeError("load_cache() gave no record")
+            self.mark_cache_complete()
             # retreives all the records from the cache table
             records = self.retreive_cache()
             # pipeline to transform data to put into the ndjson file

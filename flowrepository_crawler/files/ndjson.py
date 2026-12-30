@@ -45,6 +45,7 @@ class NDJsonWriterPipeline:
         os.makedirs(os.path.dirname(self.tmp_filename), exist_ok=True)
         self.fd = open(self.tmp_filename, "wb")
         self._valid = True
+        self.count = 0
 
     def close_spider(self):
         spider = self.crawler.spider
@@ -55,6 +56,12 @@ class NDJsonWriterPipeline:
                 "Errors occurred while running, so not saving potentially corrupt data."
             )
             os.unlink(self.tmp_filename)
+            return
+        # e.g. the site was down; run-spider.sh fails when release.txt is not replaced
+        if not self.count:
+            spider.logger.error("No records were crawled, so not saving an empty release.")
+            os.unlink(self.tmp_filename)
+            os.unlink(self.rl_tmp_filename)
             return
         try:
             # it is critical that we use rename here so that
@@ -94,4 +101,5 @@ class NDJsonWriterPipeline:
         else:
             line = orjson.dumps(ItemAdapter(item).asdict()) + b"\n"
             self.fd.write(line)
+            self.count += 1
             return item

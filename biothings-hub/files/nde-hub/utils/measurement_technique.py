@@ -138,6 +138,7 @@ def append_to_field(doc, field, new_entry):
 
 def _apply_mapping(doc, mapping):
     new_mt = []
+    mapped = set()
     for item in dict_entries(doc, "measurementTechnique"):
         original_name = item.get("name")
         if original_name not in mapping:
@@ -148,7 +149,11 @@ def _apply_mapping(doc, mapping):
             target_field = new_entry.pop("field", "measurementTechnique")
             new_entry["originalName"] = original_name
             if target_field == "measurementTechnique":
-                new_mt.append(new_entry)
+                # Several repository techniques can map to one term; keep its first.
+                key = new_entry.get("url") or new_entry["name"].lower()
+                if key not in mapped:
+                    mapped.add(key)
+                    new_mt.append(new_entry)
             elif target_field == "keywords":
                 append_to_field(doc, target_field, new_entry["name"])
             else:

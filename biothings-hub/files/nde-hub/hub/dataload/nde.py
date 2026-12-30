@@ -1015,6 +1015,7 @@ class NDESourceUploader(BaseSourceUploader):
                 "copy_to": ["all"],
                 "fields": {"raw": {"type": "keyword"}},
             },
+            "publishingPrinciples": creative_work_mapping,
             "relationship": {"type": "text", "copy_to": ["all"]},
             "sameAs": {
                 "type": "text",

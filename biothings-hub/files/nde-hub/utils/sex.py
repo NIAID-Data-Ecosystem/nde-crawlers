@@ -46,7 +46,7 @@ def _parse_mf_list(value: str):
         return None
 
     canon = ["Male" if p == "m" else "Female" for p in parts]
-    return list(set(canon))
+    return sorted(set(canon))
 
 
 def extract_sex(value, mapping=None):

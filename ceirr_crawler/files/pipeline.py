@@ -31,6 +31,38 @@ INVALID_VALUES = {
 
 SEGMENT_FIELDS = ["HA", "NA", "NP", "NS", "PA", "PB1", "PB2", "MP"]
 
+# Host names that name no organism. The hub's PubTator lookup reads "Other" as the
+# "unidentified" taxon, and files it as an infectious agent. "Environment" and the like mark
+# an environmental sample (strain A/ENVIRONMENT/...). A human strain whose place CEIRR didn't
+# recognize has the place as its host (A/India/Pun/NIV312851/2021: host "India").
+HOST_SKIP_VALUES = {
+    "environment",
+    "environmental",
+    "lake water",
+    "water",
+    "other",
+    "india",
+    "kenya",
+    "saopaulo",
+    "ufa",
+}
+
+# NCBI taxa for host names NCBI lists under no taxon.
+HOST_TAXA = {
+    "dairy cattle": "9913",  # Bos taurus
+    "dairycow": "9913",
+    "swan": "8867",  # Cygnus
+    "teal": "2068716",  # Anatinae: teals are Anas and Spatula species
+}
+
+# influenza_type also names the other viruses CEIRR holds ("hCoV-19", "MERS-CoV camel"),
+# whose subtype is a lineage ("XBB.2.3.2"). NCBI taxon ids for them.
+OTHER_VIRUS_TAXA = [
+    (re.compile(r"\b(?:hcov-19|sars-cov-2)\b", re.IGNORECASE), "2697049"),
+    (re.compile(r"\bmers-cov", re.IGNORECASE), "1335626"),
+    (re.compile(r"^mouse hepatitis virus$", re.IGNORECASE), "11138"),
+]
+
 CEIRR_CATALOG = {
     "@type": "DataCatalog",
     "name": "NIAID CEIRR Network Resources",
@@ -413,17 +445,18 @@ class CeirrItemProcessorPipeline:
             )
 
     def add_species(self, output, item):
-        host = (
-            clean_value(item.get("host_common_name"))
-            or clean_value(item.get("_common_host"))
-            or clean_value(item.get("host"))
-        )
+        hosts = (clean_value(item.get(key)) for key in ("host_common_name", "_common_host", "host"))
+        host = next((name for name in hosts if name and name.casefold() not in HOST_SKIP_VALUES), None)
         origin = clean_value(item.get("origin"))
         if host and host != origin:
             species = {"@type": "DefinedTerm", "name": host}
-            if host_id := clean_value(item.get("host_identifier")):
-                species["identifier"] = host_id
+            if taxon := HOST_TAXA.get(host.casefold()):
+                species["identifier"] = taxon
             insert_value(output, "species", species)
+
+        # The individual host ("M001", "NDRI2605-03661"), not a taxon.
+        if (host_id := clean_value(item.get("host_identifier"))) and host_id.casefold() != "u":
+            add_additional_property(output, "Host Identifier", host_id)
 
         if sex := clean_value(item.get("host_sex")):
             sex_map = {"M": "Male", "F": "Female"}
@@ -444,8 +477,21 @@ class CeirrItemProcessorPipeline:
 
         influenza_type = clean_value(item.get("influenza_type"))
         subtype = clean_value(item.get("subtype"))
-        agent_terms = [term for term in [influenza_type, subtype] if term]
-        if agent_terms:
+        virus_taxon = influenza_type and next(
+            (taxon for pattern, taxon in OTHER_VIRUS_TAXA if pattern.search(influenza_type)), None
+        )
+        if virus_taxon:
+            agents = output.get("infectiousAgent")
+            agents = agents if isinstance(agents, list) else [agents] if agents else []
+            # A strain name that is the virus itself ("Mouse Hepatitis Virus") gets the id.
+            if same := next((agent for agent in agents if agent["name"].casefold() == influenza_type.casefold()), None):
+                same["identifier"] = virus_taxon
+            else:
+                agent = {"@type": "DefinedTerm", "name": influenza_type, "identifier": virus_taxon}
+                insert_value(output, "infectiousAgent", agent)
+            if subtype:
+                insert_value(output, "associatedGenotype", subtype)
+        elif agent_terms := [term for term in [influenza_type, subtype] if term]:
             insert_value(
                 output, "infectiousAgent", {"@type": "DefinedTerm", "name": "Influenza " + " ".join(agent_terms)}
             )

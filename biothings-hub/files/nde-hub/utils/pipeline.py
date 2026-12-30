@@ -45,14 +45,15 @@ The base class already decorates `load_data`. Override it (keeping
 `@nde_upload_wrapper`) when the records need custom parsing. Two optional
 settings on the uploader change the pipeline:
 
-    post_process(self, doc)      applied after every stage but before
-                                 `mdc`, `lineage`,
-                                 `corrections` and `catalog_identifier`;
+    post_process(self, doc)      applied after the augmenting stages, before
+                                 the first active of `mdc`, `lineage` and
+                                 `corrections` (last when none is active);
                                  return the document or None to drop it
     skip_stages = ("...",)       stage names this source should not run
 """
 
 import functools
+import hashlib
 import importlib
 import os
 import time
@@ -64,7 +65,14 @@ import orjson
 from config import logger
 
 from .common import as_list, dict_entries, supports_description_enrichment, supports_term_standardization
-from .validate import add_date, add_metadata_score, check_schema, clean_description, drop_placeholder_terms
+from .validate import (
+    TERM_FIELDS,
+    add_date,
+    add_metadata_score,
+    check_schema,
+    clean_description,
+    drop_placeholder_terms,
+)
 
 DEFAULT_BATCH_SIZE = 10_000
 MONGO_DOC_SIZE_LIMIT = 16 * 1024 * 1024
@@ -208,16 +216,23 @@ def _field_values(doc, field):
 
 
 def _value_key(value):
+    """A 16-byte digest of `value`'s JSON form: equal values get equal keys.
+
+    Not the JSON itself: orjson's result keeps its whole output buffer (4 KB or
+    more with orjson 3.13, whatever the length), and a batch holds a key for
+    every tracked value twice (ncbi_sra: about 500,000, 2 GB per snapshot).
+    """
     try:
-        return orjson.dumps(value, option=_VALUE_KEY_OPTIONS, default=repr)
+        text = orjson.dumps(value, option=_VALUE_KEY_OPTIONS, default=repr)
     except TypeError:  # orjson.JSONEncodeError, e.g. an integer beyond 64 bits
-        return repr(value)
+        return hashlib.blake2b(repr(value).encode(), digest_size=16, person=b"repr").digest()
+    return hashlib.blake2b(text, digest_size=16).digest()
 
 
 def _snapshot_docs(docs, fields, *, keyed):
     """Each document's values for `fields`, by record.
 
-    A keyed snapshot holds every value's JSON form instead of the value: it
+    A keyed snapshot holds a digest of every value's JSON form instead of the value: it
     survives a stage editing the documents in place, and the values can be
     diffed. Unkeyed snapshots are only for batches no stage will touch.
     """
@@ -549,6 +564,9 @@ def run_pipeline(docs, source=None, skip=(), batch_size=None, post_process=None)
             for doc in batch:
                 # Before the stages: EXTRACT reads, and its cache key hashes, the description as stored.
                 clean_description(doc)
+                # Before terms looks the source's terms up, which would make "not specified" a
+                # condition ("Undifferentiated Sex") and "unknown" a taxon ("unidentified").
+                drop_placeholder_terms(doc, fields=TERM_FIELDS)
             source_state = _snapshot_docs(batch, summary_fields, keyed=True)
             for stage in stages:
                 applied = stage.applies(batch)

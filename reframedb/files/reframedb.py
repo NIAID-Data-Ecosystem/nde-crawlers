@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import time
 from datetime import datetime
 
 import requests
@@ -39,6 +40,13 @@ SCREENED_COUNTS = (
     ("primary_screened", "compounds in the primary screen"),
     ("dr_screened", "compounds in dose response"),
 )
+
+# A failed request for an assay's details is made again after each of these waits, in seconds.
+DETAILS_RETRY_WAITS = (10, 30, 60)
+DETAILS_TIMEOUT = 30
+# An assay that still has no details gets its record from its assay list entry. Past this share of the
+# listed assays the site is failing, not a few assays, and the crawl stops without saving a file.
+MAX_LIST_ONLY_SHARE = 0.05
 
 # Field values that say nothing about the assay.
 PLACEHOLDERS = {
@@ -259,6 +267,32 @@ def parse_publish_date(value):
         return None
 
 
+def fetch_assay_details(assay_id):
+    """An assay's assay_details answer, or None when the request fails every time."""
+    url = f"https://reframedb.org/api/assay_details?aid={assay_id}"
+    for wait in (*DETAILS_RETRY_WAITS, None):
+        try:
+            response = requests.get(url, timeout=DETAILS_TIMEOUT)
+            response.raise_for_status()
+            return response.json()[0]
+        except requests.RequestException as error:
+            if wait is None:
+                logger.warning("assay_details failed for %s: %s", assay_id, error)
+                return None
+            logger.warning("assay_details failed for %s: %s; trying again in %s s", assay_id, error, wait)
+            time.sleep(wait)
+
+
+def details_from_listing(assay):
+    """An assay's list entry under assay_details' field names, for an assay whose details cannot be had.
+
+    The list gives the titles, summary, purpose, indication, type and publish date as assay_details
+    does, except that it capitalizes the type. It has no authors, bibliography, protocol, readout,
+    detection method, detection reagents, components or drug concentration.
+    """
+    return {**assay, "assay_title": assay.get("title"), "assay_type": (assay.get("assay_type") or "").lower()}
+
+
 def parse():
     # retrieve entire list of assays with min details
     assay_list_url = "https://reframedb.org/api/assay_list"
@@ -270,19 +304,25 @@ def parse():
     listing = {assay["assay_id"]: assay for assay in assays}
 
     count = 0
+    list_only = []
     for id in listing:
         # ping individual assay url to get full metadata
-        individual_assay_url = f"https://reframedb.org/api/assay_details?aid={id}"
-        response = requests.get(individual_assay_url)
-        if response.status_code != 200:
-            logger.warning("Skipping %s: assay_details returned HTTP %s", id, response.status_code)
-            continue
+        metadata = fetch_assay_details(id)
+        if metadata is None:
+            # REFRAMEdb lists the assay, so it keeps a record, made from what the list says about it.
+            list_only.append(id)
+            if len(list_only) > MAX_LIST_ONLY_SHARE * len(listing):
+                raise RuntimeError(
+                    f"assay_details failed for {len(list_only)} assays, more than {MAX_LIST_ONLY_SHARE:.0%}"
+                    f" of the {len(listing)} listed: {', '.join(list_only)}"
+                )
+            logger.warning("No details for %s: its record is made from its assay list entry alone", id)
+            metadata = details_from_listing(listing[id])
         # transform the response
         count += 1
         if count % 25 == 0:
             logger.info("Parsed %s records", count)
 
-        metadata = json.loads(response.text)[0]
         output = {
             "includedInDataCatalog": {
                 "@type": "DataCatalog",
@@ -346,3 +386,5 @@ def parse():
         yield output
 
     logger.info("Finished Parsing. Total Records: %s", count)
+    if list_only:
+        logger.warning("%s records made from the assay list alone: %s", len(list_only), ", ".join(list_only))

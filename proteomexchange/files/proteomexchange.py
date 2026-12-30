@@ -1,7 +1,10 @@
 import datetime
 import json
 import logging
+import os
 import re
+import sqlite3
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -15,6 +18,18 @@ logger = logging.getLogger("nde-logger")
 
 PROXI_BASE = "https://proteomecentral.proteomexchange.org/api/proxi/v0.1"
 GET_DATASET_URL = "https://proteomecentral.proteomexchange.org/cgi/GetDataset?ID={}"
+# ProteomeCentral answers some dataset requests with an empty record, with the SDRF tables
+# alone, or with another dataset's record, history or tables (about 1% of a crawl's requests,
+# and not the same datasets each time). Those datasets are asked for again after the others.
+REASK_PASSES = 3
+REASK_WAIT = 300  # seconds before each pass
+# The share of the listed datasets that may end up without a record.
+MAX_MISSING = 0.05
+# A dataset accession in a link, without the R that starts a reprocessed dataset's.
+LINKED_ACCESSION = re.compile(r"PXD\d+")
+# The most files a Dataset record lists. PXD082223 lists 237,218, which makes its record
+# 63 MB, and the hub drops a record of 16 MiB or more. Samples keep their own files' links.
+MAX_FILES = 40000
 
 # The hosting repository's page for the dataset, PRIDE's first.
 DATASET_URI_TERMS = (
@@ -142,6 +157,26 @@ def _identifier_date(dataset):
     return min(dates) if dates else None
 
 
+def _published_date(dataset, announce_date):
+    """The date of first release: announceDate, or the first announcement in the history when that is earlier.
+
+    A repository that announces a dataset again moves announceDate to that day (PRIDE did so for
+    some 14,000 datasets on 2024-10-22). The history keeps the first announcement. It gives it in
+    UTC, so it can fall a day before the announceDate of the same event, which is then the one kept.
+    """
+    announced = _parse_date(announce_date) if announce_date else None
+    firsts = [
+        date for entry in dataset.get("datasetHistory") or [] if (date := _parse_date(entry.get("submissionDate")))
+    ]
+    first = min(firsts) if firsts else None
+    if first and (
+        not announced
+        or datetime.date.fromisoformat(announced) - datetime.date.fromisoformat(first) > datetime.timedelta(days=1)
+    ):
+        return first
+    return announced
+
+
 def _parent_dataset(terms):
     """The dataset a reanalysis was derived from, as an isBasedOn entry, or None."""
     for term_name, (catalog, url_template) in PARENT_DATASETS.items():
@@ -237,6 +272,35 @@ def _parse_citations_from_html(publication_html, dataset_doi=None):
                 dois.append(doi_match.group(1).strip())
     citations = [] if pmids else [{"@type": "ScholarlyArticle", "doi": doi} for doi in dois]
     return pmids, citations
+
+
+def _is_own_record(dataset, pxd_id):
+    """Whether ProteomeCentral's answer is the record of the dataset that was asked for."""
+    accession = _get_term(dataset.get("identifiers"), "ProteomeXchange accession number")
+    return (accession or "").upper() == pxd_id.upper()
+
+
+def _has_own_history(dataset, pxd_id):
+    """Whether the record's history is the dataset's own, going by the dataset each entry names.
+
+    The history gives the dates and, when the record names no paper, the citation.
+    """
+    named = {
+        str(entry.get("datasetIdentifier") or "").strip().upper() for entry in dataset.get("datasetHistory") or []
+    }
+    return not named - {"", pxd_id.upper()}
+
+
+def _has_own_sdrf(dataset, pxd_id):
+    """Whether the record's SDRF tables are the dataset's own, going by the accessions their links name."""
+    metadata = dataset.get("sdrf_metadata") or {}
+    links = [metadata.get("external_sdrf_ui_url"), metadata.get("external_sdrf_data_url")]
+    for source in (metadata.get("sdrf_source") or {}).values():
+        links += [(source or {}).get("ui_url"), (source or {}).get("data_url")]
+    linked = {
+        accession for link in links if isinstance(link, str) for accession in LINKED_ACCESSION.findall(link.upper())
+    }
+    return not linked or pxd_id.upper().removeprefix("R") in linked
 
 
 def _compact_sdrf(dataset):
@@ -480,6 +544,10 @@ def _parse_records(dataset):
     result = _parse_dataset(dataset)
     if not result:
         return []
+    files = result.get("distribution", [])
+    if len(files) > MAX_FILES:
+        logger.info("%s lists %d files, keeping the first %d", result["_id"], len(files), MAX_FILES)
+        result["distribution"] = files[:MAX_FILES]
     if not samples:
         return [result]
     dataset_species = {_organism_key(term["name"]): term for term in result.get("species", [])}
@@ -497,8 +565,9 @@ def _parse_records(dataset):
                 # The hub resolves a dataset's organisms by name.
                 new_term = {"@type": "DefinedTerm", "name": term["name"]} if field == "species" else dict(term)
                 result[field] = result.get(field, []) + [new_term]
+    # From the whole list: a sample's file can be one the record no longer lists.
     files_by_name = {}
-    for download in result.get("distribution", []):
+    for download in files:
         if download.get("name"):
             files_by_name.setdefault(download["name"], download["contentUrl"])
     return [result] + _sample_records(result, samples, sample_fields, techniques, files_by_name)
@@ -604,8 +673,7 @@ def _parse_dataset(dataset):
     ftp_location = _get_term(links, "Dataset FTP location")
 
     # ── Dates ────────────────────────────────────────────────────────
-    announce_date = summary.get("announceDate")
-    date_published = _parse_date(announce_date) if announce_date else None
+    date_published = _published_date(dataset, summary.get("announceDate"))
 
     history = _get_latest_history(dataset)
 
@@ -782,6 +850,13 @@ class ProteomeXchange(NDEDatabase):
         response.raise_for_status()
         return response.json()
 
+    def _expire_cache(self):
+        """Date the cache as expired, so that a later run in the same container starts over."""
+        con = sqlite3.connect(os.path.join(self.path, self.SQL_DB))
+        con.execute("UPDATE metadata SET date = '1970-01-01' WHERE name = 'date_created'")
+        con.commit()
+        con.close()
+
     def load_cache(self):
         """Download all ProteomeXchange datasets and yield (_id, json_str) tuples for the cache."""
         session = _get_session()
@@ -790,24 +865,59 @@ class ProteomeXchange(NDEDatabase):
         logger.info("Starting individual dataset fetches for %s datasets", len(pxd_ids))
 
         count = 0
-        errors = 0
-        for i, pxd_id in enumerate(pxd_ids):
-            try:
-                dataset = self._fetch_dataset(session, pxd_id)
-                yield (pxd_id, json.dumps(_compact_sdrf(dataset)))
+        pending = pxd_ids
+        failed = {}
+        # Records that came with another dataset's history or SDRF tables, without those parts.
+        reduced = {}
+        for attempt in range(REASK_PASSES + 1):
+            if attempt:
+                logger.info("Asking again for %s datasets in %s s", len(pending), REASK_WAIT)
+                time.sleep(REASK_WAIT)
+            failed = {}
+            for pxd_id in pending:
+                try:
+                    dataset = self._fetch_dataset(session, pxd_id)
+                    if not _is_own_record(dataset, pxd_id):
+                        raise ValueError("the answer is not this dataset's record")
+                    foreign = []
+                    if not _has_own_history(dataset, pxd_id):
+                        dataset.pop("datasetHistory")
+                        foreign.append("history")
+                    if not _has_own_sdrf(dataset, pxd_id):
+                        dataset.pop("sdrf_metadata")
+                        foreign.append("SDRF tables")
+                    record = json.dumps(_compact_sdrf(dataset))
+                    if foreign:
+                        reduced[pxd_id] = (record, " and ".join(foreign))
+                        raise ValueError(f"the answer has another dataset's {reduced[pxd_id][1]}")
+                except Exception as e:
+                    failed[pxd_id] = e
+                    continue
+                reduced.pop(pxd_id, None)
+                yield (pxd_id, record)
                 count += 1
                 if count % 500 == 0:
-                    logger.info("Cached %s / %s records (errors: %s)", count, len(pxd_ids), errors)
-            except requests.exceptions.RequestException as e:
+                    logger.info("Cached %s / %s records (to ask again: %s)", count, len(pxd_ids), len(failed))
+            pending = list(failed)
+            if not pending:
+                break
+
+        errors = 0
+        for pxd_id, error in failed.items():
+            if pxd_id in reduced:
+                record, dropped = reduced[pxd_id]
+                logger.warning("Keeping %s without its %s: %s", pxd_id, dropped, error)
+                yield (pxd_id, record)
+                count += 1
+            else:
                 errors += 1
-                logger.error("Error fetching %s: %s", pxd_id, e)
-                continue
-            except Exception as e:
-                errors += 1
-                logger.error("Error caching %s: %s", pxd_id, e)
-                continue
+                logger.error("Error fetching %s: %s", pxd_id, error)
 
         logger.info("Finished loading cache. Total cached: %s, Errors: %s", count, errors)
+        if errors > MAX_MISSING * len(pxd_ids):
+            # Raising discards this crawl's file, and the hub keeps the last one.
+            self._expire_cache()
+            raise RuntimeError(f"{errors} of the {len(pxd_ids)} listed datasets gave no record")
 
     def parse(self, records):
         """Parse cached records into NDE-schema Dataset documents and their Sample documents."""

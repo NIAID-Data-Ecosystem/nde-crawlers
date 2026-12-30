@@ -1,0 +1,164 @@
+# Names and phrases that tagger.jensenlab.org leaves untagged and that the stop list of the
+# published dictionary (tagger_global.tsv, 2024-09-13) doesn't stop. They turned up when 489,000
+# of EXTRACT's answers for NDE records were compared with this tagger's, and each was confirmed
+# on tagger.jensenlab.org on 2026-12-14.
+#   name<TAB>t    the name, spelled exactly so, isn't tagged (a shorter name inside it still is)
+#   phrase<TAB>p  the name the phrase starts with isn't tagged there, however the phrase is spelled
+A_19	t
+aa_nt	t
+Alaysia sp	t
+AML	t
+aquila sp	t
+B_3	t
+b_d	t
+BAC	t
+bio_10	t
+BMS	t
+Bosmina sp	t
+Brachystegia Benth	t
+C2_4	t
+C_E	t
+C_virginica	t
+Campylopus Brid	t
+Campylospermum Tiegh	t
+Cardiospermum L	t
+Casuarius sp	t
+CCM	t
+CDC	t
+Cerasus Mill	t
+COTS	t
+CTD	t
+CWD	t
+Cyrtodactylus sp	t
+D_S	t
+Danio_rerio	t
+e. arboreal	t
+E_alpha	t
+E_RS	t
+EDS	t
+EGC	t
+f762	t
+F_M	t
+F_m	t
+FB_1	t
+Ficus L	t
+formosa sp	t
+Fungal sp	t
+Fungi sp	t
+G_1	t
+Geosmithia sp	t
+gluteal	t
+Habenaria Willd	t
+Heliconius_erato	t
+Heterocypris sp	t
+HG2	t
+Hg2	t
+HGA	t
+homo_sapiens	t
+Hypoponera sp	t
+Ilex L	t
+Induratia sp	t
+Juniperus L	t
+LGG	t
+Limnohabitans sp	t
+MA_1	t
+MA_3	t
+Maribacter sp	t
+Methylotenera sp	t
+monticola sp	t
+Mus_musculus	t
+Nodularia sp	t
+NS_4	t
+OLD	t
+Oleispira sp	t
+p_id	t
+p_max	t
+PDA	t
+Pennisetum pedicellatum Trin	t
+Pheidole sp	t
+Pinus L	t
+POAL	t
+Polaribacter sp	t
+R_A	t
+r_A	t
+Rhizobium sp	t
+rivulus sp	t
+Rosa spinosissima L	t
+Rosenbergiella sp	t
+Roseovarius sp	t
+run_data	t
+S1_2	t
+S3_4	t
+S_1	t
+s_1	t
+S_12	t
+S_2	t
+s_2	t
+S_4	t
+s_4	t
+S_5	t
+s_5	t
+S_L	t
+salmo_salar	t
+SBT	t
+Staudtia kamerunensis Warb	t
+Strobilidium sp	t
+Struthio_camelus	t
+Sycoscapter sp	t
+T_1	t
+t_1	t
+T_4	t
+T_I	t
+t_i	t
+to_7	t
+TSE	t
+WT_2	t
+y_u	t
+ancylostoma secreted protein	p
+bacillus megaterium	p
+bacterial gene	p
+bees on	p
+bovine milk	p
+chara cteristic	p
+chick a dee	p
+clarki n	p
+diphtheria toxin	p
+disease resistance	p
+hepatitis b vaccine	p
+herpes simplex virus	p
+hiv aids	p
+hordeum vulgare l	p
+horse heart	p
+horseradish peroxidase	p
+human 5	p
+human leukocyte antigen	p
+human plasma	p
+i l v l	p
+internati onal	p
+ive s	p
+lactobacillus sakei	p
+mac b	p
+mea sured	p
+mea sures	p
+micrococcal nuclease	p
+mouse model	p
+mycoplasma hyopneumoniae	p
+oryza sativa l	p
+oryza satival	p
+passer a	p
+pertussis toxin	p
+pilus assembly protein	p
+psv a	p
+retinoblastoma protein	p
+rice straw	p
+savara j	p
+sfs a	p
+sig y	p
+staphylococcal enterotoxin	p
+stroke volume	p
+teosinte branched1	p
+triticum aestivum l	p
+vasa like	p
+victoria no	p
+wheat flour	p
+zea mays l	p

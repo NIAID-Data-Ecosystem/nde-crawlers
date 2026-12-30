@@ -3,6 +3,7 @@ import datetime
 import io
 import logging
 import re
+import time
 
 import requests
 
@@ -20,6 +21,8 @@ SIGNATURES_URL = "https://immunespace.org/api_kb/get_full_signatures_data/?"
 SIGNATURE_RESULTS_URL = "https://immunespace.org/query/results/?ordering_tab=signatures_tab"
 STUDY_URL_TEMPLATE = "https://immunespace.org/query/study/{study_id}"
 REQUEST_TIMEOUT = 120
+# Seconds to wait before each repeat of a request that failed
+RETRY_WAITS = (15, 60, 180)
 
 # Columns a signature record cannot be built without. Losing one of these is a
 # real schema break and should stop the crawl.
@@ -263,18 +266,35 @@ def _curie_fields(value):
     }
 
 
+def _get(requester, url, **kwargs):
+    """The answer to a GET request, with an HTTP error raised.
+
+    A request that fails is repeated after each of RETRY_WAITS. The crawl is three requests and
+    saves nothing when one of them fails, and ImmuneSpace's API answers HTTP 500 now and then:
+    one such answer cost the crawl of 2026-12-26.
+    """
+    for wait in RETRY_WAITS:
+        try:
+            response = requester.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
+            response.raise_for_status()
+            return response
+        except requests.exceptions.RequestException as e:
+            logger.warning("Request failed, asking again in %d seconds: %s", wait, e)
+            time.sleep(wait)
+    response = requester.get(url, timeout=REQUEST_TIMEOUT, **kwargs)
+    response.raise_for_status()
+    return response
+
+
 def fetch_source_organization(requester=requests):
     """Fetch the sourceOrganization used by the existing ImmuneSpace records."""
     logger.info("Fetching sourceOrganization from: %s", SOURCE_ORGANIZATION_URL)
-    response = requester.get(SOURCE_ORGANIZATION_URL, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    return response.json().get("sourceOrganization")
+    return _get(requester, SOURCE_ORGANIZATION_URL).json().get("sourceOrganization")
 
 
 def _fetch_signature_rows(requester=requests):
     logger.info("Making request: %s", SIGNATURES_URL)
-    response = requester.get(SIGNATURES_URL, headers={"Accept": "text/csv"}, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
+    response = _get(requester, SIGNATURES_URL, headers={"Accept": "text/csv"})
     text = response.content.decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(text))
     fieldnames = set(reader.fieldnames or [])
@@ -500,9 +520,7 @@ def parse_datasets(source_organization=None, requester=requests):
         source_organization = fetch_source_organization(requester=requester)
 
     logger.info("Making request: %s", STUDIES_URL)
-    response = requester.get(STUDIES_URL, timeout=REQUEST_TIMEOUT)
-    response.raise_for_status()
-    records = response.json()
+    records = _get(requester, STUDIES_URL).json()
     logger.info("Parsing ImmuneSpace Dataset records...")
     count = 0
     for count, record in enumerate(records, start=1):

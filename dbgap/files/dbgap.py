@@ -147,13 +147,23 @@ def remove_html_tags(text):
     return clean_text
 
 
+# The study API is asked three times per study, and without a timeout one stalled connection hangs the crawl.
+STUDY_API_TIMEOUT = 60
+
+
+def get_study_data(url: str) -> dict:
+    """The "data" object of a study API answer; empty if the request fails or is refused."""
+    try:
+        response = requests.get(url, timeout=STUDY_API_TIMEOUT)
+        response.raise_for_status()
+        return response.json().get("data") or {}
+    except requests.exceptions.RequestException as e:
+        logger.warning(f"Skipping {url}: {e}")
+        return {}
+
+
 def add_info(sample: dict, info_url: str):
-    data = requests.get(info_url)
-    if data:
-        data = data.json()
-    else:
-        return
-    html_string = data.get("data", {}).get("inclusion_criteria", "")
+    html_string = get_study_data(info_url).get("inclusion_criteria", "")
     if html_string:
         clean_text = remove_html_tags(html_string)
         parsed_age = parse_age_string(clean_text)
@@ -167,12 +177,7 @@ def add_info(sample: dict, info_url: str):
                 sample.setdefault("associatedPhenotype", []).append({"@type": "DefinedTerm", "name": race})
 
 def add_sample_quantity(sample: dict, subject_num_url: str):
-    data = requests.get(subject_num_url)
-    if data:
-        data = data.json()
-    else:
-        return
-    if count := data.get("data", {}).get("num_subjects"):
+    if count := get_study_data(subject_num_url).get("num_subjects"):
         sample["sampleQuantity"] = {
             "@type": "QuantitativeValue",
             "value": count,
@@ -183,8 +188,7 @@ def add_sample_quantity(sample: dict, subject_num_url: str):
 
 def get_acknowledgement(url: str) -> str:
     """Study's acknowledgement text without dbGaP's generic instructions; empty for a link to an uploaded PDF."""
-    response = requests.get(url)
-    statement = response.json().get("data", {}).get("acknowledgement_statement") if response else None
+    statement = get_study_data(url).get("acknowledgement_statement")
     if not statement or statement.startswith("dbgapssws.cgi"):
         return ""
     paragraphs = [remove_html_tags(p).strip() for p in re.split(r"<br\s*/?>", statement) if p.strip()]

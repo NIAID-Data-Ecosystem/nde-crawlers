@@ -1,5 +1,9 @@
 """Shared taxonomy classification helpers."""
 
+# NCBI's entries for records without an organism: root ("all"), cellular organisms, unidentified
+# ("none", "other", "not specified"), unclassified sequences and other sequences.
+PLACEHOLDER_TAXA = frozenset({"1", "131567", "32644", "12908", "28384"})
+
 _HOST_GROUPS = frozenset({"Deuterostomia", "Embryophyta", "Arthropoda", "Archaea", "Mollusca"})
 _PARASITIC_PLANTS = frozenset({"Arceuthobium", "Cuscuta", "Orobanche", "Striga", "Phoradendron"})
 

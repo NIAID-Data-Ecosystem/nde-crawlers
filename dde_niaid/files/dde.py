@@ -1,3 +1,4 @@
+import copy
 import datetime
 import logging
 import re
@@ -8,6 +9,46 @@ from api_secret import API_KEY
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nde-logger")
+
+
+# Publisher names as CREID submitters typed them -> the repository's own spelling.
+PUBLISHER_NAMES = {
+    "NCBI Bioproject": "NCBI BioProject",
+    "Bioproject": "BioProject",
+    "Havard Dataverse": "Harvard Dataverse",
+    "NCBI Geo": "NCBI GEO",
+    "Genbank": "GenBank",
+}
+
+
+# The fields whose values are terms: names, or links to an ontology's term
+TERM_FIELDS = (
+    "measurementTechnique",
+    "infectiousAgent",
+    "healthCondition",
+    "infectiousDisease",
+    "species",
+    "variableMeasured",
+    "keywords",
+)
+# A GISAID accession, with or without its number
+GISAID_ID = re.compile(r"EPI_ISL(_\d+)?")
+
+
+def is_leftover(term):
+    """Whether an organism or condition is no name at all: digits and punctuation alone ("19", "-42"), or a GISAID accession."""
+    if not isinstance(term, str):
+        return False
+    return not any(character.isalpha() for character in term) or bool(GISAID_ID.fullmatch(term.strip()))
+
+
+def without_emails(value):
+    """`value` without the e-mail addresses in it: contacts' addresses are left out, as for the other sources."""
+    if isinstance(value, dict):
+        return {key: without_emails(item) for key, item in value.items() if key != "email"}
+    if isinstance(value, list):
+        return [without_emails(item) for item in value]
+    return value
 
 
 def process_affiliations(author):
@@ -94,29 +135,97 @@ def query_bioportal(iri):
     return lookup, True
 
 
+USER_AGENT = "nde-dde-crawler/0.1"
+OLS_TERMS_URL = "https://www.ebi.ac.uk/ols4/api/terms"
+# Links to a term that carry no http IRI of it: a MeSH record's page, an OLS term page and a Wikidata item.
+MESH_LINK = re.compile(r"https://id\.nlm\.nih\.gov/mesh/([A-Z]\d+)(?:\.html)?/?")
+OLS_PAGE = re.compile(r"https://www\.ebi\.ac\.uk/ols4?/ontologies/\S*[?&]short_form=([\w.-]+)")
+WIKIDATA_LINK = re.compile(r"https://www\.wikidata\.org/(?:wiki|entity)/(Q\d+)")
+# link -> the term it was looked up as, so that a term is asked for once in a crawl
+_lookups = {}
+
+
+def mesh_name(mesh_id):
+    """A MeSH record's name by its identifier (D007239), from NCBI's E-utilities. None when there is no such record."""
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+    search = {"db": "mesh", "term": f"{mesh_id}[MHUI]", "retmode": "json"}
+    uids = requests.get(url + "esearch.fcgi", params=search, timeout=60).json().get("esearchresult", {}).get("idlist")
+    if not uids or len(uids) != 1:
+        return None
+    time.sleep(0.5)
+    summary = requests.get(url + "esummary.fcgi", params={"db": "mesh", "id": uids[0], "retmode": "json"}, timeout=60)
+    record = summary.json().get("result", {}).get(uids[0], {})
+    names = record.get("ds_meshterms") or []
+    return names[0] if names and record.get("ds_meshui") == mesh_id else None
+
+
+def query_link(iri):
+    """The term behind an https link that has no http IRI in it. (iri, False) for a link of another kind."""
+    if match := MESH_LINK.fullmatch(iri):
+        term = {"name": mesh_name(match.group(1)), "identifier": match.group(1), "url": iri, "inDefinedTermSet": "MeSH"}
+    elif match := OLS_PAGE.fullmatch(iri):
+        response = requests.get(OLS_TERMS_URL, params={"short_form": match.group(1)}, timeout=60)
+        terms = response.json().get("_embedded", {}).get("terms") or []
+        found = next((term for term in terms if term.get("is_defining_ontology")), terms[0] if terms else {})
+        term = {"name": found.get("label"), "url": found.get("iri"), "inDefinedTermSet": found.get("ontology_prefix")}
+    elif match := WIKIDATA_LINK.fullmatch(iri):
+        url = f"https://www.wikidata.org/wiki/Special:EntityData/{match.group(1)}.json"
+        # Wikidata answers 403 to the requests library's own client name.
+        item = requests.get(url, timeout=60, headers={"User-Agent": USER_AGENT}).json()
+        item = item.get("entities", {}).get(match.group(1), {})
+        term = {"name": item.get("labels", {}).get("en", {}).get("value"), "identifier": match.group(1), "url": iri}
+        term["inDefinedTermSet"] = "Wikidata"
+    else:
+        return iri, False
+    time.sleep(0.5)
+    if not term["name"]:
+        return iri, False
+    lookup = {
+        "@type": "DefinedTerm",
+        **term,
+        "curatedBy": {
+            "@type": "SoftwareApplication",
+            "name": "Data Discovery Engine",
+            "url": "https://discovery.biothings.io/",
+            "dateModified": datetime.datetime.now().strftime("%Y-%m-%d"),
+        },
+        "isCurated": True,
+    }
+    return lookup, True
+
+
 def query_ols(iri):
+    """The term a link stands for, each link asked for once in a crawl. See `look_up`."""
+    if iri in _lookups:
+        return copy.deepcopy(_lookups[iri]), True
+    info, is_url = look_up(iri)
+    if is_url:
+        _lookups[iri] = copy.deepcopy(info)
+    return info, is_url
+
+
+def look_up(iri):
     """Gets the name field of measurementTechnique, infectiousAgent, healthCondition (infectiousDisease), species, and variableMeasured in our nde schema
 
     ols api doc here: https://www.ebi.ac.uk/ols4/swagger-ui/index.html
     Returns the formatted dictionary {name: ####, url: ####} if an url was given or {name: ####}
     """
 
-    url = "https://www.ebi.ac.uk/ols/api/terms?"
     pattern = re.compile("^https?://")
 
     if pattern.match(iri):
         iri_http = re.search(r"(?P<url>http?://[^\s]+)", iri)
         if iri_http:
             params = {
-                # isnt the best way but good enough to get first instance of http while ignoring https:
-                # https://stackoverflow.com/questions/9760588/how-do-you-extract-a-url-from-a-string-using-python
+                # The term's IRI is the first http link: the link itself, or the one inside an https
+                # page link such as Ontobee's (https://www.ontobee.org/ontology/NCBITaxon?iri=http://...).
                 "iri": iri_http.group("url")
             }
         else:
-            return iri, False
+            return query_link(iri)
 
         try:
-            response = requests.get(url, params)
+            response = requests.get(OLS_TERMS_URL, params, timeout=60)
             request = response.json()
         except (requests.exceptions.JSONDecodeError, ValueError) as e:
             logger.warning("Failed to get valid JSON from OLS for %s: %s. Querying bioportal.", iri, e)
@@ -185,6 +294,43 @@ def format_query_ky(iri):
         return str(iri)
 
 
+# An EDAM topic's IRI. The other sources write a topic with the identifier "topic_NNNN" in the EDAM term set.
+EDAM_TOPIC = re.compile(r"https?://edamontology\.org/(topic_\d+)")
+# term IRI -> its label, or None when OLS doesn't have the term
+_ols_labels = {}
+
+
+def ols_label(iri):
+    """A term's label from OLS, as the ontology that defines the term gives it. None when OLS has none or fails."""
+    if iri in _ols_labels:
+        return _ols_labels[iri]
+    try:
+        response = requests.get(OLS_TERMS_URL, params={"iri": iri}, timeout=60)
+        response.raise_for_status()
+        terms = response.json().get("_embedded", {}).get("terms") or []
+    except (requests.exceptions.RequestException, ValueError, AttributeError) as e:
+        logger.warning("OLS lookup of %s failed: %s", iri, e)
+        return None
+    finally:
+        time.sleep(0.5)
+    term = next((term for term in terms if term.get("is_defining_ontology")), terms[0] if terms else {})
+    _ols_labels[iri] = term.get("label")
+    return _ols_labels[iri]
+
+
+def topic_term(topic):
+    """A topicCategory value, an IRI or an object, as a DefinedTerm named from OLS."""
+    term = {"@type": "DefinedTerm", **topic} if isinstance(topic, dict) else {"@type": "DefinedTerm", "url": topic}
+    url = term.get("url")
+    if isinstance(url, str):
+        if match := EDAM_TOPIC.fullmatch(url):
+            term["identifier"] = match.group(1)
+            term["inDefinedTermSet"] = "EDAM"
+        if not term.get("name") and (label := ols_label(url)):
+            term["name"] = label
+    return term
+
+
 def parse():
     # initial request to find total number of hits
     url = "https://discovery.biothings.io/api/dataset/query?q=_meta.guide:%22/guide/niaid/ComputationalTool%22%20OR%20_meta.guide:%22/guide/niaid%22%20OR%20_meta.guide:%22/guide/nde/ResourceCatalog%22%20OR%20_meta.guide:%22/guide/creid%22%20OR%20_meta.guide:%22/guide/revampp%22&sort=-_ts.last_updated"
@@ -206,6 +352,31 @@ def parse():
             if count % 100 == 0:
                 logger.info("Parsed %s records", count)
 
+            # The CREID guide names its publisher field "sdPublisher ", with a space at the end.
+            for key in [key for key in hit if key != key.strip()]:
+                hit.setdefault(key.strip(), hit.pop(key))
+            # A publisher given as text becomes an Organization, with its misspellings put right.
+            if isinstance(publisher := hit.get("sdPublisher"), str):
+                if name := publisher.strip():
+                    hit["sdPublisher"] = {"@type": "Organization", "name": PUBLISHER_NAMES.get(name, name)}
+                else:
+                    del hit["sdPublisher"]
+            # One record gives its paper under "citation pmid".
+            if pmid := hit.pop("citation pmid", None):
+                hit["pmids"] = f"{hit['pmids']},{pmid}" if hit.get("pmids") else str(pmid)
+            # A few terms are typed with a space before or after, which keeps them from matching their mapping.
+            for field in TERM_FIELDS:
+                if isinstance(hit.get(field), list):
+                    hit[field] = [term.strip() if isinstance(term, str) else term for term in hit[field]]
+                elif isinstance(hit.get(field), str):
+                    hit[field] = hit[field].strip()
+            # Some submissions list text-mined leftovers as organisms and conditions.
+            for field in ("infectiousAgent", "species", "healthCondition", "infectiousDisease"):
+                if isinstance(hit.get(field), list):
+                    hit[field] = [term for term in hit[field] if not is_leftover(term)]
+                elif is_leftover(hit.get(field)):
+                    del hit[field]
+
             # adjust @type value to fit our schema
             if nde_type := hit.pop("@type", None):
                 nde_type = nde_type.split(":")[-1]
@@ -226,6 +397,15 @@ def parse():
                     "archivedAt": "https://discovery.biothings.io/resource/" + hit["_id"].lower(),
                 }
             ]
+            # A catalog the record names itself (N3C Datasets) is kept after DDE's. Such a catalog has
+            # no page for the record, so its own link stands in for where the record is kept.
+            source_catalogs = hit.get("includedInDataCatalog") or []
+            for catalog in source_catalogs if isinstance(source_catalogs, list) else [source_catalogs]:
+                if isinstance(catalog, dict) and "Data Discovery Engine" not in str(catalog.get("name")):
+                    catalog = {"@type": "DataCatalog", **catalog}
+                    catalog.setdefault("archivedAt", catalog.get("url"))
+                    if catalog.get("name") and catalog["archivedAt"]:
+                        included_in_data_catalog.append(catalog)
 
             # add sourceOrganization (as determined by the DDE portal to which the record was submitted) - this can be determined based on the @context
             source_organization = None
@@ -284,7 +464,7 @@ def parse():
             if source_organization:
                 hit["sourceOrganization"] = source_organization
 
-            if citations := hit.get("citation"):
+            if citations := without_emails(hit.get("citation")):
                 if not isinstance(citations, list):
                     citations = [citations]
                 # Submitters omit the citation @type or use a non-work type such as
@@ -320,19 +500,19 @@ def parse():
                     about = [about]
 
                 for a in about:
-                    if (name := a.get("name", None)) and a.get("name", None).casefold != "biosample":
+                    if (name := a.get("name", None)) and name.casefold() != "biosample":
                         a["displayName"] = re.sub(r"(?<!^)(?=[A-Z])", " ", name)
 
             # rename our id value and creator to author
             if authors := hit.pop("creator", None):
-                hit["author"] = process_authors(authors)
+                hit["author"] = process_authors(without_emails(authors))
 
             # Adjust URL based on type
             if hit["@type"] == "Dataset":
                 url = "https://discovery.biothings.io/dataset/" + hit["_id"]
                 hit["url"] = url
-                if len(hit["includedInDataCatalog"]) == 1:
-                    hit["includedInDataCatalog"][0]["archivedAt"] = url
+                # DDE's own entry is the first one
+                hit["includedInDataCatalog"][0]["archivedAt"] = url
             elif hit["@type"] == "ComputationalTool":
                 hit["includedInDataCatalog"][0]["archivedAt"] = hit["url"]
                 logger.info("ComputationalTool: %s", hit["url"])
@@ -414,20 +594,25 @@ def parse():
             if topicCategory := hit.pop("topicCategory", None):
                 if not isinstance(topicCategory, list):
                     topicCategory = [topicCategory]
-                topic_categories = []
-                for topic in topicCategory:
-                    if isinstance(topic, str):
-                        topic_categories.append({"@type": "DefinedTerm", "url": topic})
-                    elif isinstance(topic, dict):
-                        topic_categories.append({"@type": "DefinedTerm", **topic})
+                topic_categories = [topic_term(topic) for topic in topicCategory if isinstance(topic, (str, dict))]
                 if topic_categories:
                     hit["topicCategory"] = topic_categories
+
+            # A resource catalog's submission guidelines come as links and are kept as CreativeWorks.
+            if principles := hit.get("publishingPrinciples"):
+                works = [
+                    {"@type": "CreativeWork", **work} if isinstance(work, dict) else {"@type": "CreativeWork", "url": work}
+                    for work in (principles if isinstance(principles, list) else [principles])
+                ]
+                hit["publishingPrinciples"] = works if isinstance(principles, list) else works[0]
 
             # remove unnecessary values
             hit.pop("_meta", None)
             hit.pop("_score", None)
             hit.pop("@context", None)
-            hit.pop("version", None)
+            # The schema gives a version, as text, to these types only.
+            if hit["@type"] not in ("Dataset", "ResourceCatalog", "DataCollection") or not isinstance(hit.get("version"), str):
+                hit.pop("version", None)
 
             yield hit
 

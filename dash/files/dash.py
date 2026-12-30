@@ -52,6 +52,9 @@ NCT_ID = re.compile(r"NCT\d{8}", re.IGNORECASE)
 # DASH's citation names every principal investigator ("Last, First; Last, First (2015). Title ..."),
 # where the Principal Investigator(s) field often has only the first.
 CITATION_AUTHORS = re.compile(r"^(.+?)\s*\(\d{4}\)\.")
+# An e-mail address, with the brackets around it ("Name (address)") or the "to" that leads to it.
+ADDRESS = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+EMAIL = re.compile(rf"\s*(?:\({ADDRESS}\)|(?:\bto\s+)?{ADDRESS})")
 # Placeholders in the network and NICHD branch fields.
 PLACEHOLDERS = {"N/A", "Other Initiatives"}
 # Document types that describe the dataset's variables: they are part of it rather than its basis.
@@ -161,8 +164,8 @@ def get_reuse_publications():
 
 
 def _text(value):
-    """A value as stripped text."""
-    return str(value).strip() if value is not None else ""
+    """A value as stripped text, without the e-mail addresses in it: contacts' addresses are not published."""
+    return EMAIL.sub("", str(value)).strip() if value is not None else ""
 
 
 def _texts(value):

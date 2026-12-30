@@ -1,5 +1,5 @@
-from hub.dataload.nde import NDESourceUploader
+from hub.dataload.nde import NDESourceSampleUploader
 
 
-class VacUploader(NDESourceUploader):
+class VacUploader(NDESourceSampleUploader):
     name = "vac"

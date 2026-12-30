@@ -2,14 +2,12 @@
 
 Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
-Descriptions go to the EXTRACT tagger (tagger.jensenlab.org), whose response is
-cached (`cache.Cache`) per record id, so only records seen for the first time
-cost a request. Requests from all upload workers together are paced to
-`EXTRACT_MAX_REQUESTS_PER_SECOND` (default 3) through a locked file next to
-cache.db. Throttling (403, 429) makes every worker wait, with growing waits,
-and the request is asked again: it fails only after 30 minutes of that.
-Connection errors, timeouts and 5xx are retried 4 times. A request that still
-fails is cached briefly, and three of those in a row pause EXTRACT in that
+Descriptions go to EXTRACT's tagger: JensenLab's tagger and dictionary, run by
+us in a Docker container on the hub host (`extract-tagger/` in the repo, at
+`EXTRACT_URL`), so no outside service is called. Its response is cached
+(`cache.Cache`) per record id and text, so only new or edited text costs a
+request. Connection errors, timeouts and 5xx get 4 attempts in all. A request that
+still fails is cached briefly, and three of those in a row pause EXTRACT in that
 worker for five minutes, or until the next upload starts: its records are
 skipped meanwhile. The tagged names are then
 validated against EXTRACT's candidate NCBI taxon ids and standardized with
@@ -17,22 +15,17 @@ UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
 
-import fcntl
 import hashlib
 import json
-import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from itertools import batched
 
 import config
 import requests
 from config import logger
 
-from . import cache as cache_module
 from .cache import Cache
-from .common import USER_AGENT, _retry_after, as_list, supports_description_enrichment
-from .taxonomy import classify_from_lineage
+from .common import as_list, supports_description_enrichment
 from .term_matching import (
     compact_term_text,
     is_ambiguous_short_mention,
@@ -42,13 +35,12 @@ from .term_matching import (
     term_labels,
     term_matches_mention,
 )
-from .terms import HEALTH_CONDITION_TERMS, SPECIES_DETAILS, fetch_taxon, normalize_taxon_id, query_condition
+from .terms import HEALTH_CONDITION_TERMS, SPECIES_DETAILS, normalize_taxon_id, query_condition, taxon_details
 
 # Include a version in rejection keys so a future matching-rule change can
 # invalidate old rejections without a data migration.
 _SPECIES_REJECTION_CACHE_VERSION = "v1"
 _DISEASE_IDENTIFIER_CACHE_VERSION = "v1"
-_UNIPROT_WORKERS = 10
 
 # These acronym/candidate pairs were confirmed to be meaning collisions in
 # Figshare. Keep a match only when the resolved label is also written out in
@@ -75,39 +67,17 @@ _SPECIES_TYPE = "-2"
 _DISEASE_TYPE = "-26"
 
 _EXTRACT_CHUNK_SIZE = 5000
-_EXTRACT_URL = "https://tagger.jensenlab.org/GetEntities"
+# Our own copy of EXTRACT's tagger (extract-tagger/). The public one, tagger.jensenlab.org, answers
+# the same requests but refuses the hub's volume (403s from about 3 requests a second) and texts over
+# about 20 KB, so it isn't suited as EXTRACT_URL.
+_EXTRACT_URL = getattr(config, "EXTRACT_URL", None) or "http://localhost:8020/GetEntities"
 _EXTRACT_TIMEOUT = (5, 60)
 # Attempts in all for connection errors, timeouts and these statuses, 1, 2, 4 s apart.
 _EXTRACT_MAX_ATTEMPTS = 4
 _EXTRACT_RETRY_STATUSES = frozenset({500, 502, 503, 504})
-# tagger.jensenlab.org's own server (behind Cloudflare) answers 403, with an Apache "Forbidden" page,
-# when the hub sends too fast, and then refuses every worker for a while; the same text sent later
-# gets a 200. So 403 is throttling, like 429: the worker that gets one makes every worker wait 5, 10,
-# 20 ... s, doubling with each 403 or 429 in a row from any worker until EXTRACT answers again (at
-# most _EXTRACT_THROTTLE_MAX_DELAY at a time, or the server's Retry-After), and asks again. Workers
-# that kept sending at full rate would keep the block going, and skipping records while it lasts
-# loses their tags. A request fails only _EXTRACT_THROTTLE_MAX_WAIT seconds after its first 403 or
-# 429, so a block that lasts hours still can't stall an upload for good.
-_EXTRACT_THROTTLE_STATUSES = frozenset({403, 429})
-_EXTRACT_THROTTLE_DELAY = 5
-_EXTRACT_THROTTLE_MAX_DELAY = 5 * 60
-_EXTRACT_THROTTLE_MAX_WAIT = 30 * 60
-# Logged for a 403 or 429, with the start of the body, to tell a rate limit from a bot challenge.
-_EXTRACT_DIAGNOSTIC_HEADERS = ("server", "cf-ray", "cf-mitigated", "retry-after")
 # Requests that failed after all their attempts, in a row, before EXTRACT is paused in the worker.
 _EXTRACT_CIRCUIT_FAILURE_THRESHOLD = 3
 _EXTRACT_CIRCUIT_COOLDOWN_SECONDS = 5 * 60
-# At most this many EXTRACT requests a second from the whole hub: every upload worker process
-# together, retries included. One upload alone sends about 4.9 a second and once ran for hours
-# without a 403; six at once were refused almost every request, and after that even 4 a second got
-# bursts of 403s. 0 or None turns the pacing off (the shared waits after a 403 or 429 stay).
-_EXTRACT_MAX_REQUESTS_PER_SECOND = getattr(config, "EXTRACT_MAX_REQUESTS_PER_SECOND", 3)
-# The workers take turns through this file, next to cache.db. It holds the time of the last request,
-# the time every worker waits until after a 403 or 429, and how many of those came in a row.
-_EXTRACT_RATE_FILE_NAME = "extract_rate.lock"
-_extract_rate_warned = False
-# 403s and 429s in a row that the rate file showed at this worker's last turn.
-_extract_throttles_seen = 0
 
 
 class ExtractCircuitOpen(RuntimeError):
@@ -119,7 +89,6 @@ _extract_circuit_open_until = 0.0
 
 # Reuse HTTP connections for EXTRACT.
 _EXTRACT_SESSION = requests.Session()
-_EXTRACT_SESSION.headers["User-Agent"] = USER_AGENT
 
 # Place names and terms EXTRACT reliably gets wrong.
 BASIC_DROP_LIST = frozenset(
@@ -160,6 +129,9 @@ BASIC_DROP_LIST = frozenset(
         "eos",
         "codon",
         "metagenomes",
+        # A synonym of Archaea in EXTRACT's dictionary, but it covers bacteria too
+        "prokaryote",
+        "prokaryotes",
     }
 )
 
@@ -271,6 +243,11 @@ ADVANCED_DROP_RULES = {
         "ignore_children": False,
         "rationale": "river/place name matched to an unrelated taxon",
     },
+    "bacterium": {
+        "id": "1869227",
+        "ignore_children": False,
+        "rationale": "generic word matched to the unclassified 'bacterium' taxon, which names no organism",
+    },
 }
 
 ONTOLOGY_PRIORITY = {"MONDO": 0, "HPO": 1, "DOID": 2, "NCIT": 3}
@@ -281,8 +258,6 @@ EXTRACT_RESPONSES = {
     _SPECIES_TYPE: Cache("extract_species", normalize=False, max_age=None, miss_age=3600),
     _DISEASE_TYPE: Cache("extract_disease", normalize=False, max_age=None, miss_age=3600),
 }
-# NCBI taxon id -> UniProt taxonomy details; a miss is a permanent UniProt failure.
-TAXON_DETAILS = Cache("taxon_details", normalize=False)
 # Rejected species mention/candidate keys and disease lookup keys, as misses.
 REJECTED_SPECIES = Cache("description_species_rejects", normalize=False)
 REJECTED_DISEASES = Cache("health_condition_rejects")
@@ -336,7 +311,7 @@ def filter_species_by_advanced_rules(species_mapping, species_list):
 # The EXTRACT tagger
 # ---------------------------------------------------------------------------
 def _entity_types_param(entity_types):
-    """Format one or more EXTRACT entity type codes for the API."""
+    """Format one or more EXTRACT entity type codes for the tagger."""
     if isinstance(entity_types, str):
         return entity_types
     return " ".join(entity_types)
@@ -385,113 +360,8 @@ def _record_extract_service_failure(reason):
     )
 
 
-def _open_extract_rate_file():
-    """The rate file, opened and locked (closing it releases the lock).
-
-    None, with one warning per process, when it can't be opened: requests are then not paced across
-    workers, and a worker's waits after a 403 or 429 are its own.
-    """
-    global _extract_rate_warned
-    path = os.path.join(os.path.dirname(cache_module.DB_PATH), _EXTRACT_RATE_FILE_NAME)
-    try:
-        handle = open(path, "a+")
-    except OSError as e:
-        if not _extract_rate_warned:
-            logger.warning("EXTRACT rate limit off: can't open %s (%s)", path, e)
-            _extract_rate_warned = True
-        return None
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-    except BaseException:
-        handle.close()
-        raise
-    return handle
-
-
-def _read_extract_rate_file(handle, now):
-    """(time of the last request, time every worker waits until, 403s and 429s in a row) from the
-    locked rate file.
-
-    Times the clock can't have reached yet (it stepped back since they were written) are dropped.
-    """
-    handle.seek(0)
-    try:
-        last, pause_until, in_a_row = ([float(value) for value in handle.read().split()] + [0.0, 0.0, 0.0])[:3]
-    except ValueError:
-        last, pause_until, in_a_row = 0.0, 0.0, 0.0
-    if pause_until > now + _EXTRACT_THROTTLE_MAX_DELAY:
-        pause_until = 0.0
-    return min(last, now), pause_until, int(in_a_row)
-
-
-def _write_extract_rate_file(handle, last, pause_until, in_a_row):
-    handle.seek(0)
-    handle.truncate()
-    handle.write(f"{last!r} {pause_until!r} {in_a_row}")
-
-
-def _wait_for_extract_turn():
-    """Wait until this worker may send an EXTRACT request.
-
-    That is 1/_EXTRACT_MAX_REQUESTS_PER_SECOND after the last request from any hub process, and not
-    before the end of a wait some worker set after a 403 or 429. The lock is held while waiting, so
-    the workers go one at a time.
-    """
-    global _extract_throttles_seen
-    _extract_throttles_seen = 0
-    interval = 1.0 / _EXTRACT_MAX_REQUESTS_PER_SECOND if _EXTRACT_MAX_REQUESTS_PER_SECOND else 0.0
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return
-    with handle:
-        now = time.time()
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
-        wait = max(last + interval, pause_until) - now
-        if wait > 0:
-            time.sleep(wait)
-        _write_extract_rate_file(handle, time.time(), pause_until, in_a_row)
-    _extract_throttles_seen = in_a_row
-
-
-def _throttle_delay(response, in_a_row):
-    """5, 10, 20 ... s for the 1st, 2nd, 3rd ... 403 or 429 in a row, or the server's Retry-After."""
-    default = _EXTRACT_THROTTLE_DELAY * 2 ** min(in_a_row - 1, 16)
-    return min(_retry_after(response, default), _EXTRACT_THROTTLE_MAX_DELAY)
-
-
-def _record_extract_throttle(response):
-    """Count a 403 or 429 for every worker, and make every worker wait the delay for that count.
-
-    Returns (seconds, count in a row), or None when the rate file can't be opened.
-    """
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return None
-    with handle:
-        now = time.time()
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, now)
-        in_a_row += 1
-        delay = _throttle_delay(response, in_a_row)
-        _write_extract_rate_file(handle, last, max(pause_until, now + delay), in_a_row)
-    return delay, in_a_row
-
-
-def _end_extract_throttle():
-    """EXTRACT answered: the next 403 or 429 starts again from the shortest wait."""
-    if not _extract_throttles_seen:
-        return
-    handle = _open_extract_rate_file()
-    if handle is None:
-        return
-    with handle:
-        last, pause_until, in_a_row = _read_extract_rate_file(handle, time.time())
-        if in_a_row:
-            _write_extract_rate_file(handle, last, pause_until, 0)
-
-
 def _extract_request(session, params):
     """Keep descriptions in the request body and avoid URL-length limits."""
-    _wait_for_extract_turn()
     return session.post(_EXTRACT_URL, data=params, timeout=_EXTRACT_TIMEOUT)
 
 
@@ -504,24 +374,10 @@ def _extract_error_summary(error):
     return f"{type(error).__name__}: {error}"[:500]
 
 
-def _throttle_details(response):
-    """The diagnostic headers and the start of the body of a 403 or 429 response.
-
-    Only the response: the request carries the record's text, which stays out of the logs.
-    """
-    headers = ", ".join(
-        f"{name}={response.headers[name]}" for name in _EXTRACT_DIAGNOSTIC_HEADERS if name in response.headers
-    )
-    body = " ".join((response.text or "")[:1000].split())[:200]
-    return f"{headers or 'no server or cf-* headers'}; body: {body!r}"
-
-
 def query_extract_api(description, entity_types, session=None):
-    """Query EXTRACT for one or more entity types, retrying throttling and transient failures.
+    """Query EXTRACT for one or more entity types; the TSV rows.
 
-    A 403 or 429 makes every worker wait, longer for each one in a row from any worker, and is asked
-    again until _EXTRACT_THROTTLE_MAX_WAIT seconds after this request's first one; connection errors,
-    timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all.
+    Connection errors, timeouts and 5xx get _EXTRACT_MAX_ATTEMPTS attempts in all, 1, 2, 4 s apart.
     """
     if _extract_circuit_is_open():
         raise ExtractCircuitOpen("EXTRACT circuit breaker is open")
@@ -530,18 +386,15 @@ def query_extract_api(description, entity_types, session=None):
     session = session or _EXTRACT_SESSION
     params = {"document": description, "entity_types": entity_types, "format": "tsv"}
 
-    failures = 0  # connection errors, timeouts and 5xx
-    throttled = 0  # 403s and 429s for this request
-    throttled_since = None
-    while True:
+    for attempt in range(_EXTRACT_MAX_ATTEMPTS):
+        last_attempt = attempt + 1 == _EXTRACT_MAX_ATTEMPTS
+        delay = float(2**attempt)
         try:
             response = _extract_request(session, params)
         except (requests.ConnectionError, requests.Timeout) as e:
-            failures += 1
-            if failures >= _EXTRACT_MAX_ATTEMPTS:
+            if last_attempt:
                 _record_extract_service_failure(e)
                 raise
-            delay = float(2 ** (failures - 1))
             logger.warning(
                 "EXTRACT request failed for entity types %s (%s); retrying in %.1fs",
                 entity_types,
@@ -551,39 +404,8 @@ def query_extract_api(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
-        if response.status_code in _EXTRACT_THROTTLE_STATUSES:
-            throttled += 1
-            if throttled_since is None:
-                throttled_since = time.time()
-            shared = _record_extract_throttle(response)
-            delay, in_a_row = shared or (_throttle_delay(response, throttled), throttled)
-            waited = time.time() - throttled_since
-            if waited + delay > _EXTRACT_THROTTLE_MAX_WAIT:
-                logger.warning(
-                    "EXTRACT returned HTTP %s for entity types %s %s times in %.0fs; giving up (%s)",
-                    response.status_code,
-                    entity_types,
-                    throttled,
-                    waited,
-                    _throttle_details(response),
-                )
-                _record_extract_service_failure(f"HTTP {response.status_code}")
-                response.raise_for_status()
-            logger.warning(
-                "EXTRACT returned HTTP %s for entity types %s; all workers wait %.1fs (%s in a row; %s)",
-                response.status_code,
-                entity_types,
-                delay,
-                in_a_row,
-                _throttle_details(response),
-            )
-            if shared is None:
-                time.sleep(delay)
-            continue
-
         if response.status_code in _EXTRACT_RETRY_STATUSES:
-            failures += 1
-            if failures >= _EXTRACT_MAX_ATTEMPTS:
+            if last_attempt:
                 logger.warning(
                     "EXTRACT returned HTTP %s for entity types %s on all %s attempts",
                     response.status_code,
@@ -592,7 +414,6 @@ def query_extract_api(description, entity_types, session=None):
                 )
                 _record_extract_service_failure(f"HTTP {response.status_code}")
                 response.raise_for_status()
-            delay = _retry_after(response, 2 ** (failures - 1))
             logger.warning(
                 "EXTRACT returned HTTP %s for entity types %s; retrying in %.1fs",
                 response.status_code,
@@ -602,16 +423,12 @@ def query_extract_api(description, entity_types, session=None):
             time.sleep(delay)
             continue
 
-        _end_extract_throttle()
-        try:
-            response.raise_for_status()
-        except requests.HTTPError:
-            # Any other 4xx is about this request; the service itself answered.
-            _reset_extract_circuit()
-            raise
-
+        # The service answered: any other error status is about this request.
         _reset_extract_circuit()
+        response.raise_for_status()
         return response.text
+
+    raise RuntimeError("EXTRACT retry loop ended unexpectedly")
 
 
 def _iter_extract_tsv_lines(text_response):
@@ -834,16 +651,6 @@ def _extract_entities(doc_list):
 # ---------------------------------------------------------------------------
 # UniProt taxonomy for extracted species
 # ---------------------------------------------------------------------------
-def get_species_details(original_name, identifier):
-    """Standardize an extracted species name from its UniProt taxonomy entry."""
-    term = fetch_taxon(original_name, identifier, classify=classify_from_lineage)
-    # Nothing to classify from means we cannot call it a host.
-    term.setdefault("classification", "infectiousAgent")
-    term["isCurated"] = False
-    term["fromEXTRACT"] = True
-    return term
-
-
 def _species_candidate_matches_mention(term, mention):
     """True when a taxon label safely supports an EXTRACT mention.
 
@@ -894,7 +701,7 @@ def _filter_species_terms_for_ancestors(species_mapping, species_list, lineage_i
         scientific_name = details["name"].lower()
         for other_species in species_list:
             other_details = species_mapping.get(other_species.lower())
-            if not other_details:
+            if not other_details or other_details["name"].lower() == scientific_name:
                 continue
             if other_species != species and scientific_name in lineage_info.get(other_details["name"].lower(), set()):
                 to_remove.add(scientific_name)
@@ -1097,11 +904,6 @@ def _species_rejection_key(original_name, identifiers):
     )
 
 
-def _cacheable_taxon_details(details):
-    """Strip mention-specific provenance before caching a taxon by identifier."""
-    return {key: value for key, value in details.items() if key not in {"originalName", "fromEXTRACT"}}
-
-
 def _taxon_details_for_mention(details, original_name):
     """Stamp cached identifier-level details for one EXTRACT mention."""
     candidate = dict(details)
@@ -1111,74 +913,24 @@ def _taxon_details_for_mention(details, original_name):
     return candidate
 
 
-def _permanent_taxon_failure(error):
-    """True when retrying the same identifier cannot reasonably help."""
-    if isinstance(error, ValueError):
-        return True
-    if isinstance(error, requests.HTTPError) and error.response is not None:
-        return error.response.status_code in {400, 404, 410}
-    return False
-
-
-def _fetch_candidate_taxon(identifier):
-    """Fetch identifier-level taxonomy details for concurrent resolution."""
-    try:
-        details = get_species_details(identifier, identifier)
-    except Exception as error:
-        return identifier, None, _permanent_taxon_failure(error), error
-    if not details:
-        return identifier, None, True, ValueError("empty UniProt taxonomy response")
-    return identifier, _cacheable_taxon_details(details), False, None
-
-
 def _load_candidate_taxa(identifiers):
-    """Load candidate taxa by id, fetching uncached ids concurrently.
+    """Candidate taxa by id, from the cache or UniProt.
 
-    Returns ``(details_by_id, transient_failure_ids)``. Permanent failures are
-    cached separately, while transient failures deliberately remain retryable.
+    Returns ``(details_by_id, transient_failure_ids)``. An id UniProt doesn't
+    have is remembered; one whose lookup failed stays retryable.
     """
-    identifiers = list(dict.fromkeys(identifiers))
+    identifiers = set(identifiers)
     if not identifiers:
         return {}, set()
 
     started = time.monotonic()
-    failed_ids = TAXON_DETAILS.misses(identifiers)
-    details_by_id = TAXON_DETAILS.get_many(set(identifiers) - failed_ids)
-    missing = [
-        identifier for identifier in identifiers if identifier not in failed_ids and identifier not in details_by_id
-    ]
-    cache_hits = len(details_by_id)
-    negative_hits = len(failed_ids)
-
-    permanent_failures = []
-    transient_failures = set()
-    fetched_details = {}
-    if missing:
-        with ThreadPoolExecutor(max_workers=min(_UNIPROT_WORKERS, len(missing))) as executor:
-            futures = {executor.submit(_fetch_candidate_taxon, identifier): identifier for identifier in missing}
-            for future in as_completed(futures):
-                identifier, details, permanent, error = future.result()
-                if details:
-                    details_by_id[identifier] = details
-                    fetched_details[identifier] = details
-                elif permanent:
-                    permanent_failures.append(identifier)
-                    logger.debug("Permanent UniProt taxonomy failure for %s: %s", identifier, error)
-                else:
-                    transient_failures.add(identifier)
-                    logger.warning("Transient UniProt taxonomy failure for %s: %s", identifier, error)
-
-    TAXON_DETAILS.put_many(fetched_details)
-    TAXON_DETAILS.miss_many(permanent_failures)
-
+    details_by_id, absent = taxon_details(identifiers)
+    transient_failures = identifiers - details_by_id.keys() - absent
     logger.info(
-        "Species candidate taxonomy: ids=%s cache_hits=%s negative_hits=%s api_calls=%s "
-        "permanent_failures=%s transient_failures=%s total_seconds=%.1fs",
+        "Species candidate taxonomy: ids=%s found=%s not_in_uniprot=%s transient_failures=%s total_seconds=%.1fs",
         len(identifiers),
-        cache_hits,
-        negative_hits,
-        len(missing),
-        len(permanent_failures),
+        len(identifiers & details_by_id.keys()),
+        len(identifiers & absent),
         len(transient_failures),
         time.monotonic() - started,
     )
@@ -1188,10 +940,9 @@ def _load_candidate_taxa(identifiers):
 def _resolve_missing_species(missing_terms, candidate_identifiers=None):
     """Resolve EXTRACT mentions from its candidate taxon ids.
 
-    Description enrichment intentionally does not fall back to text2term. In a
+    Description enrichment deliberately doesn't fall back to text2term: in a
     six-hour production sample, rebuilding text2term's NCBITaxon TF-IDF index
-    Deliberately no text2term fallback: in a production sample it cost ~2.9 hours
-    of index rebuilds for 3 safe mappings out of 6,686 terms. EXTRACT already
+    took ~2.9 hours for 3 safe mappings out of 6,686 terms. EXTRACT already
     supplies candidate taxon ids.
     """
     candidate_identifiers = candidate_identifiers or {}

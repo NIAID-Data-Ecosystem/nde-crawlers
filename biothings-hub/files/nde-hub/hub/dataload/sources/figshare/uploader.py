@@ -42,13 +42,18 @@ def row_topics(row):
 
 
 def load_mapping_index(mapping_file=MAPPING_FILE):
-    """Map each lowercased source term to its topics; the first row for a term wins."""
+    """Map each lowercased source term to the topics of its rows.
+
+    A Figshare category can have a row per suggestion (one made with Claude, one by hand),
+    and every accepted one applies.
+    """
     mapping_index = {}
     with open(mapping_file, "r", newline="", encoding="utf-8") as file:
         for row in csv.DictReader(file, delimiter="\t"):
             source_term = (row.get("Source Term") or "").strip().lower()
-            if source_term and source_term not in mapping_index:
-                mapping_index[source_term] = row_topics(row)
+            if source_term:
+                topics = mapping_index.setdefault(source_term, [])
+                topics.extend(topic for topic in row_topics(row) if topic not in topics)
     return mapping_index
 
 

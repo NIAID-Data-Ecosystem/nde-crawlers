@@ -56,8 +56,8 @@ _MAX_RETRY_AFTER = 120
 _TIMEOUT = (10, 120)
 
 
-def request_json(method, url, session=None, **kwargs):
-    """JSON from `url`, retrying connection errors and 429/5xx (honoring Retry-After).
+def request(method, url, session=None, **kwargs):
+    """The response from `url`, retrying connection errors and 429/5xx (honoring Retry-After).
 
     `session`, a requests.Session, reuses its connections and headers; without one each call connects anew.
     """
@@ -71,10 +71,15 @@ def request_json(method, url, session=None, **kwargs):
         else:
             if response.status_code not in _RETRY_STATUSES or attempt == _ATTEMPTS:
                 response.raise_for_status()
-                return response.json()
+                return response
             reason, delay = f"HTTP {response.status_code}", _retry_after(response, _RETRY_SECONDS * attempt)
-        logger.warning("%s failed (%s); retrying in %ss", url, reason, delay)
+        logger.warning("%.200s failed (%s); retrying in %ss", url, reason, delay)
         time.sleep(delay)
+
+
+def request_json(method, url, session=None, **kwargs):
+    """JSON from `url`, with the retries of `request`."""
+    return request(method, url, session, **kwargs).json()
 
 
 def _retry_after(response, default):
