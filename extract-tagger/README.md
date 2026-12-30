@@ -7,12 +7,15 @@ service answers the same requests, but refuses the hub's volume and long texts.
 
 ## Build and run
 
-On the machine that runs the hub, from the repository's root:
+On the machine that will run the tagger, from the repository's root:
 
 ```
 docker build -t nde-extract-tagger extract-tagger
-docker run -d --name nde-extract-tagger --restart unless-stopped -p 127.0.0.1:8020:8020 nde-extract-tagger
+docker run -d --name nde-extract-tagger --restart unless-stopped -p 8020:8020 nde-extract-tagger
 ```
+
+This opens port 8020 to other machines, so the hub can run on a different one. The tagger has no login: use
+it on an internal network only. If the hub runs on the same machine, use `-p 127.0.0.1:8020:8020` instead.
 
 The build clones the tagger at a pinned commit, applies [tagger_swig.patch](tagger_swig.patch), compiles
 its Python module, and downloads the dictionary (389 MB) into the image (1.0 GB).
@@ -22,11 +25,19 @@ it as `healthy` from then on. It holds about 2.8 GiB of memory, shared by its wo
 
 ## Pointing the hub at it
 
-The hub reads the URL from `EXTRACT_URL` in its config (`config_local.py`). The default,
-`http://localhost:8020/GetEntities`, fits a hub that runs on the host, with the `docker run` above.
+The hub reads the URL from `EXTRACT_URL` in its config. When the tagger runs on another machine, set it in
+the hub's `config_local.py`:
 
-A hub in a container has its own `localhost`. Put the two containers on one network instead, and leave
-the tagger's port unpublished:
+```
+EXTRACT_URL = "http://<tagger machine>:8020/GetEntities"
+```
+
+The hub restarts by itself when that file is saved (`USE_RELOADER`), so wait until no dump or upload runs.
+
+The default, `http://localhost:8020/GetEntities`, fits a hub that runs on the tagger's machine, outside Docker.
+
+A hub in a container has its own `localhost`. To reach a tagger on the same machine, put the two
+containers on one network, and leave the tagger's port unpublished:
 
 ```
 docker network create nde-extract

@@ -3,14 +3,13 @@
 Runs for resource records and Samples whose `additionalType` is `BioSample`
 when they have a description but are missing taxonomy or health conditions.
 Descriptions go to EXTRACT's tagger: JensenLab's tagger and dictionary, run by
-us in a Docker container on the hub host (`extract-tagger/` in the repo, at
-`EXTRACT_URL`), so no outside service is called. Its response is cached
-(`cache.Cache`) per record id and text, so only new or edited text costs a
-request. Connection errors, timeouts and 5xx get 4 attempts in all. A request that
-still fails is cached briefly, and three of those in a row pause EXTRACT in that
-worker for five minutes, or until the next upload starts: its records are
-skipped meanwhile. The tagged names are then
-validated against EXTRACT's candidate NCBI taxon ids and standardized with
+us in a Docker container (`extract-tagger/` in the repo, at `EXTRACT_URL`), so no
+outside service is called. Its response is cached (`cache.Cache`) per record id
+and text, so only new or edited text costs a request. Connection errors,
+timeouts and 5xx get 4 attempts in all. A request that still fails is cached
+briefly, and three of those in a row pause EXTRACT in that worker for five
+minutes, or until the next upload starts: its records are skipped meanwhile.
+The tagged names are then validated against EXTRACT's candidate NCBI taxon ids and standardized with
 UniProt taxonomy. Successful taxa and deterministic rejections are cached, and
 accepted terms are marked `fromEXTRACT`.
 """
